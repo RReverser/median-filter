@@ -67,7 +67,6 @@ struct HierarchicalHistogram {
     /// Fine partial histograms (tier 2)
     fine: Box<[SignedHistogram]>,
 
-    n_columns: usize,
     radix: NonZeroUsize,
 }
 
@@ -77,9 +76,12 @@ impl HierarchicalHistogram {
             central: SignedHistogram::zeroed(),
             coarse: bytemuck::allocation::zeroed_slice_box(radix.get()),
             fine: bytemuck::allocation::zeroed_slice_box(n_columns),
-            n_columns,
             radix,
         }
+    }
+
+    fn n_columns(&self) -> usize {
+        self.fine.len()
     }
 
     /// Reconstruct the full histogram for a specific column
@@ -111,12 +113,12 @@ impl HierarchicalHistogram {
         let last_col = (x + radius)
             .min(width - 1)
             .saturating_sub(x_offset)
-            .min(self.n_columns - 1);
+            .min(self.n_columns() - 1);
 
         // Central window boundaries
-        let center_col = self.n_columns / 2;
+        let center_col = self.n_columns() / 2;
         let center_first = center_col.saturating_sub(radius);
-        let center_last = (center_col + radius).min(self.n_columns - 1);
+        let center_last = (center_col + radius).min(self.n_columns() - 1);
 
         // Update based on overlap with central region
         for col in first_col..=last_col {
