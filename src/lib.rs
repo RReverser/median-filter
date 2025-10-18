@@ -161,7 +161,7 @@ impl FilterConfig {
 }
 
 /// Apply median filter with parallel processing
-pub fn median_filter_parallel(image: &image::GrayImage, radius: u32) -> image::GrayImage {
+pub fn median_filter(image: &image::GrayImage, radius: u32) -> image::GrayImage {
     use rayon::prelude::*;
 
     let (width, height) = image.dimensions();
@@ -205,30 +205,6 @@ pub fn median_filter_parallel(image: &image::GrayImage, radius: u32) -> image::G
                 output.put_pixel(x_start as u32 + x, y, *chunk.get_pixel(x, y));
             }
         }
-    }
-
-    output
-}
-
-/// Apply median filter single-threaded
-pub fn median_filter(image: &image::GrayImage, radius: u32) -> image::GrayImage {
-    let (width, height) = image.dimensions();
-    let radius = radius as usize;
-    let mut output = image::GrayImage::new(width, height);
-
-    if radius == 0 {
-        return image.clone();
-    }
-
-    let config = FilterConfig::for_radius(radius);
-    let n_chunks = (width as usize + config.n_columns - 1) / config.n_columns;
-
-    for chunk_idx in 0..n_chunks {
-        let x_start = chunk_idx * config.n_columns;
-        let x_end = (x_start + config.n_columns).min(width as usize);
-        let chunk_width = x_end - x_start;
-
-        process_chunk(image, &mut output, x_start, chunk_width, radius, &config);
     }
 
     output
