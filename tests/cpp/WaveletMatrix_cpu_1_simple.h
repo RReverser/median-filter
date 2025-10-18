@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <bit>
 #include <vector>
 #include <algorithm>
 #include <intrin.h>
@@ -28,7 +29,7 @@ struct WaveletMatrix {
     }
     static constexpr int get_bit_len(uint32_t val) {
         if (val == 0) return 0;
-        return 32 - __builtin_clz(val);
+        return 32 - std::countl_zero(val);
     }
     inline void set_preconstruct(const IdxType i, const T& val) {
         S[i] = val;

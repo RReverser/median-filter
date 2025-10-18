@@ -1,41 +1,39 @@
-use image::{GrayImage, Luma};
+use image::GrayImage;
 use median_filter::ffi::median_filter_cpp_rs;
 use median_filter::median_filter;
 use proptest::prelude::*;
+use proptest::property_test;
+use std::fmt;
 
-proptest! {
-    #[test]
-    fn prop_median_filter_matches_cpp(
-        (w, h) in (1u32..=9, 1u32..=9),
-        radius in 0u32..=4,
-        pixels in proptest::collection::vec(0u8..=255, 1..=81)
-    ) {
-        let mut img = GrayImage::new(w, h);
-        for (i, p) in pixels.iter().enumerate().take((w*h) as usize) {
-            let x = (i as u32) % w;
-            let y = (i as u32) / w;
-            if y < h {
-                img.put_pixel(x, y, Luma([*p]));
+#[derive(PartialEq)]
+struct PrintableImg(GrayImage);
+
+impl fmt::Debug for PrintableImg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for row in self.0.rows() {
+            writeln!(f)?;
+            for pixel in row {
+                write!(f, "{:02X} ", pixel[0])?;
             }
         }
-        let rust = median_filter(&img, radius);
-        let cpp = median_filter_cpp_rs(&img, radius);
-        if rust != cpp {
-            println!("Rust output:");
-            for y in 0..h {
-                for x in 0..w {
-                    print!("{:3} ", rust.get_pixel(x, y)[0]);
-                }
-                println!();
-            }
-            println!("C++ output:");
-            for y in 0..h {
-                for x in 0..w {
-                    print!("{:3} ", cpp.get_pixel(x, y)[0]);
-                }
-                println!();
-            }
-        }
-        prop_assert_eq!(rust, cpp);
+        Ok(())
     }
+}
+
+fn random_img(max_width: u32, max_height: u32) -> impl Strategy<Value = PrintableImg> {
+    (0u32..=max_width, 0u32..=max_height).prop_flat_map(|(width, height)| {
+        proptest::collection::vec(proptest::num::u8::ANY, (width * height) as usize).prop_map(
+            move |pixels| PrintableImg(GrayImage::from_vec(width, height, pixels).unwrap()),
+        )
+    })
+}
+
+#[property_test]
+fn prop_median_filter_matches_cpp(
+    #[strategy = random_img(5, 5)] img: PrintableImg,
+    #[strategy = 0u32..=6] radius: u32,
+) {
+    let rust = median_filter(&img.0, radius);
+    let cpp = median_filter_cpp_rs(&img.0, radius);
+    assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
