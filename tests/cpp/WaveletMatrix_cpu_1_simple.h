@@ -4,7 +4,6 @@
 #include <bit>
 #include <vector>
 #include <algorithm>
-#include <intrin.h>
 
 #include "WaveletMatrix_cpu_bitvector.h"
 

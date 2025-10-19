@@ -16,3 +16,8 @@ cc = { version = "1.0", optional = true }
 median-filter = { path = ".", features = ["cc"] }
 imageproc = "0.25.0"
 proptest = { version = "1.4", features = ["attr-macro"] }
+criterion = "0.7.0"
+
+[[bench]]
+name = "median_bench"
+harness = false

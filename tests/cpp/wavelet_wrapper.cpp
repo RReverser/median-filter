@@ -1,4 +1,4 @@
-#include "WaveletMatrix_cpu_1_simple.h"
+#include "WaveletMatrix_cpu_2_parallel.h"
 
 extern "C" {
 
@@ -11,7 +11,7 @@ void median_filter_cpp(const uint8_t* src, uint8_t* dst, uint32_t W, uint32_t H,
     using namespace wavelet_matrix_median;
 
     // construct and run the 2D median using WM_2DMedian
-    WM_2DMedian<uint8_t, WaveletMatrix<uint16_t, uint32_t>> wm;
+    WM_2DMedianParallel<uint8_t, WaveletMatrix<uint16_t, uint32_t>> wm;
     // val_bit_len = 8 for u8
     wm.construct(src, (int)H, (int)W, (int)src_step, 8);
     wm.median_cut_border((int)radius, dst, (int)dst_step);
