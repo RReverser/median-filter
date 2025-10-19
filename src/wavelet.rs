@@ -16,7 +16,7 @@ pub struct WaveletMatrix {
 impl WaveletMatrix {
     pub fn new(n: usize) -> Self {
         // pad size to multiple of WORD_SIZE to match C++ sizing behavior
-        let size = (n + WORD_SIZE - 1) / WORD_SIZE * WORD_SIZE;
+        let size = n.div_ceil(WORD_SIZE) * WORD_SIZE;
         Self {
             size,
             bit_len: 0,
@@ -77,21 +77,21 @@ impl WaveletMatrix {
     }
 
     /// Number of values in interval [L, R) which is less than x
-    pub fn less_freq(&self, mut L: usize, mut R: usize, x: u16) -> usize {
-        assert!(L <= self.size && R <= self.size);
+    pub fn less_freq(&self, mut l: usize, mut r: usize, x: u16) -> usize {
+        assert!(l <= self.size && r <= self.size);
         assert!((x as u32) < (1u32 << self.bit_len));
         let mut res = 0usize;
         for i in (0..self.bit_len).rev() {
             if ((x >> i) & 1u16) == 0 {
-                L = self.bv[i][..L].count_ones();
-                R = self.bv[i][..R].count_ones();
+                l = self.bv[i][..l].count_ones();
+                r = self.bv[i][..r].count_ones();
             } else {
-                let r_r = self.bv[i][..R].count_ones();
-                let r_l = self.bv[i][..L].count_ones();
+                let r_r = self.bv[i][..r].count_ones();
+                let r_l = self.bv[i][..l].count_ones();
                 res += r_r.wrapping_sub(r_l);
                 let zeros = self.bv[i].count_ones();
-                L = L - r_l + zeros;
-                R = R - r_r + zeros;
+                l = l - r_l + zeros;
+                r = r - r_r + zeros;
             }
         }
         res
@@ -184,16 +184,16 @@ impl WM2D {
     pub fn quantile2d(&self, x0: u16, x1: u16, y0: usize, y1: usize, mut k: isize) -> u8 {
         assert!((x0 as usize) <= self.w && (x1 as usize) <= self.w);
         assert!(y0 <= self.h && y1 <= self.h);
-        let mut L = y0 * self.w;
-        let mut R = y1 * self.w;
+        let mut l = y0 * self.w;
+        let mut r = y1 * self.w;
         let mut res: u8 = 0;
         for i in (0..self.val_bit_len).rev() {
-            let L_num = self.x_wm[i].range_freq(0, L, 0, u16::try_from(self.w).unwrap_or(0));
-            let R_num = self.x_wm[i].range_freq(0, R, 0, u16::try_from(self.w).unwrap_or(0));
-            let num = self.x_wm[i].range_freq(L, R, x0, x1);
+            let l_num = self.x_wm[i].range_freq(0, l, 0, u16::try_from(self.w).unwrap_or(0));
+            let r_num = self.x_wm[i].range_freq(0, r, 0, u16::try_from(self.w).unwrap_or(0));
+            let num = self.x_wm[i].range_freq(l, r, x0, x1);
             if k < (num as isize) {
-                L = L_num;
-                R = R_num;
+                l = l_num;
+                r = r_num;
             } else {
                 k -= num as isize;
                 let zeros = self.x_wm[i].range_freq(
@@ -202,9 +202,9 @@ impl WM2D {
                     0,
                     u16::try_from(self.w).unwrap_or(0),
                 );
-                L = L - L_num + zeros;
-                R = R - R_num + zeros;
-                res |= (1u8 << i) as u8;
+                l = l - l_num + zeros;
+                r = r - r_num + zeros;
+                res |= 1u8 << i;
             }
         }
         res
