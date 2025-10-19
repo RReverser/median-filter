@@ -7,3 +7,4 @@
 cc 8b1146d806325233300b9df9edbcb8cb4558184cf9ef300770eb973d7fdc95a1 # shrinks to (w, h) = (1, 1), radius = 0, pixels = [0]
 cc 575633ad764fd970b2c6ac4c04d7b4fc148d2b84de72b0b1b397cec28f0ded07 # shrinks to (w, h) = (1, 1), radius = 1, pixels = [0]
 cc fa40ddd8a08e496e30610e300c1b68d524af4f780200c8f567171b61af8107d6 # shrinks to PropMedianFilterMatchesCppArgs = PropMedianFilterMatchesCppArgs { img:  01 , radius: 0 }
+cc ecaaabf6b88de854570afc04bc619c6043788d767080c4d2817f9d826e3c1027 # shrinks to PropMedianFilterMatchesCppArgs = PropMedianFilterMatchesCppArgs { img:  00 01 01 01  01 01 01 01  01 01 01 01 , radius: 2 }

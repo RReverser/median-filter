@@ -9,7 +9,7 @@ fn main() {
         .to_luma8();
 
     // Set the median filter radius
-    let radius = 5;
+    let radius = 10;
 
     // Apply the median filter
     median_filter(&img, radius)

@@ -758,6 +758,7 @@ dependencies = [
 name = "median-filter"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitvec",
  "bytemuck",
  "cc",
@@ -765,6 +766,7 @@ dependencies = [
  "image",
  "imageproc",
  "median-filter",
+ "num-traits",
  "proptest",
  "rayon",
 ]

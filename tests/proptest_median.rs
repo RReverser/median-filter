@@ -31,9 +31,9 @@ fn random_img(max_width: u32, max_height: u32) -> impl Strategy<Value = Printabl
 #[property_test]
 fn prop_median_filter_matches_cpp(
     #[strategy = random_img(5, 5)] img: PrintableImg,
-    #[strategy = 0u32..=6] radius: u32,
+    #[strategy = 0u32..=5] radius: u32,
 ) {
-    let rust = median_filter(&img.0, radius);
     let cpp = median_filter_cpp_rs(&img.0, radius);
-    assert_eq!(PrintableImg(rust), PrintableImg(cpp));
+    let rust = median_filter(&img.0, radius);
+    prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }

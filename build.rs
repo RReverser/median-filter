@@ -6,10 +6,11 @@ fn main() {
         let msvc = build.get_compiler().is_like_msvc();
 
         build
-            .file("tests/cpp/wavelet_wrapper.cpp")
+            .file("tests/cpp/filter_wrapper.cpp")
+            .file("tests/cpp/fast_isotropic_median_filter_simple.cc")
             .std("c++20")
             .flag(if msvc { "/openmp" } else { "-fopenmp" })
-            .compile("wavelet_matrix_cpp");
+            .compile("fast_median_cpp");
 
         println!("cargo:rerun-if-changed=tests/cpp");
     }
