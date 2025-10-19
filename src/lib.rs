@@ -1,32 +1,35 @@
 use image::{GrayImage, Luma};
 
+mod wavelet;
+use crate::wavelet::WM2D;
+
 pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
-    let (w, h) = img.dimensions();
-    let diameter = 2usize * (radius as usize) + 1usize;
-    let mut out = GrayImage::new(w, h);
+    let (w_u, h_u) = img.dimensions();
+    let w = w_u as usize;
+    let h = h_u as usize;
+    let mut out = GrayImage::new(w_u, h_u);
 
     if w == 0 || h == 0 {
         return out;
     }
-    // If the window doesn't fully fit anywhere, do nothing (matches C++ behavior)
-    if w < diameter as u32 || h < diameter as u32 {
+
+    // If the full window doesn't fit anywhere, return zeros (matches original C++ behavior)
+    let diameter = 2usize * (radius as usize) + 1usize;
+    if w < diameter || h < diameter {
         return out;
     }
 
-    // naive median computation that matches the C++ behavior: only writes pixels
-    // where the full window fits (i.e., x in [0, W-diameter], y in [0, H-diameter]).
-    for y in 0..=h.saturating_sub(diameter as u32) {
-        for x in 0..=w.saturating_sub(diameter as u32) {
-            let mut window: Vec<u8> = Vec::with_capacity(diameter * diameter);
-            for yy in 0..diameter {
-                for xx in 0..diameter {
-                    let px = img.get_pixel(x + xx as u32, y + yy as u32)[0];
-                    window.push(px);
-                }
-            }
-            window.sort_unstable();
-            let median = window[window.len() / 2];
-            out.put_pixel(x, y, Luma([median]));
+    // Use WM2D (wavelet-matrix) implementation translated from C++
+    let src_buf = img.as_raw();
+    let mut wm = WM2D::new();
+    wm.construct(src_buf, h, w, w, 8);
+
+    let mut dst_buf = vec![0u8; w * h];
+    wm.median_cut_border(radius as usize, &mut dst_buf, w);
+
+    for y in 0..h {
+        for x in 0..w {
+            out.put_pixel(x as u32, y as u32, Luma([dst_buf[y * w + x]]));
         }
     }
     out
