@@ -24,7 +24,6 @@ use rayon;
 use std::cmp::{max, min};
 use std::fmt::Display;
 use std::ops::{AddAssign, Deref, DerefMut, IndexMut, Shl, Shr, SubAssign};
-use std::sync::{Arc, Mutex};
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -116,7 +115,7 @@ trait OrdinalType:
     fn solve_first_pixel<C: Primitive>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        support: i32,
+        support: u32,
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
@@ -137,6 +136,10 @@ trait OrdinalType:
         piv: Self,
         ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self);
+
+    fn out_tile_size_y(x: u32, _radius: u32) -> u32 {
+        x
+    }
 }
 
 impl OrdinalType for u8 {
@@ -158,7 +161,7 @@ impl OrdinalType for u8 {
     fn solve_first_pixel<C: Primitive>(
         ordinal_input: ReadViewGray<u8>,
         rank: u16,
-        _support: i32,
+        _support: u32,
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
@@ -268,6 +271,13 @@ impl OrdinalType for u8 {
 
         (piv + ind, piv >> Self::ORDINAL_SHIFT)
     }
+
+    // If the ordinal image is quantized to 8-bit, we can have a maximum of 16384
+    // pixels in each input tile.
+    fn out_tile_size_y(x: u32, radius: u32) -> u32 {
+        // Empirical restriction to near-square.
+        min(16384 / (x + 2 * radius) - 2 * radius, x + 16)
+    }
 }
 
 impl OrdinalType for u16 {
@@ -289,7 +299,7 @@ impl OrdinalType for u16 {
     fn solve_first_pixel<C: Primitive>(
         ordinal_input: ReadViewGray<u16>,
         rank: u16,
-        support: i32,
+        support: u32,
         _omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
@@ -651,7 +661,7 @@ fn transpose_first_rows<O: OrdinalType>(
 fn solve_first_row<O: OrdinalType, C: Primitive>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
-    support: i32,
+    support: u32,
     omnigram: &[PackedCoord],
     inset: &[u8],
     ordinal_to_cardinal_lut: &[C],
@@ -780,7 +790,7 @@ fn search_up_down_row<O: OrdinalType, C: Primitive>(
 fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: Primitive>(
     ordinal_input: ReadViewGray<O>,
     percentile: f32,
-    support: i32,
+    support: u32,
     inset: &[u8],
     ordinal_to_cardinal_lut: &[C],
     omnigram: &[PackedCoord],
@@ -909,15 +919,15 @@ fn process_block<O: OrdinalType, C: Primitive + Ord>(
     input_block: ReadViewGray<C>,
     radius: u32,
     percentile: f32,
-    support: i32,
+    support: u32,
     inset: &[u8],
-    out_tile_size_y: usize,
+    out_tile_size_y: u32,
     output_block: WriteViewGray<C>,
 ) {
     // Multiple of 32 bytes for SIMD friendliness.
     let tile_width_alignment = 16 / std::mem::size_of::<O>();
-    let output_block_height = output_block.height() as usize;
-    let in_tile_size_y = out_tile_size_y + 2 * radius as usize;
+    let output_block_height = output_block.height();
+    let in_tile_size_y = out_tile_size_y + 2 * radius;
 
     // If the blocks are not aligned, we need to operate on padded copies.
     let mut input_block_padded;
@@ -968,7 +978,7 @@ fn process_block<O: OrdinalType, C: Primitive + Ord>(
     let mut row = 0;
     while row < output_block_height {
         let out_tile_height = min(row + out_tile_size_y, output_block_height) - row;
-        let in_tile_height = out_tile_height + 2 * radius as usize;
+        let in_tile_height = out_tile_height + 2 * radius;
         let input_tile =
             input_block.view(0, row as u32, input_block.width(), in_tile_height as u32);
         let output_tile =
@@ -1056,166 +1066,102 @@ fn process_block<O: OrdinalType, C: Primitive + Ord>(
 
 // Done up to here
 
-fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: Primitive>(
+fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: Primitive + Ord + Send + Sync>(
     input: &Gray<C>,
     percentile: f32,
     output: &mut Gray<C>,
 ) {
-    let input_width = input.width() as usize;
-    let input_height = input.height() as usize;
-    let output_width = output.width() as usize;
-    let output_height = output.height() as usize;
+    // Multiple of 32 bytes for SIMD friendliness.
+    let tile_width_alignment = 32 / std::mem::size_of::<O>() as u32;
+    let (input_width, input_height) = input.dimensions();
+    let (output_width, output_height) = output.dimensions();
     let radius = (input.width() - output.width()) / 2;
     let square_support = (2 * radius + 1).pow(2);
 
-    // Consistency checks
+    // Consistency checks.
     assert_eq!(input_width - output_width, input_height - output_height);
     assert!(input_width > output_width);
     assert_eq!((input_width - output_width) % 2, 0);
     assert!(radius <= MAXIMUM_FILTER_RADIUS);
-    assert!(percentile >= 0.0 && percentile <= 1.0);
+    assert!(percentile >= 0.0);
+    assert!(percentile <= 1.0);
 
-    // Initialize inset array
-    let mut inset_data = vec![0u8; (radius + 1) as usize];
+    let mut inset_data = [0u8; (MAXIMUM_FILTER_RADIUS + 1) as usize];
     let mut support = square_support;
-    let threshold = threshold_for_radius(radius);
 
+    // Initializes the 'inset' array to a circular shape.
+    let threshold = threshold_for_radius(radius);
     for rad in 0..=radius {
         let chord = (threshold - rad.pow(2)).isqrt();
         inset_data[rad as usize] = (radius - chord) as u8;
-        support -= 4 * inset_data[rad as usize] as i32;
+        support -= 4 * u32::from(inset_data[rad as usize]);
     }
+    // The kernel shouldn't be a perfect square!
     assert!(inset_data[radius as usize] > 0);
+    // For threading, avoids copying array.
+    let inset = &inset_data;
 
     // Determine optimal output tile size
     let target_output_tile_size = if radius <= 96 { 64 } else { 56 };
     let mut out_tile_size_x = target_output_tile_size.clamp(32, 256);
-    let mut out_tile_size_y = target_output_tile_size.clamp(32, 256);
+    let mut out_tile_size_y = O::out_tile_size_y(out_tile_size_x, radius);
 
-    if O::ORDINAL_SHIFT > 0 {
-        // 8-bit ordinal
-        out_tile_size_y = 16384 / (out_tile_size_x + 2 * radius as usize) - 2 * radius as usize;
-        out_tile_size_y = min(out_tile_size_y, out_tile_size_x + 16);
-    }
+    out_tile_size_x = min(out_tile_size_x, 256 - 2 * radius) & !(O::BLOCK_SIZE - 1);
+    let in_tile_size_x = out_tile_size_x + 2 * radius;
 
-    out_tile_size_x = min(out_tile_size_x, 256 - 2 * radius as usize) & !(O::BLOCK_SIZE - 1);
+    // Loops through columns of tiles.
+    rayon::in_place_scope(|s| {
+        for col in (0..output_width).step_by(out_tile_size_x as usize) {
+            // Constructs cropped column views.
+            // let input_column = input.view(col, 0, in_tile_size_x, input_height);
+            // let mut output_column = output.sub_image(col, 0, out_tile_size_x, output_height);
 
-    // Convert images to buffers
-    let input_buffer = input.as_raw();
-    let output_buffer = Arc::new(Mutex::new(vec![0u8; output_width * output_height]));
+            // Tile widths, padded to ensure alignment.
+            let out_tile_width =
+                (out_tile_size_x + (tile_width_alignment - 1)) & !(tile_width_alignment - 1);
+            let in_tile_width = out_tile_width + 2 * radius;
 
-    // Loop through columns of tiles using rayon
-    let mut col = 0;
-    while col < output_width {
-        let col_end = min(col + out_tile_size_x, output_width);
-        let out_tile_width = col_end - col;
-        let in_tile_width = out_tile_width + 2 * radius as usize;
+            // Loops through vertical blocks of tiles, rather than entire columns. (The
+            // finer granularity helps load-balance the work across threads.)
+            const TARGET_OUTPUT_PIXELS_PER_BLOCK: u32 = 65536;
+            let tiles_per_block = max(
+                1,
+                TARGET_OUTPUT_PIXELS_PER_BLOCK / (out_tile_size_x * out_tile_size_y),
+            );
+            let rows_per_block = out_tile_size_y * tiles_per_block
+                - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
 
-        // Extract input column
-        let mut input_column = vec![0u8; in_tile_width * input_height];
-        for y in 0..input_height {
-            for x in 0..in_tile_width {
-                let src_x = col + x;
-                if src_x < input_width {
-                    input_column[y * in_tile_width + x] = input_buffer[y * input_width + src_x];
-                }
-            }
-        }
+            for block_top in (0..output_height).step_by(rows_per_block as usize) {
+                let input_block = input.view(
+                    col,
+                    block_top,
+                    in_tile_width,
+                    (block_top + rows_per_block + 2 * radius).min(input_height) - block_top,
+                );
+                let output_block = output.sub_image(
+                    col,
+                    block_top,
+                    out_tile_width,
+                    (block_top + rows_per_block).min(output_height) - block_top,
+                );
 
-        // Loop through vertical blocks
-        const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 65536;
-        let tiles_per_block = max(
-            1,
-            TARGET_OUTPUT_PIXELS_PER_BLOCK / (out_tile_size_x * out_tile_size_y),
-        );
-        let rows_per_block =
-            out_tile_size_y * tiles_per_block - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
-
-        let mut block_tasks = Vec::new();
-
-        let mut block_top = 0;
-        while block_top < output_height {
-            let block_bottom = min(block_top + rows_per_block, output_height);
-            let block_height = block_bottom - block_top;
-            let in_block_height = min(block_height + 2 * radius as usize, input_height - block_top);
-
-            // Extract input block
-            let mut input_block = vec![0u8; in_tile_width * in_block_height];
-            for y in 0..in_block_height {
-                let src_y = block_top + y;
-                if src_y < input_height {
-                    for x in 0..in_tile_width {
-                        input_block[y * in_tile_width + x] =
-                            input_column[src_y * in_tile_width + x];
-                    }
-                }
-            }
-
-            block_tasks.push((
-                input_block,
-                in_tile_width,
-                in_block_height,
-                block_top,
-                block_height,
-                col,
-                out_tile_width,
-            ));
-            block_top += rows_per_block;
-        }
-
-        // Process blocks in parallel using rayon::scope
-        let inset_ref = &inset_data;
-        let output_buffer_ref = &output_buffer;
-
-        rayon::scope(|s| {
-            for (input_block, in_width, in_height, b_top, b_height, c, o_width) in block_tasks {
-                let output_buf_clone = Arc::clone(output_buffer_ref);
                 s.spawn(move |_| {
-                    let mut output_block = vec![0u8; o_width * b_height];
-
                     process_block::<O, C>(
-                        &input_block,
+                        input_block,
                         radius,
                         percentile,
                         support,
-                        inset_ref,
+                        inset,
                         out_tile_size_y,
-                        &mut output_block,
+                        output_block,
                     );
-
-                    // Copy to output buffer
-                    let mut output_lock = output_buf_clone.lock().unwrap();
-                    for y in 0..b_height {
-                        for x in 0..o_width {
-                            let out_y = b_top + y;
-                            let out_x = c + x;
-                            if out_y < output_height && out_x < output_width {
-                                output_lock[out_y * output_width + out_x] =
-                                    output_block[y * o_width + x];
-                            }
-                        }
-                    }
                 });
             }
-        });
-
-        col += out_tile_size_x;
-    }
-
-    // Copy output buffer to output image
-    let final_output = output_buffer.lock().unwrap();
-    for y in 0..output_height {
-        for x in 0..output_width {
-            output.put_pixel(
-                x as u32,
-                y as u32,
-                Luma([final_output[y * output_width + x]]),
-            );
         }
-    }
+    });
 }
 
-fn fast_isotropic_median_filter_simple<C: Primitive>(
+fn fast_isotropic_median_filter_simple<C: Primitive + Ord + Send + Sync>(
     input: &Gray<C>,
     percentile: f32,
     output: &mut Gray<C>,
