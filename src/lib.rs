@@ -19,11 +19,11 @@
     clippy::cast_lossless
 )]
 
-use image::{GenericImage, GenericImageView, GrayImage, ImageBuffer, Luma, Primitive, SubImage};
+use image::{GenericImage, GenericImageView, ImageBuffer, Luma, Primitive, SubImage};
 use rayon;
 use std::cmp::{max, min};
 use std::fmt::Display;
-use std::ops::{AddAssign, IndexMut, Shl, Shr, SubAssign};
+use std::ops::{AddAssign, Deref, DerefMut, IndexMut, Shl, Shr, SubAssign};
 use std::sync::{Arc, Mutex};
 
 // The fast isotropic median filter is built on several techniques working
@@ -71,6 +71,20 @@ struct PixelOffset {
     dy: i8,
 }
 
+impl PixelOffset {
+    fn to_u16(self) -> u16 {
+        u16::from_ne_bytes([self.dx as u8, self.dy as u8])
+    }
+
+    fn from_u16(value: u16) -> Self {
+        let [dx, dy] = value.to_ne_bytes();
+        PixelOffset {
+            dx: dx as i8,
+            dy: dy as i8,
+        }
+    }
+}
+
 trait OrdinalType:
     'static
     + Primitive
@@ -113,7 +127,7 @@ trait OrdinalType:
     );
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
-    fn incorporate_forwarded_solutions<C: Primitive>(
+    fn incorporate_forwarded_solutions(
         omnigram: &[PackedCoord],
         radius: u32,
         threshold: u32,
@@ -121,7 +135,7 @@ trait OrdinalType:
         offset_x: i32,
         offset_y: i32,
         piv: Self,
-        ct: &mut i32,
+        ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self);
 }
 
@@ -213,7 +227,7 @@ impl OrdinalType for u8 {
         );
     }
 
-    fn incorporate_forwarded_solutions<C: Primitive>(
+    fn incorporate_forwarded_solutions(
         omnigram: &[PackedCoord],
         radius: u32,
         threshold: u32,
@@ -221,7 +235,7 @@ impl OrdinalType for u8 {
         offset_x: i32,
         offset_y: i32,
         piv: Self,
-        ct: &mut i32,
+        ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self) {
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
@@ -322,15 +336,15 @@ impl OrdinalType for u16 {
         count[col as usize] = count_val;
     }
 
-    fn incorporate_forwarded_solutions<C: Primitive>(
+    fn incorporate_forwarded_solutions(
         omnigram: &[PackedCoord],
         radius: u32,
         threshold: u32,
         col: u32,
-        offset_x: i32,
-        offset_y: i32,
+        _offset_x: i32,
+        _offset_y: i32,
         mut piv: Self,
-        ct: &mut i32,
+        ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self) {
         // 16-bit ordinal image.
         // We've found the solution for this pixel, so we can write it to the
@@ -447,7 +461,7 @@ fn find_rank<O: OrdinalType>(
     rank: u16,
     count_col_ptr: &mut u16,
     pivot_col_ptr: &mut O,
-) -> O {
+) -> u16 {
     let mut count_val = *count_col_ptr;
     let mut pivot_val = *pivot_col_ptr << O::ORDINAL_SHIFT;
 
@@ -467,17 +481,16 @@ fn find_rank<O: OrdinalType>(
     match direction {
         SearchDirection::Downward => {
             while count_val >= rank {
-                for neg_ind in (1..=O::PIVOT_STEP.cast_to_usize()).map(O::cast_from_usize) {
-                    let i = pivot_val - neg_ind;
-                    if value_in_range(omnigram[i.cast_to_usize()], col, row, threshold) {
+                for neg_ind in 1..=O::PIVOT_STEP.cast_to_usize() {
+                    let i = pivot_val.cast_to_usize() - neg_ind;
+                    if value_in_range(omnigram[i], col, row, threshold) {
                         count_val -= 1;
                         if count_val < rank {
                             println!(
                                 "DEBUG: Downward - found solution at idx={}, count_val={}",
-                                pivot_val - neg_ind,
-                                count_val
+                                i, count_val
                             );
-                            return i;
+                            return i as u16;
                         }
                     }
                 }
@@ -490,16 +503,16 @@ fn find_rank<O: OrdinalType>(
         }
         SearchDirection::Upward => {
             while count_val < rank {
-                for ind in (0..O::PIVOT_STEP.cast_to_usize()).map(O::cast_from_usize) {
-                    let i = pivot_val + ind;
-                    if value_in_range(omnigram[i.cast_to_usize()], col, row, threshold) {
+                for ind in 0..O::PIVOT_STEP.cast_to_usize() {
+                    let i = pivot_val.cast_to_usize() + ind;
+                    if value_in_range(omnigram[i], col, row, threshold) {
                         count_val += 1;
                         if count_val >= rank {
                             println!(
                                 "DEBUG: Upward - found solution at idx={}, count_val={}",
                                 i, count_val
                             );
-                            return i;
+                            return i as u16;
                         }
                     }
                 }
@@ -527,7 +540,7 @@ fn search_up_down<O: OrdinalType>(
     omnigram: &[PackedCoord],
     pivot_col_ptr: &mut O,
     count_col_ptr: &mut u16,
-) -> O {
+) -> u16 {
     find_rank(
         if *count_col_ptr < rank {
             SearchDirection::Upward
@@ -587,7 +600,7 @@ fn update_counts<O: OrdinalType>(
 //   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
 //
 fn transpose_first_rows<O: OrdinalType>(
-    ordinal_input: &Gray<O>,
+    ordinal_input: ReadViewGray<O>,
     radius: u32,
     inset: &[u8],
     pixels_left: &mut [O],
@@ -597,6 +610,9 @@ fn transpose_first_rows<O: OrdinalType>(
 
     let output_width = ordinal_input.width() - 2 * radius;
     let zeros = [O::ZERO; 256];
+
+    let ordinal_input_full = ordinal_input.inner();
+    let (ordinal_input_x, ordinal_input_y) = ordinal_input.offsets();
 
     // Process pixels in (kBlockSize x kBlockSize) blocks
     for row in (0..kernel_width_ceil).step_by(O::BLOCK_SIZE as usize) {
@@ -608,11 +624,14 @@ fn transpose_first_rows<O: OrdinalType>(
             if row + dy > 2 * radius {
                 pl[dy as usize] = &zeros;
                 pr[dy as usize] = &zeros;
+                continue;
             }
             let dr = (row + dy).abs_diff(radius);
             let inset_v = inset[dr as usize];
-            pl[dy as usize] = &ordinal_input.as_raw()
-                [usize::from(inset_v) + ((row + dy) * ordinal_input.width()) as usize - 1..];
+            pl[dy as usize] = &ordinal_input_full.as_raw()[usize::from(inset_v)
+                + ((row + dy + ordinal_input_y) * ordinal_input_full.width() + ordinal_input_x)
+                    as usize
+                - 1..];
         }
 
         // Steps through blocks and shears/transposes into buffers.
@@ -722,17 +741,18 @@ fn solve_first_row<O: OrdinalType, C: Primitive>(
     }
 }
 
-fn search_up_down_row<O: OrdinalType>(
+fn search_up_down_row<O: OrdinalType, C: Primitive>(
     row: u32,
     radius: u32,
     output_width: u32,
     threshold: u32,
     rank: u16,
     omnigram: &[PackedCoord],
-    pivot: &mut [O],
-    count: &mut [u16],
-    cardinal_output: &mut [u8],
-    ordinal_to_cardinal_lut: &[u8],
+    pivot: &mut [O; MAX_OUTPUT_TILE_COLS as usize],
+    count: &mut [u16; MAX_OUTPUT_TILE_COLS as usize],
+    ordinal_to_cardinal_lut: &[C],
+    mut last_row_offsets: Option<&mut [PixelOffset]>,
+    mut cardinal_output: WriteViewGray<C>,
 ) {
     for col in 0..output_width {
         let ordinal_output = search_up_down(
@@ -744,12 +764,18 @@ fn search_up_down_row<O: OrdinalType>(
             &mut pivot[col as usize],
             &mut count[col as usize],
         );
-        cardinal_output[(row * output_width + col) as usize] =
-            ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
+        // Inverts the ordinal transform for this pixel and writes to output.
+        if let Some(ref mut offsets) = last_row_offsets {
+            offsets[col as usize] = PixelOffset::from_u16(ordinal_output);
+        } else {
+            cardinal_output.put_pixel(
+                col,
+                row,
+                Luma([ordinal_to_cardinal_lut[usize::from(ordinal_output)]]),
+            );
+        }
     }
 }
-
-// Done up to here
 
 fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: Primitive>(
     ordinal_input: ReadViewGray<O>,
@@ -761,7 +787,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: Primitive>(
     first_row_offsets: bool,
     last_row_offsets: bool,
     offsets: &mut [PixelOffset],
-    cardinal_output: WriteViewGray<C>,
+    mut cardinal_output: WriteViewGray<C>,
 ) {
     let (input_width, input_height) = ordinal_input.dimensions();
     let (output_width, output_height) = cardinal_output.dimensions();
@@ -799,7 +825,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: Primitive>(
             let offset_x = i32::from(offsets[col as usize].dx);
             let offset_y = i32::from(offsets[col as usize].dy);
 
-            let mut piv = ordinal_input
+            let piv = ordinal_input
                 .get_pixel(col + radius + offset_x as u32, radius + offset_y as u32)[0];
             let mut ct = rank - 1;
 
@@ -824,158 +850,133 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: Primitive>(
             ordinal_to_cardinal_lut,
             &mut pivot,
             &mut count,
-            cardinal_output,
+            cardinal_output.sub_image(0, 0, cardinal_output.width(), cardinal_output.height()),
         );
     }
 
-    // Process remaining rows
     for row in 1..output_height {
-        update_counts(ordinal_input, radius, row, inset, &pivot, &mut count);
+        // Updates 'counts' array from previous row.
+        update_counts(ordinal_input, radius, row - 1, inset, &pivot, &mut count);
 
         let encode = last_row_offsets && row == output_height - 1;
 
-        if encode {
-            // Temporarily store ordinal values in last_row_offsets
-            for col in 0..output_width {
-                let ordinal_output = search_up_down(
-                    col + radius,
-                    row + radius,
-                    threshold,
-                    rank,
-                    omnigram,
-                    &mut pivot[col as usize],
-                    &mut count[col as usize],
-                );
-
-                // Store as bytes in PixelOffset
-                let bytes = ordinal_output.to_le_bytes();
-                if last_row_offsets {
-                    offsets[col as usize].dx = bytes[0] as i8;
-                    offsets[col as usize].dy = bytes[1] as i8;
-                }
-            }
-        } else {
-            for col in 0..output_width {
-                let ordinal_output = search_up_down(
-                    col as i32 + radius,
-                    row as i32 + radius,
-                    threshold,
-                    rank,
-                    omnigram,
-                    &mut pivot[col],
-                    &mut count[col],
-                );
-                cardinal_output[row * output_width + col] =
-                    ordinal_to_cardinal_lut[ordinal_output as usize];
-            }
-        }
+        // Using pivots and counts as a starting point, searches the compound
+        // histogram for solutions for this output column.
+        search_up_down_row(
+            row,
+            radius,
+            output_width,
+            threshold,
+            rank,
+            omnigram,
+            &mut pivot,
+            &mut count,
+            ordinal_to_cardinal_lut,
+            encode.then_some(offsets),
+            cardinal_output.sub_image(0, 0, cardinal_output.width(), cardinal_output.height()),
+        );
     }
 
-    // Convert stored ordinal values to offsets
+    // If this is not the last tile in the column, finds the offset of the
+    // solution for each output pixel in the last row.
     if last_row_offsets {
         for col in 0..output_width {
-            // Reconstruct ordinal value from bytes
-            let ordv = ((offsets[col].dy as u8 as u16) << 8) | (offsets[col].dx as u8 as u16);
-            let hv = omnigram[ordv as usize];
-            let x = (hv & 0xFF) as i32;
-            let y = (hv >> 8) as i32;
+            let ordv = offsets[col as usize].to_u16();
+            let [x, y] = omnigram[ordv as usize].xy();
 
-            let offset_x = x - (col as i32 + radius);
-            let offset_y = y - (output_height as i32 - 1 + radius);
+            let offset_x = x - (col + radius);
+            let offset_y = y - (output_height - 1 + radius);
 
-            offsets[col].dx = offset_x as i8;
-            offsets[col].dy = offset_y as i8;
+            offsets[col as usize] = PixelOffset {
+                dx: offset_x as i8,
+                dy: offset_y as i8,
+            };
         }
     }
 }
 
-fn process_block<O: OrdinalType, C: Primitive>(
+fn copy_contents<P>(
+    src: SubImage<impl Deref<Target: GenericImageView<Pixel = P>>>,
+    mut dst: SubImage<impl DerefMut<Target: GenericImage<Pixel = P> + Sized>>,
+) {
+    // TODO: Optimize with bulk row copies perhaps.
+    for (x, y, pixel) in src.pixels() {
+        dst.put_pixel(x, y, pixel);
+    }
+}
+
+fn process_block<O: OrdinalType, C: Primitive + Ord>(
     input_block: ReadViewGray<C>,
     radius: u32,
     percentile: f32,
     support: i32,
     inset: &[u8],
     out_tile_size_y: usize,
-    mut output_block: WriteViewGray<C>,
+    output_block: WriteViewGray<C>,
 ) {
     // Multiple of 32 bytes for SIMD friendliness.
-    let k_tile_width_alignment = 16 / std::mem::size_of::<O>();
+    let tile_width_alignment = 16 / std::mem::size_of::<O>();
     let output_block_height = output_block.height() as usize;
     let in_tile_size_y = out_tile_size_y + 2 * radius as usize;
 
     // If the blocks are not aligned, we need to operate on padded copies.
-    let output_block_orig = output_block;
-    let mut input_block_padded: Option<Gray<C>> = None;
-    let mut output_block_padded: Option<Gray<C>> = None;
-    let needs_padding = output_block.width() as usize % k_tile_width_alignment != 0;
-    let input_block_view;
-    let mut output_block_view;
-    if needs_padding {
-        let pad = k_tile_width_alignment - (output_block.width() as usize % k_tile_width_alignment);
-        input_block_padded = Some(ImageBuffer::new(
-            (input_block.width() + pad as u32),
-            input_block.height(),
-        ));
-        output_block_padded = Some(ImageBuffer::new(
-            (output_block.width() + pad as u32),
-            output_block.height(),
-        ));
-        // Copy contents (assuming a copy function or manual loop)
-        for y in 0..input_block.height() {
-            for x in 0..input_block.width() {
-                input_block_padded
-                    .as_mut()
-                    .unwrap()
-                    .put_pixel(x, y, *input_block.get_pixel(x, y));
-            }
-        }
-        input_block_view = input_block_padded.as_ref().unwrap().view(
-            0,
-            0,
-            input_block_padded.as_ref().unwrap().width(),
-            input_block_padded.as_ref().unwrap().height(),
-        );
-        output_block_view = output_block_padded.as_mut().unwrap().view(
-            0,
-            0,
-            output_block_padded.as_ref().unwrap().width(),
-            output_block_padded.as_ref().unwrap().height(),
-        );
-    } else {
-        input_block_view = input_block;
-        output_block_view = output_block;
-    }
-    let in_tile_size_x = input_block_view.width() as usize;
+    let mut input_block_padded;
+    let mut output_block_padded;
+    let (input_block, mut output_block, output_block_orig) =
+        if output_block.width() as usize % tile_width_alignment != 0 {
+            let pad = tile_width_alignment - (output_block.width() as usize % tile_width_alignment);
+            input_block_padded = Gray::new(input_block.width() + pad as u32, input_block.height());
+            output_block_padded =
+                ImageBuffer::new(output_block.width() + pad as u32, output_block.height());
+            copy_contents(
+                input_block,
+                input_block_padded.sub_image(
+                    0,
+                    0,
+                    input_block_padded.width(),
+                    input_block_padded.height(),
+                ),
+            );
+            (
+                input_block_padded.view(
+                    0,
+                    0,
+                    input_block_padded.width(),
+                    input_block_padded.height(),
+                ),
+                output_block_padded.sub_image(
+                    0,
+                    0,
+                    output_block_padded.width(),
+                    output_block_padded.height(),
+                ),
+                Some(output_block),
+            )
+        } else {
+            (input_block, output_block, None)
+        };
+    let in_tile_size_x = input_block.width() as usize;
 
     // Allocates buffers for this thread.
     let mut input_ordinal = Gray::<O>::new(in_tile_size_x as u32, in_tile_size_y as u32);
 
     // Lookup table for inverse ordinal transform.
-    let mut ordinal_to_cardinal_lut =
-        vec![C::default(); input_ordinal.width() as usize * input_ordinal.height() as usize];
-    let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block_view.width() as usize];
+    let mut ordinal_to_cardinal_lut = vec![C::zero(); input_ordinal.len()];
+    let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block.width() as usize];
 
     // Steps down the column of tiles, processing them sequentially.
     let mut row = 0;
     while row < output_block_height {
         let out_tile_height = min(row + out_tile_size_y, output_block_height) - row;
         let in_tile_height = out_tile_height + 2 * radius as usize;
-        let input_tile = input_block_view.view(
-            0,
-            row as u32,
-            input_block_view.width(),
-            in_tile_height as u32,
-        );
-        let mut output_tile = output_block_view.view(
-            0,
-            row as u32,
-            output_block_view.width(),
-            out_tile_height as u32,
-        );
+        let input_tile =
+            input_block.view(0, row as u32, input_block.width(), in_tile_height as u32);
+        let output_tile =
+            output_block.sub_image(0, row as u32, output_block.width(), out_tile_height as u32);
         assert_eq!(input_tile.width(), output_tile.width() + 2 * radius);
         assert_eq!(input_tile.height(), output_tile.height() + 2 * radius);
         let mut input_ordinal_cropped =
-            input_ordinal.view(0, 0, input_tile.width(), input_tile.height());
+            input_ordinal.sub_image(0, 0, input_tile.width(), input_tile.height());
 
         // The sorted_coords array can be thought of as an "omnigram"; any
         // element of the binary histogram of any region of the ordinal image
@@ -988,17 +989,27 @@ fn process_block<O: OrdinalType, C: Primitive>(
 
         // For the base pointer of the omnigram, we want to inset by kHistPad, but
         // also align to a multiple of 32 bytes for optimal SIMD performance.
-        let base_offset = HIST_PAD;
-        let alignment_offset = (32 - ((base_offset * std::mem::size_of::<PackedCoord>()) % 32))
-            / std::mem::size_of::<PackedCoord>();
-        let omnigram_start = base_offset + alignment_offset;
-        let omnigram = &mut sorted_coords[omnigram_start..omnigram_start + tile_size];
+        let mut omnigram = &mut sorted_coords[HIST_PAD..];
+        let base = omnigram.as_ptr().align_offset(32);
+        omnigram = &mut omnigram[base..][..tile_size];
 
         ordinal_transform_simple(
             input_tile,
-            input_ordinal_cropped,
+            input_ordinal_cropped.sub_image(
+                0,
+                0,
+                input_ordinal_cropped.width(),
+                input_ordinal_cropped.height(),
+            ),
             &mut ordinal_to_cardinal_lut,
             omnigram,
+        );
+
+        let input_ordinal_cropped = input_ordinal_cropped.view(
+            0,
+            0,
+            input_ordinal_cropped.width(),
+            input_ordinal_cropped.height(),
         );
 
         if FEED_FORWARD {
@@ -1037,15 +1048,13 @@ fn process_block<O: OrdinalType, C: Primitive>(
         row += out_tile_size_y;
     }
 
-    if needs_padding {
-        // Copy contents back
-        for y in 0..output_block_orig.height() {
-            for x in 0..output_block_orig.width() {
-                output_block_orig.put_pixel(x, y, *output_block_view.get_pixel(x, y));
-            }
-        }
+    if let Some(output_block_orig) = output_block_orig {
+        // CopyContents(output_block.ReadView(), output_block_orig);
+        copy_contents(output_block, output_block_orig);
     }
 }
+
+// Done up to here
 
 fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: Primitive>(
     input: &Gray<C>,
