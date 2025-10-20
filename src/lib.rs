@@ -535,145 +535,127 @@ fn transpose_first_rows<O: OrdinalType>(
     }
 }
 
-// Done up to here
-
-/// Public API: Apply fast isotropic median filter to a grayscale image
-pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
-    let radius = radius as i32;
-    if radius < 1 || radius > MAXIMUM_FILTER_RADIUS {
-        panic!("Radius must be in range [1..{}]", MAXIMUM_FILTER_RADIUS);
-    }
-
-    let (width, height) = img.dimensions();
-    let output_width = width;
-    let output_height = height;
-
-    // Create padded input
-    let input_width = width + 2 * radius as u32;
-    let input_height = height + 2 * radius as u32;
-    let mut input_padded = GrayImage::new(input_width, input_height);
-
-    // Copy original image to center of padded image
-    for y in 0..height {
-        for x in 0..width {
-            input_padded.put_pixel(x + radius as u32, y + radius as u32, *img.get_pixel(x, y));
-        }
-    }
-
-    let mut output = GrayImage::new(output_width, output_height);
-
-    fast_isotropic_median_filter_simple(&input_padded, 0.5, &mut output);
-
-    output
-}
-
 fn solve_first_row<O: OrdinalType>(
-    ordinal_input: &[O],
-    input_width: usize,
-    rank: i32,
+    ordinal_input: &Gray<O>,
+    rank: u16,
     support: i32,
-    omnigram: &[u16],
+    omnigram: &[PackedCoord],
     inset: &[u8],
     ordinal_to_cardinal_lut: &[u8],
     pivot: &mut [O],
     count: &mut [u16],
-    cardinal_output: &mut [u8],
-    output_width: usize,
+    mut cardinal_output: WriteViewGray<u8>,
 ) {
-    let radius = ((input_width - output_width) / 2) as i32;
-    let threshold = threshold_for_radius(radius);
-    let kernel_width_ceil = ((2 * radius + 16) & !15) as usize;
+    let output_width = cardinal_output.width();
+    assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
-    // Solve first pixel
-    if O::ORDINAL_SHIFT > 0 {
-        // u8 path
-        let ordinal_u8: Vec<u8> = ordinal_input.iter().map(|x| x.to_usize() as u8).collect();
-        let mut pivot_u8 = vec![0u8; output_width];
-        solve_first_pixel_u8(
-            &ordinal_u8,
-            input_width,
-            input_width,
-            rank,
+    // Note: for reference, the entire first row could be solved "brute-force"
+    // as follows:
+    //
+    //     for (int col = 0; col < output_width; ++col) {
+    //       SolveFirstPixel(ordinal_input, rank, support, omnigram,
+    //       inset,
+    //                               ordinal_to_cardinal_lut, pivot,
+    //                               count, cardinal_output, col);
+    //     }
+
+    O::solve_first_pixel(
+        ordinal_input.view(0, 0, ordinal_input.width(), ordinal_input.height()),
+        rank as u16,
             support,
             omnigram,
             inset,
             ordinal_to_cardinal_lut,
-            &mut pivot_u8,
+        pivot,
             count,
             cardinal_output,
-            output_width,
             0,
         );
-        pivot[0] = O::from_usize(pivot_u8[0] as usize);
-    } else {
-        // u16 path
-        let ordinal_u16: Vec<u16> = ordinal_input.iter().map(|x| x.to_usize() as u16).collect();
-        let mut pivot_u16 = vec![0u16; output_width];
-        solve_first_pixel_u16(
-            &ordinal_u16,
-            input_width,
-            input_width,
-            rank,
-            support,
-            omnigram,
-            inset,
-            ordinal_to_cardinal_lut,
-            &mut pivot_u16,
-            count,
-            cardinal_output,
-            output_width,
-            0,
-        );
-        pivot[0] = O::from_usize(pivot_u16[0] as usize);
-    }
 
     let mut pivot_val = pivot[0];
     let mut count_val = count[0];
 
-    // Transpose first rows for efficient stepping
-    let mut pixels_left = vec![O::default(); output_width * kernel_width_ceil];
-    let mut pixels_right = vec![O::default(); output_width * kernel_width_ceil];
+    let radius = (ordinal_input.width() - cardinal_output.width()) / 2;
+    let threshold = threshold_for_radius(radius);
+    let kernel_width_ceil = (2 * radius + 16) & !15;
+
+    // Rearranges the pixels in the top 'kernel_width' rows.
+    let mut pixels_left = vec![O::ZERO; (output_width * kernel_width_ceil) as usize];
+    let mut pixels_right = vec![O::ZERO; (output_width * kernel_width_ceil) as usize];
 
     transpose_first_rows(
         ordinal_input,
-        input_width,
         radius,
         inset,
         &mut pixels_left,
         &mut pixels_right,
-        output_width,
     );
 
-    // Walk across the row
+    // Walks across the row, updating pivot and count for each output pixel.
     for col in 1..output_width {
-        let pixels_left_offset = col * kernel_width_ceil;
-        let pixels_right_offset = col * kernel_width_ceil;
+        let pixels_left_ptr = &pixels_left[(col * kernel_width_ceil) as usize..];
+        let pixels_right_ptr = &pixels_right[(col * kernel_width_ceil) as usize..];
 
         for row in 0..=2 * radius as usize {
-            if pixels_left[pixels_left_offset + row].to_usize() < pivot_val.to_usize() {
-                count_val = count_val.saturating_sub(1);
+            if pixels_left_ptr[row] < pivot_val {
+                count_val -= 1;
             }
-            if pixels_right[pixels_right_offset + row].to_usize() < pivot_val.to_usize() {
+            if pixels_right_ptr[row] < pivot_val {
                 count_val += 1;
             }
         }
 
-        pivot[col] = pivot_val;
-        count[col] = count_val;
+        pivot[col as usize] = pivot_val;
+        count[col as usize] = count_val;
 
         let ordinal_output = search_up_down(
-            col as i32 + radius,
-            radius,
+            col + radius,
+            0 + radius,
             threshold,
             rank,
             omnigram,
-            &mut pivot[col],
-            &mut count[col],
+            &mut pivot[col as usize],
+            &mut count[col as usize],
         );
 
-        pivot_val = pivot[col];
-        count_val = count[col];
-        cardinal_output[col] = ordinal_to_cardinal_lut[ordinal_output as usize];
+        pivot_val = pivot[col as usize];
+        count_val = count[col as usize];
+        cardinal_output.put_pixel(
+            col,
+            0,
+            Luma([ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()]]),
+        );
+    }
+}
+
+fn search_up_down_row<O: OrdinalType>(
+    row: u32,
+    radius: u32,
+    output_width: u32,
+    threshold: u32,
+    rank: u16,
+    omnigram: &[PackedCoord],
+    pivot: &mut [O],
+    count: &mut [u16],
+    cardinal_output: &mut [u8],
+    ordinal_to_cardinal_lut: &[u8],
+) {
+    for col in 0..output_width {
+        let ordinal_output = search_up_down(
+            col + radius,
+            row + radius,
+            threshold,
+            rank,
+            omnigram,
+            &mut pivot[col as usize],
+            &mut count[col as usize],
+        );
+        cardinal_output[(row * output_width + col) as usize] =
+            ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
+    }
+}
+
+// Done up to here
     }
 }
 
