@@ -13,6 +13,7 @@ unsafe extern "C" {
     );
 }
 
+#[must_use] 
 pub fn median_filter_cpp_rs(img: &GrayImage, radius: u32) -> GrayImage {
     let (w, h) = img.dimensions();
     let src_step = w;

@@ -133,10 +133,10 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
   const uint16_t* histp = omnigram + pivot_val;
 
   // Debug output matching Rust
-  printf("DEBUG find_rank: direction=%s, col=%d, row=%d, threshold=%d, rank=%d, initial_count=%d, initial_pivot=%d, shifted_pivot=%d, omnigram_len=%zu\n",
-         direction == kSearchDownward ? "Downward" : "Upward",
-         col, row, threshold, rank, count_val, *pivot_col_ptr, pivot_val,
-         static_cast<size_t>(65536)); // Note: omnigram length is fixed at 65536 in C++
+  // printf("DEBUG find_rank: direction=%s, col=%d, row=%d, threshold=%d, rank=%d, initial_count=%d, initial_pivot=%d, shifted_pivot=%d, omnigram_len=%zu\n",
+  //        direction == kSearchDownward ? "Downward" : "Upward",
+  //        col, row, threshold, rank, count_val, *pivot_col_ptr, pivot_val,
+  //        static_cast<size_t>(65536)); // Note: omnigram length is fixed at 65536 in C++
 
   if (direction == kSearchDownward) {
      assert(pivot_val >= kPivotStep);
@@ -144,14 +144,14 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
       for (int ind = -1; ind >= -kPivotStep; --ind) {
         count_val -= ValueInRange(histp[ind], col, row, threshold);
         if (count_val < rank) {
-          printf("DEBUG: Downward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
+          // printf("DEBUG: Downward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
           return pivot_val + ind;
         }
       }
 
       pivot_val -= kPivotStep;
       histp -= kPivotStep;
-      printf("DEBUG: Downward - stepped pivot to %d\n", pivot_val);
+      // printf("DEBUG: Downward - stepped pivot to %d\n", pivot_val);
        assert(pivot_val > 0);
       *count_col_ptr = count_val;
       *pivot_col_ptr = pivot_val >> kOrdinalShift;
@@ -162,21 +162,21 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
       for (int ind = 0; ind < kPivotStep; ++ind) {
         count_val += ValueInRange(histp[ind], col, row, threshold);
         if (count_val >= rank) {
-          printf("DEBUG: Upward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
+          // printf("DEBUG: Upward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
           return pivot_val + ind;
         }
       }
 
       pivot_val += kPivotStep;
       histp += kPivotStep;
-      printf("DEBUG: Upward - stepped pivot to %d\n", pivot_val);
+      // printf("DEBUG: Upward - stepped pivot to %d\n", pivot_val);
        assert(pivot_val < 65536);
       *count_col_ptr = count_val;
       *pivot_col_ptr = pivot_val >> kOrdinalShift;
     }
   }
   // Either inner loop should eventually return; we shouldn't reach this point.
-  printf("DEBUG: find_rank failed - count_val=%d, rank=%d, pivot_val=%d\n", count_val, rank, pivot_val);
+  // printf("DEBUG: find_rank failed - count_val=%d, rank=%d, pivot_val=%d\n", count_val, rank, pivot_val);
   throw std::runtime_error("End of FindRank() unexpectedly reached!");
 }
 
@@ -297,15 +297,6 @@ void SolveFirstPixel(ReadViewGrayU8 ordinal_input, int rank, int support,
       break;
     }
   }
-
-  // Debug output matching Rust
-  printf("DEBUG solve_first_pixel_u8: col=%d, radius=%d, threshold=%d, rank=%d, pivot=%d, count=%d\n",
-         col, radius, ThresholdForRadius(radius), rank, pivot[col], count[col]);
-  printf("DEBUG omnigram first 10 values: ");
-  for (int i = 0; i < std::min(10, 65536); ++i) {
-    printf("%d ", omnigram[i]);
-  }
-  printf("\n");
 
   // Finds the exact solution in the omnigram and writes to output.
   // TODO: This is slight overkill. We know the solution is in the
@@ -749,7 +740,6 @@ void FastIsotropicMedianFilterSimpleImpl(ReadViewGray<cardinal_t> input,
 
   // Loops through columns of tiles.
   for (int col = 0; col < output_width; col += out_tile_size_x) {
-    // Constructs cropped column views.
     ReadViewGray<cardinal_t> input_column =
         FastCrop(input, col, 0, col + in_tile_size_x, input_height);
     WriteViewGray<cardinal_t> output_column =

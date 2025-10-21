@@ -1,3 +1,5 @@
+use color_backtrace::BacktracePrinter;
+use color_backtrace::default_output_stream;
 use image::GrayImage;
 use median_filter::ffi::median_filter_cpp_rs;
 use median_filter::median_filter;
@@ -26,6 +28,21 @@ fn random_img(max_width: u32, max_height: u32) -> impl Strategy<Value = Printabl
             move |pixels| PrintableImg(GrayImage::from_vec(width, height, pixels).unwrap()),
         )
     })
+}
+
+#[ctor::ctor]
+fn init() {
+    BacktracePrinter::default()
+        .add_frame_filter(Box::new(|frames| {
+            // only preserve my own frames
+            frames.retain(|frame| {
+                frame
+                    .filename
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with(env!("CARGO_MANIFEST_DIR")))
+            });
+        }))
+        .install(default_output_stream());
 }
 
 #[property_test]

@@ -1,4 +1,4 @@
-use median_filter::median_filter;
+use median_filter::{median_filter, median_filter_cpp_rs};
 
 fn main() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap();
@@ -9,10 +9,10 @@ fn main() {
         .to_luma8();
 
     // Set the median filter radius
-    let radius = 10;
+    let radius = 50;
 
     // Apply the median filter
-    median_filter(&img, radius)
+    median_filter_cpp_rs(&img, radius)
         .save("rincon.out.png")
         .expect("Failed to save rincon.out.png");
 

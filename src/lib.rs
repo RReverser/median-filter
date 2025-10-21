@@ -15,17 +15,17 @@
 #![warn(
     trivial_casts,
     trivial_numeric_casts,
-    clippy::unnecessary_cast,
-    clippy::cast_lossless,
+    clippy::pedantic,
+    clippy::nursery,
     unused_qualifications
 )]
-#![expect(clippy::too_many_arguments)]
+#![expect(clippy::too_many_arguments, clippy::similar_names)]
 
 // FFI to existing C++ implementation
 pub mod ffi;
 pub use ffi::median_filter_cpp_rs;
 
-use image::GrayImage;
+use image::{GenericImageView, GrayImage};
 use ndarray::{
     Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
@@ -65,6 +65,8 @@ const FEED_FORWARD: bool = true;
 // pixels, but in principle it could go as high as 248x248.
 const MAX_OUTPUT_TILE_COLS: usize = 248;
 
+const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 65536;
+
 // The 'FindRank()' function that searches the compound histogram is templatized
 // by search direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,13 +82,15 @@ struct PixelOffset {
 }
 
 impl PixelOffset {
-    fn to_u16(self) -> u16 {
+    #[expect(clippy::cast_sign_loss)]
+    const fn to_u16(self) -> u16 {
         u16::from_ne_bytes([self.dx as u8, self.dy as u8])
     }
 
-    fn from_u16(value: u16) -> Self {
+    #[expect(clippy::cast_possible_wrap)]
+    const fn from_u16(value: u16) -> Self {
         let [dx, dy] = value.to_ne_bytes();
-        PixelOffset {
+        Self {
             dx: dx as i8,
             dy: dy as i8,
         }
@@ -98,6 +102,7 @@ trait OrdinalType:
     + PrimInt
     + Shl<Output = Self>
     + Shr<Output = Self>
+    + Into<u16>
     + Into<usize>
     + Display
     + AddAssign
@@ -112,6 +117,10 @@ trait OrdinalType:
     type BlockSized<T: Copy + Default>: IndexMut<usize, Output = T> + Copy + Default;
 
     fn cast_from_usize(value: usize) -> Self;
+
+    fn cast_to_u16(self) -> u16 {
+        self.into()
+    }
 
     fn cast_to_usize(self) -> usize {
         self.into()
@@ -139,8 +148,8 @@ trait OrdinalType:
         radius: usize,
         threshold: usize,
         col: usize,
-        offset_x: i32,
-        offset_y: i32,
+        offset_x: isize,
+        offset_y: isize,
         piv: Self,
         ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self);
@@ -158,16 +167,20 @@ impl OrdinalType for u8 {
     const BLOCK_SIZE: usize = 16;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
+    #[expect(clippy::cast_possible_truncation)]
     fn cast_from_usize(value: usize) -> Self {
         if cfg!(debug_assertions) {
-            value.try_into().expect("value out of range")
+            value
+                .try_into()
+                .map_err(|_| value)
+                .expect("value out of range")
         } else {
             value as Self
         }
     }
 
     fn solve_first_pixel<C: PrimInt>(
-        ordinal_input: ReadViewGray<u8>,
+        ordinal_input: ReadViewGray<Self>,
         rank: u16,
         _support: usize,
         omnigram: &[PackedCoord],
@@ -191,29 +204,29 @@ impl OrdinalType for u8 {
 
         // Scans the histogram to find the index of the 'rank'th value.
         let mut ct = 0;
-        for (i, &h) in hist.iter().enumerate() {
+        for (h, i) in hist.iter().zip(0..) {
             ct += h;
             if ct >= rank {
-                pivot[col] = i as u8;
+                pivot[col] = i;
                 count[col] = ct - h;
                 break;
             }
         }
 
-        println!(
-            "DEBUG solve_first_pixel_u8: col={}, radius={}, threshold={}, rank={}, pivot={}, count={}",
-            col,
-            radius,
-            threshold_for_radius(radius),
-            rank,
-            pivot[col],
-            count[col]
-        );
-        print!("DEBUG omnigram first 10 values: ");
-        for i in 0..min(10, omnigram.len()) {
-            print!("{} ", omnigram[i].0);
-        }
-        println!();
+        // println!(
+        //     "DEBUG solve_first_pixel_u8: col={}, radius={}, threshold={}, rank={}, pivot={}, count={}",
+        //     col,
+        //     radius,
+        //     threshold_for_radius(radius),
+        //     rank,
+        //     pivot[col],
+        //     count[col]
+        // );
+        // print!("DEBUG omnigram first 10 values: ");
+        // for value in omnigram.iter().take(10) {
+        //     print!("{} ", value.0);
+        // }
+        // println!();
 
         // Finds the exact solution in the omnigram and writes to output.
         // TODO: This is slight overkill. We know the solution is in the
@@ -239,8 +252,8 @@ impl OrdinalType for u8 {
         radius: usize,
         threshold: usize,
         col: usize,
-        offset_x: i32,
-        offset_y: i32,
+        offset_x: isize,
+        offset_y: isize,
         piv: Self,
         ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self) {
@@ -250,8 +263,8 @@ impl OrdinalType for u8 {
         // we search, we keep track of the number of non-solution pixels that
         // are within the circular window, and decrement the count for the
         // original quantized pivot to match.
-        let target_x = col + radius + offset_x as usize;
-        let target_y = radius + offset_y as usize;
+        let target_x = (col + radius).wrapping_add_signed(offset_x);
+        let target_y = radius.wrapping_add_signed(offset_y);
         let target_xy = PackedCoord::new(target_x, target_y);
 
         let mut found = false;
@@ -263,8 +276,8 @@ impl OrdinalType for u8 {
                 break;
             }
             let [coords_x, coords_y] = coords_xy.xy();
-            let dx = coords_x - (col + radius);
-            let dy = coords_y - radius;
+            let dx = coords_x.abs_diff(col + radius);
+            let dy = coords_y.abs_diff(radius);
             if dx.pow(2) + dy.pow(2) <= threshold {
                 *ct -= 1;
             }
@@ -291,6 +304,7 @@ impl OrdinalType for u16 {
     const BLOCK_SIZE: usize = 8;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
+    #[expect(clippy::cast_possible_truncation)]
     fn cast_from_usize(value: usize) -> Self {
         if cfg!(debug_assertions) {
             value.try_into().expect("value out of range")
@@ -300,7 +314,7 @@ impl OrdinalType for u16 {
     }
 
     fn solve_first_pixel<C: PrimInt>(
-        ordinal_input: ReadViewGray<u16>,
+        ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
         _omnigram: &[PackedCoord],
@@ -335,8 +349,8 @@ impl OrdinalType for u16 {
         // Counts the number of pixels in the top left circular ROI that are below
         // the 'rank'th value.
         let mut count_val = 0;
-        for i in 0..rank_idx {
-            if top_left_pixels[i] < pivot_val {
+        for &pixel in &top_left_pixels[..rank_idx] {
+            if pixel < pivot_val {
                 count_val += 1;
             }
         }
@@ -350,8 +364,8 @@ impl OrdinalType for u16 {
         radius: usize,
         threshold: usize,
         col: usize,
-        _offset_x: i32,
-        _offset_y: i32,
+        _offset_x: isize,
+        _offset_y: isize,
         mut piv: Self,
         ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self) {
@@ -394,7 +408,7 @@ impl PackedCoord {
     fn new(x: usize, y: usize) -> Self {
         let x = u8::try_from(x).expect("x out of range");
         let y = u8::try_from(y).expect("y out of range");
-        PackedCoord(u16::from_ne_bytes([x, y]))
+        Self(u16::from_ne_bytes([x, y]))
     }
 
     fn xy(self) -> [usize; 2] {
@@ -432,7 +446,7 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
         let [col, row] = coord.xy();
         *sorted_value = pixel;
         *sorted_coord = coord;
-        ordinal_output[[row, col]] = O::cast_from_usize(i) >> O::ORDINAL_SHIFT;
+        ordinal_output[[row, col]] = O::cast_from_usize(i >> O::ORDINAL_SHIFT.cast_to_usize());
     }
 }
 
@@ -440,6 +454,11 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
 // For a pixel at offset (dx, dy) from the center, it is included iff:
 //   (dx * dx + dy * dy) <= threshold.
 // Radius = 1 is special-cased to avoid a square window shape.
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss
+)]
 fn threshold_for_radius(radius: usize) -> usize {
     if radius == 1 {
         1
@@ -450,8 +469,8 @@ fn threshold_for_radius(radius: usize) -> usize {
 
 fn value_in_range(v: PackedCoord, col: usize, row: usize, threshold: usize) -> bool {
     let mut v = v.xy();
-    v[0] -= col;
-    v[1] -= row;
+    v[0] = v[0].abs_diff(col);
+    v[1] = v[1].abs_diff(row);
     let [dx_sq, dy_sq] = v.map(|v| v.pow(2));
     dx_sq + dy_sq <= threshold
 }
@@ -467,72 +486,69 @@ fn find_rank<O: OrdinalType>(
     pivot_col_ptr: &mut O,
 ) -> u16 {
     let mut count_val = *count_col_ptr;
-    let mut pivot_val = *pivot_col_ptr << O::ORDINAL_SHIFT;
+    let mut pivot_val = pivot_col_ptr.cast_to_u16() << O::ORDINAL_SHIFT.cast_to_u16();
 
-    println!(
-        "DEBUG find_rank: direction={:?}, col={}, row={}, threshold={}, rank={}, initial_count={}, initial_pivot={}, shifted_pivot={}, omnigram_len={}",
-        direction,
-        col,
-        row,
-        threshold,
-        rank,
-        count_val,
-        pivot_col_ptr,
-        pivot_val,
-        omnigram.len()
-    );
+    // println!(
+    //     "DEBUG find_rank: direction={:?}, col={}, row={}, threshold={}, rank={}, initial_count={}, initial_pivot={}, shifted_pivot={}, omnigram_len={}",
+    //     direction,
+    //     col,
+    //     row,
+    //     threshold,
+    //     rank,
+    //     count_val,
+    //     pivot_col_ptr,
+    //     pivot_val,
+    //     omnigram.len()
+    // );
 
     match direction {
         SearchDirection::Downward => {
             while count_val >= rank {
-                for neg_ind in 1..=O::PIVOT_STEP.cast_to_usize() {
-                    let i = pivot_val.cast_to_usize() - neg_ind;
-                    if value_in_range(omnigram[i], col, row, threshold) {
+                for neg_ind in 1..=O::PIVOT_STEP.cast_to_u16() {
+                    let i = pivot_val - neg_ind;
+                    if value_in_range(omnigram[usize::from(i)], col, row, threshold) {
                         count_val -= 1;
                         if count_val < rank {
-                            println!(
-                                "DEBUG: Downward - found solution at idx={}, count_val={}",
-                                i, count_val
-                            );
-                            return i as u16;
+                            // println!(
+                            //     "DEBUG: Downward - found solution at idx={i}, count_val={count_val}"
+                            // );
+                            return i;
                         }
                     }
                 }
 
-                pivot_val -= O::PIVOT_STEP;
-                println!("DEBUG: Downward - stepped pivot to {}", pivot_val);
+                pivot_val -= O::PIVOT_STEP.cast_to_u16();
+                // println!("DEBUG: Downward - stepped pivot to {pivot_val}");
                 *count_col_ptr = count_val;
-                *pivot_col_ptr = pivot_val >> O::ORDINAL_SHIFT;
+                *pivot_col_ptr =
+                    O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT.cast_to_u16()));
             }
         }
         SearchDirection::Upward => {
             while count_val < rank {
-                for ind in 0..O::PIVOT_STEP.cast_to_usize() {
-                    let i = pivot_val.cast_to_usize() + ind;
-                    if value_in_range(omnigram[i], col, row, threshold) {
+                for ind in 0..O::PIVOT_STEP.cast_to_u16() {
+                    let i = pivot_val.cast_to_u16() + ind;
+                    if value_in_range(omnigram[usize::from(i)], col, row, threshold) {
                         count_val += 1;
                         if count_val >= rank {
-                            println!(
-                                "DEBUG: Upward - found solution at idx={}, count_val={}",
-                                i, count_val
-                            );
-                            return i as u16;
+                            // println!(
+                            //     "DEBUG: Upward - found solution at idx={i}, count_val={count_val}"
+                            // );
+                            return i;
                         }
                     }
                 }
 
-                pivot_val += O::PIVOT_STEP;
-                println!("DEBUG: Upward - stepped pivot to {}", pivot_val);
+                pivot_val += O::PIVOT_STEP.cast_to_u16();
+                // println!("DEBUG: Upward - stepped pivot to {pivot_val}");
                 *count_col_ptr = count_val;
-                *pivot_col_ptr = pivot_val >> O::ORDINAL_SHIFT;
+                *pivot_col_ptr =
+                    O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT.cast_to_u16()));
             }
         }
     }
 
-    println!(
-        "DEBUG: find_rank failed - count_val={}, rank={}, pivot_val={}",
-        count_val, rank, pivot_val
-    );
+    // println!("DEBUG: find_rank failed - count_val={count_val}, rank={rank}, pivot_val={pivot_val}");
     panic!("End of FindRank() unexpectedly reached!");
 }
 
@@ -626,7 +642,7 @@ fn transpose_first_rows<O: OrdinalType>(
             let dr = (row + dy).abs_diff(radius);
             let inset_v = usize::from(inset[dr]);
             let row_view = ordinal_input.row(row + dy);
-            pl[dy] = Some(row_view.slice_move(s![inset_v - 1..]));
+            pl[dy] = Some(row_view.slice_move(s![inset_v.saturating_sub(1)..]));
             pr[dy] = Some(row_view.slice_move(s![2 * radius - inset_v..]));
         }
 
@@ -673,7 +689,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt>(
     //     }
 
     O::solve_first_pixel(
-        ordinal_input.slice(s![.., ..]),
+        ordinal_input,
         rank,
         support,
         omnigram,
@@ -681,7 +697,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt>(
         ordinal_to_cardinal_lut,
         pivot,
         count,
-        cardinal_output.slice_mut(s![.., ..]),
+        cardinal_output.view_mut(),
         0,
     );
 
@@ -723,7 +739,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt>(
 
         let ordinal_output = search_up_down(
             col + radius,
-            0 + radius,
+            radius,
             threshold,
             rank,
             omnigram,
@@ -796,7 +812,12 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt>(
     assert!(output_width <= MAX_OUTPUT_TILE_COLS);
 
     // Note: `rank` is 1-based. E.g. for a 3x3 kernel it will be in [1 .. 9].
-    let rank = (percentile * (support - 1) as f32 + 1.5) as u16;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let rank = percentile.mul_add((support - 1) as f32, 1.5) as u16;
 
     // Pivots and Counts. The "pivot" for each output column is a brightness
     // threshold close to the previous scanline's output for that column, and
@@ -814,10 +835,13 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt>(
     if first_row_offsets {
         // Use forwarded solutions from previous tile
         for col in 0..output_width {
-            let offset_x = i32::from(offsets[col].dx);
-            let offset_y = i32::from(offsets[col].dy);
+            let offset_x = isize::from(offsets[col].dx);
+            let offset_y = isize::from(offsets[col].dy);
 
-            let piv = ordinal_input[[radius + offset_y as usize, col + radius + offset_x as usize]];
+            let piv = ordinal_input[[
+                radius.wrapping_add_signed(offset_y),
+                col + radius.wrapping_add_signed(offset_x),
+            ]];
             let mut ct = rank - 1;
 
             let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
@@ -829,7 +853,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt>(
         }
     } else {
         solve_first_row(
-            ordinal_input.slice(s![.., ..]),
+            ordinal_input,
             rank,
             support,
             omnigram,
@@ -837,7 +861,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt>(
             ordinal_to_cardinal_lut,
             &mut pivot,
             &mut count,
-            cardinal_output.slice_mut(s![.., ..]),
+            cardinal_output.view_mut(),
         );
     }
 
@@ -860,24 +884,27 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt>(
             &mut count,
             ordinal_to_cardinal_lut,
             encode.then_some(offsets),
-            cardinal_output.slice_mut(s![.., ..]),
+            cardinal_output.view_mut(),
         );
     }
 
     // If this is not the last tile in the column, finds the offset of the
     // solution for each output pixel in the last row.
     if last_row_offsets {
-        for col in 0..output_width {
-            let ordv = offsets[col].to_u16();
+        for (col, offset) in offsets.iter_mut().enumerate() {
+            let ordv = offset.to_u16();
             let [x, y] = omnigram[ordv as usize].xy();
 
-            let offset_x = x - (col + radius);
-            let offset_y = y - (output_height - 1 + radius);
+            let offset_x = (x as isize) - (col + radius) as isize;
+            let offset_y = (y as isize) - (output_height - 1 + radius) as isize;
 
-            offsets[col] = PixelOffset {
-                dx: offset_x as i8,
-                dy: offset_y as i8,
-            };
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                *offset = PixelOffset {
+                    dx: offset_x as i8,
+                    dy: offset_y as i8,
+                };
+            }
         }
     }
 }
@@ -900,7 +927,9 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord>(
     let mut input_block_padded;
     let mut output_block_padded;
     let (input_block, mut output_block, output_block_orig) =
-        if output_block.ncols() % tile_width_alignment != 0 {
+        if output_block.ncols().is_multiple_of(tile_width_alignment) {
+            (input_block.reborrow(), output_block.reborrow(), None)
+        } else {
             let pad = tile_width_alignment - (output_block.ncols() % tile_width_alignment);
             input_block_padded = Gray::zeros((input_block.nrows(), input_block.ncols() + pad));
             input_block_padded
@@ -912,8 +941,6 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord>(
                 output_block_padded.view_mut(),
                 Some(output_block),
             )
-        } else {
-            (input_block.reborrow(), output_block.reborrow(), None)
         };
     let in_tile_size_x = input_block.ncols();
 
@@ -929,9 +956,8 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord>(
     while row < output_block_height {
         let out_tile_height = min(row + out_tile_size_y, output_block_height) - row;
         let in_tile_height = out_tile_height + 2 * radius;
-        let input_tile = input_block.slice(s![row..row + in_tile_height, 0..input_block.ncols()]);
-        let output_tile =
-            output_block.slice_mut(s![row..row + out_tile_height, 0..output_block.ncols()]);
+        let input_tile = input_block.slice(s![row..row + in_tile_height, ..]);
+        let output_tile = output_block.slice_mut(s![row..row + out_tile_height, ..]);
         assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
         assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
         let input_ordinal_cropped =
@@ -978,7 +1004,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord>(
             // If not last tile in row, sets up next tile to overlap one row to
             // process encoded solutions.
             if row + out_tile_size_y < output_block_height {
-                row -= 1;
+                row = row.saturating_sub(1);
             }
         } else {
             fast_isotropic_median_filter_ordinal::<O, C>(
@@ -999,15 +1025,16 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord>(
     }
 
     if let Some(mut output_block_orig) = output_block_orig {
-        output_block_orig
-            .slice_mut(s![.., ..output_block.ncols()])
-            .assign(&output_block);
+        output_block_orig.assign(&output_block.slice(s![.., ..output_block_orig.ncols()]));
     }
 }
 
 // Done up to here
 
-fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + Send + Sync>(
+fn fast_isotropic_median_filter_simple_impl<
+    O: OrdinalType,
+    C: std::fmt::Debug + PrimInt + Ord + Send + Sync,
+>(
     input: ReadViewGray<C>,
     percentile: f32,
     mut output: WriteViewGray<C>,
@@ -1032,10 +1059,13 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + S
 
     // Initializes the 'inset' array to a circular shape.
     let threshold = threshold_for_radius(radius);
-    for rad in 0..=radius {
+    for (rad, inset) in inset_data.iter_mut().enumerate().take(radius + 1) {
         let chord = (threshold - rad.pow(2)).isqrt();
-        inset_data[rad] = (radius - chord) as u8;
-        support -= 4 * usize::from(inset_data[rad]);
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            *inset = (radius - chord) as u8;
+        }
+        support -= 4 * usize::from(*inset);
     }
     // The kernel shouldn't be a perfect square!
     assert!(inset_data[radius] > 0);
@@ -1056,7 +1086,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + S
         .enumerate()
         .for_each(|(i, mut output_column)| {
             let col = i * out_tile_size_x;
-            let input_column = &input.slice(s![.., col..col + in_tile_size_x]);
+            let input_column = input.slice(s![.., col..(col + in_tile_size_x).min(input_width)]);
 
             // Tile widths, padded to ensure alignment.
             let out_tile_width =
@@ -1065,7 +1095,6 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + S
 
             // Loops through vertical blocks of tiles, rather than entire columns. (The
             // finer granularity helps load-balance the work across threads.)
-            const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 65536;
             let tiles_per_block = max(
                 1,
                 TARGET_OUTPUT_PIXELS_PER_BLOCK / (out_tile_size_x * out_tile_size_y),
@@ -1079,8 +1108,9 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + S
                 .for_each(|(j, output_block)| {
                     let block_top = j * rows_per_block;
                     let input_block = input_column.slice_move(s![
-                        block_top..block_top + rows_per_block + 2 * radius,
-                        0..in_tile_width
+                        block_top
+                            ..(block_top + rows_per_block + 2 * radius).min(input_column.nrows()),
+                        0..in_tile_width.min(input_column.ncols())
                     ]);
 
                     process_block::<O, C>(
@@ -1096,7 +1126,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Ord + S
         });
 }
 
-fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync>(
+fn fast_isotropic_median_filter_simple<C: std::fmt::Debug + PrimInt + Send + Sync>(
     input: ReadViewGray<C>,
     percentile: f32,
     output: WriteViewGray<C>,
@@ -1109,6 +1139,9 @@ fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync>(
         fast_isotropic_median_filter_simple_impl::<u16, _>(input, percentile, output);
     }
 }
+
+#[must_use]
+#[expect(clippy::missing_panics_doc)] // the panics here are unreachable
 pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
     let (w, h) = img.dimensions();
     let w = w as usize;
@@ -1132,7 +1165,7 @@ pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
         .assign(&input_view);
 
     // Create the output GrayImage.
-    let mut out = GrayImage::new(w as u32, h as u32);
+    let mut out = img.buffer_like();
 
     // Create a mutable view into the output GrayImage's buffer.
     let output_view = WriteViewGray::from_shape((h, w), out.as_mut()).unwrap();
