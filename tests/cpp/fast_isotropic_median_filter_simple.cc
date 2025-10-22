@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <iostream>
 #include <span>
 #include <string>
 #include <tuple>
@@ -76,13 +77,17 @@ void OrdinalTransformSimple(ReadViewGray<cardinal_t> cardinal_input,
                             WriteViewGray<ordinal_t> ordinal_output,
                             std::span<cardinal_t> sorted_values,
                             std::span<uint16_t> sorted_coords) {
+  std::cout << "OrdinalTransformSimple: cardinal_input=("
+            << cardinal_input.width() << "x" << cardinal_input.height()
+            << "), ordinal_output=(" << ordinal_output.width() << "x"
+            << ordinal_output.height() << ")\n";
   constexpr int kOrdinalShift = std::is_same_v<ordinal_t, uint8_t> ? 6 : 0;
   const int width = ordinal_output.width();
   const int height = ordinal_output.height();
-   assert(cardinal_input.width() == width);
-   assert(cardinal_input.height() == height);
-   assert(sorted_values.size() >= width * height);
-   assert(sorted_coords.size() == width * height);
+  assert(cardinal_input.width() == width);
+  assert(cardinal_input.height() == height);
+  assert(sorted_values.size() >= width * height);
+  assert(sorted_coords.size() == width * height);
 
   std::vector<std::tuple<cardinal_t, uint16_t>> tuples(width * height);
 
@@ -124,27 +129,30 @@ static int ValueInRange(uint16_t v, int col, int row, int threshold) {
 }
 
 template <SearchDirection direction, typename ordinal_t>
-uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
-                  int rank, uint16_t* count_col_ptr, ordinal_t* pivot_col_ptr) {
+uint16_t FindRank(const std::span<const uint16_t> omnigram, int col, int row,
+                  int threshold, int rank, uint16_t& count_col_ptr,
+                  ordinal_t& pivot_col_ptr) {
   constexpr int kOrdinalShift = std::is_same_v<ordinal_t, uint8_t> ? 6 : 0;
   constexpr int kPivotStep = 64;
-  int count_val = *count_col_ptr;
-  int pivot_val = *pivot_col_ptr << kOrdinalShift;
-  const uint16_t* histp = omnigram + pivot_val;
+  int count_val = count_col_ptr;
+  int pivot_val = pivot_col_ptr << kOrdinalShift;
+  const uint16_t* histp = omnigram.data() + pivot_val;
 
   // Debug output matching Rust
-  // printf("DEBUG find_rank: direction=%s, col=%d, row=%d, threshold=%d, rank=%d, initial_count=%d, initial_pivot=%d, shifted_pivot=%d, omnigram_len=%zu\n",
+  // printf("DEBUG find_rank: direction=%s, col=%d, row=%d, threshold=%d,
+  // rank=%d, initial_count=%d, initial_pivot=%d, shifted_pivot=%d,
+  // omnigram_len=%zu\n",
   //        direction == kSearchDownward ? "Downward" : "Upward",
   //        col, row, threshold, rank, count_val, *pivot_col_ptr, pivot_val,
-  //        static_cast<size_t>(65536)); // Note: omnigram length is fixed at 65536 in C++
+  //        static_cast<size_t>(65536)); // Note: omnigram length is fixed at
+  //        65536 in C++
 
   if (direction == kSearchDownward) {
-     assert(pivot_val >= kPivotStep);
+    assert(pivot_val >= kPivotStep);
     while (count_val >= rank) {
       for (int ind = -1; ind >= -kPivotStep; --ind) {
         count_val -= ValueInRange(histp[ind], col, row, threshold);
         if (count_val < rank) {
-          // printf("DEBUG: Downward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
           return pivot_val + ind;
         }
       }
@@ -152,17 +160,16 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
       pivot_val -= kPivotStep;
       histp -= kPivotStep;
       // printf("DEBUG: Downward - stepped pivot to %d\n", pivot_val);
-       assert(pivot_val > 0);
-      *count_col_ptr = count_val;
-      *pivot_col_ptr = pivot_val >> kOrdinalShift;
+      assert(pivot_val > 0);
+      count_col_ptr = count_val;
+      pivot_col_ptr = pivot_val >> kOrdinalShift;
     }
   } else {
-     assert(pivot_val <= 65536 - kPivotStep);
+    assert(pivot_val <= 65536 - kPivotStep);
     while (count_val < rank) {
       for (int ind = 0; ind < kPivotStep; ++ind) {
         count_val += ValueInRange(histp[ind], col, row, threshold);
         if (count_val >= rank) {
-          // printf("DEBUG: Upward - found solution at idx=%d, count_val=%d\n", pivot_val + ind, count_val);
           return pivot_val + ind;
         }
       }
@@ -170,21 +177,27 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
       pivot_val += kPivotStep;
       histp += kPivotStep;
       // printf("DEBUG: Upward - stepped pivot to %d\n", pivot_val);
-       assert(pivot_val < 65536);
-      *count_col_ptr = count_val;
-      *pivot_col_ptr = pivot_val >> kOrdinalShift;
+      assert(pivot_val < 65536);
+      count_col_ptr = count_val;
+      pivot_col_ptr = pivot_val >> kOrdinalShift;
     }
   }
+
   // Either inner loop should eventually return; we shouldn't reach this point.
-  // printf("DEBUG: find_rank failed - count_val=%d, rank=%d, pivot_val=%d\n", count_val, rank, pivot_val);
+  // printf("DEBUG: find_rank failed - count_val=%d, rank=%d, pivot_val=%d\n",
+  // count_val, rank, pivot_val);
   throw std::runtime_error("End of FindRank() unexpectedly reached!");
 }
 
 template <typename ordinal_t>
 uint16_t SearchUpDown(int col, int row, int threshold, int rank,
-                      const uint16_t* omnigram, ordinal_t* pivot_col_ptr,
-                      uint16_t* count_col_ptr) {
-  return (*count_col_ptr < rank)
+                      std::span<const uint16_t> omnigram,
+                      ordinal_t& pivot_col_ptr, uint16_t& count_col_ptr) {
+  // std::cout << "SearchUpDown: col=" << col << ", row=" << row
+  //           << ", threshold=" << threshold << ", rank=" << rank
+  //           << ", pivot=" << (int)pivot_col_ptr << ", count=" << count_col_ptr
+  //           << std::endl;
+  return (count_col_ptr < rank)
              ? FindRank<kSearchUpward>(omnigram, col, row, threshold, rank,
                                        count_col_ptr, pivot_col_ptr)
              : FindRank<kSearchDownward>(omnigram, col, row, threshold, rank,
@@ -193,8 +206,9 @@ uint16_t SearchUpDown(int col, int row, int threshold, int rank,
 
 template <typename ordinal_t>
 static void UpdateCounts(ReadViewGray<ordinal_t> ordinal_input, int radius,
-                         int row, const uint8_t* inset, const ordinal_t* pivot,
-                         uint16_t* count) {
+                         int row, std::span<const uint8_t> inset,
+                         std::span<const ordinal_t> pivot,
+                         std::span<uint16_t> count) {
   const int output_width = ordinal_input.width() - 2 * radius;
   for (int col = 0; col <= radius * 2; ++col) {
     const int inset_val = inset[std::abs(radius - col)];
@@ -227,9 +241,15 @@ static void UpdateCounts(ReadViewGray<ordinal_t> ordinal_input, int radius,
 //
 template <typename ordinal_t>
 static void TransposeFirstRows(ReadViewGray<ordinal_t> ordinal_input,
-                               int radius, const uint8_t* inset,
-                               ordinal_t* pixels_left,
-                               ordinal_t* pixels_right) {
+                               int radius, std::span<const uint8_t> inset,
+                               std::span<ordinal_t> pixels_left,
+                               std::span<ordinal_t> pixels_right) {
+  std::cout << "TransposeFirstRows: ordinal_input dim=("
+            << ordinal_input.width() << "x" << ordinal_input.height()
+            << "), radius=" << radius << ", inset size=" << inset.size()
+            << ", pixels_left size=" << pixels_left.size()
+            << ", pixels_right size=" << pixels_right.size() << std::endl;
+
   const int kernel_width_ceil = (2 * radius + 16) & ~15;
 
   const int output_width = ordinal_input.width() - 2 * radius;
@@ -250,7 +270,7 @@ static void TransposeFirstRows(ReadViewGray<ordinal_t> ordinal_input,
       }
       const int dr = std::abs(row + dy - radius);
       const int inset_v = inset[dr];
-      pl[dy] = &ordinal_input(inset_v, row + dy) - 1;
+      pl[dy] = &ordinal_input(inset_v ? inset_v - 1 : 0, row + dy);
       pr[dy] = &ordinal_input(2 * radius - inset_v, row + dy);
     }
 
@@ -273,10 +293,21 @@ static void TransposeFirstRows(ReadViewGray<ordinal_t> ordinal_input,
 // values in *pivot and *count, respectively.
 template <typename cardinal_t>
 void SolveFirstPixel(ReadViewGrayU8 ordinal_input, int rank, int support,
-                     const uint16_t* omnigram, const uint8_t* inset,
+                     std::span<const uint16_t> omnigram,
+                     std::span<const uint8_t> inset,
                      std::span<const cardinal_t> ordinal_to_cardinal_lut,
-                     uint8_t* pivot, uint16_t* count,
+                     uint8_t& pivot, uint16_t& count,
                      WriteViewGray<cardinal_t> cardinal_output, int col = 0) {
+  std::cout << "SolveFirstPixel<U8>: rank=" << rank << ", support=" << support
+            << ", col=" << col
+            << ", ordinal_input width=" << ordinal_input.width()
+            << ", height=" << ordinal_input.height()
+            << ", cardinal_output width=" << cardinal_output.width()
+            << ", height=" << cardinal_output.height()
+            << ", omnigram size=" << omnigram.size()
+            << ", inset size=" << inset.size()
+            << ", ordinal_to_cardinal_lut size="
+            << ordinal_to_cardinal_lut.size() << std::endl;
   const int radius = (ordinal_input.width() - cardinal_output.width()) / 2;
 
   // Makes a histogram of the top left circular ROI.
@@ -292,8 +323,8 @@ void SolveFirstPixel(ReadViewGrayU8 ordinal_input, int rank, int support,
   for (int i = 0; i < 256; ++i) {
     ct += hist[i];
     if (ct >= rank) {
-      pivot[col] = i;
-      count[col] = ct - hist[i];  // Count of values below 'i'.
+      pivot = i;
+      count = ct - hist[i];  // Count of values below 'i'.
       break;
     }
   }
@@ -306,8 +337,8 @@ void SolveFirstPixel(ReadViewGrayU8 ordinal_input, int rank, int support,
   const int threshold = ThresholdForRadius(radius);
 
   const uint16_t ordinal_output = SearchUpDown(
-      /*col=*/radius + col, /*row=*/radius, threshold, rank, omnigram,
-      &pivot[col], &count[col]);
+      /*col=*/radius + col, /*row=*/radius, threshold, rank, omnigram, pivot,
+      count);
   cardinal_output(col, 0) = ordinal_to_cardinal_lut[ordinal_output];
 }
 
@@ -316,10 +347,21 @@ void SolveFirstPixel(ReadViewGrayU8 ordinal_input, int rank, int support,
 // values in *pivot and *count, respectively.
 template <typename cardinal_t>
 void SolveFirstPixel(ReadViewGrayU16 ordinal_input, int rank, int support,
-                     const uint16_t* omnigram, const uint8_t* inset,
+                     std::span<const uint16_t> omnigram,
+                     std::span<const uint8_t> inset,
                      std::span<const cardinal_t> ordinal_to_cardinal_lut,
-                     uint16_t* pivot, uint16_t* count,
+                     uint16_t& pivot, uint16_t& count,
                      WriteViewGray<cardinal_t> cardinal_output, int col = 0) {
+  std::cout << "SolveFirstPixel<U16>: rank=" << rank << ", support=" << support
+            << ", col=" << col
+            << ", ordinal_input width=" << ordinal_input.width()
+            << ", height=" << ordinal_input.height()
+            << ", cardinal_output width=" << cardinal_output.width()
+            << ", height=" << cardinal_output.height()
+            << ", omnigram size=" << omnigram.size()
+            << ", inset size=" << inset.size()
+            << ", ordinal_to_cardinal_lut size="
+            << ordinal_to_cardinal_lut.size() << std::endl;
   const int radius = (ordinal_input.width() - cardinal_output.width()) / 2;
 
   // Gathers pixels from the top left circular ROI.
@@ -346,21 +388,31 @@ void SolveFirstPixel(ReadViewGrayU16 ordinal_input, int rank, int support,
   for (int i = 0; i < rank - 1; ++i) {
     if (top_left_pixels[i] < pivot_val) ++count_val;
   }
-  pivot[col] = pivot_val;
-  count[col] = count_val;
+  pivot = pivot_val;
+  count = count_val;
 }
 
 template <typename ordinal_t, typename cardinal_t>
 void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
-                   const uint16_t* omnigram, const uint8_t* inset,
+                   std::span<const uint16_t> omnigram,
+                   std::span<const uint8_t> inset,
                    std::span<const cardinal_t> ordinal_to_cardinal_lut,
-                   ordinal_t* pivot, uint16_t* count,
+                   std::span<ordinal_t> pivot, std::span<uint16_t> count,
                    WriteViewGray<cardinal_t> cardinal_output) {
+  std::cout << "SolveFirstRow: ordinal_input dim=(" << ordinal_input.width()
+            << "x" << ordinal_input.height() << "), rank=" << rank
+            << ", support=" << support << ", omnigram size=" << omnigram.size()
+            << ", inset size=" << inset.size()
+            << ", ordinal_to_cardinal_lut size="
+            << ordinal_to_cardinal_lut.size() << ", pivot size=" << pivot.size()
+            << ", count size=" << count.size() << ", cardinal_output dim=("
+            << cardinal_output.width() << "x" << cardinal_output.height() << ")"
+            << std::endl;
   const int output_width = cardinal_output.width();
   if constexpr (std::is_same_v<ordinal_t, uint8_t>) {
-     assert(output_width % 16 == 0);
+    assert(output_width % 16 == 0);
   } else {
-     assert(output_width % 8 == 0);
+    assert(output_width % 8 == 0);
   }
 
   // Note: for reference, the entire first row could be solved "brute-force"
@@ -374,10 +426,10 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   //     }
 
   SolveFirstPixel(ordinal_input, rank, support, omnigram, inset,
-                  ordinal_to_cardinal_lut, pivot, count, cardinal_output);
+                  ordinal_to_cardinal_lut, pivot[0], count[0], cardinal_output);
 
-  int pivot_val = pivot[0];
-  int count_val = count[0];
+  ordinal_t pivot_val = pivot[0];
+  ordinal_t count_val = count[0];
 
   const int radius = (ordinal_input.width() - cardinal_output.width()) / 2;
   const int threshold = ThresholdForRadius(radius);
@@ -387,8 +439,8 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   std::vector<ordinal_t> pixels_left(output_width * kernel_width_ceil);
   std::vector<ordinal_t> pixels_right(output_width * kernel_width_ceil);
 
-  TransposeFirstRows(ordinal_input, radius, inset, pixels_left.data(),
-                     pixels_right.data());
+  TransposeFirstRows(ordinal_input, radius, inset, std::span(pixels_left),
+                     std::span(pixels_right));
 
   // Walks across the row, updating pivot and count for each output pixel.
   for (int col = 1; col < output_width; ++col) {
@@ -407,7 +459,7 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
 
     uint16_t ordinal_output;
     ordinal_output = SearchUpDown(col + radius, /*row=*/0 + radius, threshold,
-                                  rank, omnigram, &pivot[col], &count[col]);
+                                  rank, omnigram, pivot[col], count[col]);
 
     pivot_val = pivot[col];
     count_val = count[col];
@@ -417,15 +469,15 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
 
 template <typename ordinal_t, typename cardinal_t>
 void SearchUpDownRow(int row, int radius, int output_width, int threshold,
-                     int rank, const uint16_t* omnigram, ordinal_t* pivot,
-                     uint16_t* count,
+                     int rank, std::span<const uint16_t> omnigram,
+                     std::span<ordinal_t> pivot, std::span<uint16_t> count,
                      std::span<const cardinal_t> ordinal_to_cardinal_lut,
                      PixelOffset* last_row_offsets,
                      WriteViewGray<cardinal_t> cardinal_output) {
   for (int col = 0; col < output_width; ++col) {
     const uint16_t ordinal_output =
         SearchUpDown(col + radius, row + radius, threshold, rank, omnigram,
-                     &pivot[col], &count[col]);
+                     pivot[col], count[col]);
     // Inverts the ordinal transform for this pixel and writes to output.
     if (last_row_offsets != nullptr) {
       *reinterpret_cast<uint16_t*>(&last_row_offsets[col]) = ordinal_output;
@@ -439,8 +491,9 @@ void SearchUpDownRow(int row, int radius, int output_width, int threshold,
 template <typename ordinal_t, typename cardinal_t>
 void FastIsotropicMedianFilterOrdinal(
     ReadViewGray<ordinal_t> ordinal_input, float percentile, int support,
-    const uint8_t* inset, std::span<const cardinal_t> ordinal_to_cardinal_lut,
-    const uint16_t* omnigram, const PixelOffset* first_row_offsets,
+    std::span<const uint8_t> inset,
+    std::span<const cardinal_t> ordinal_to_cardinal_lut,
+    std::span<const uint16_t> omnigram, const PixelOffset* first_row_offsets,
     PixelOffset* last_row_offsets, WriteViewGray<cardinal_t> cardinal_output) {
   constexpr int kOrdinalShift = std::is_same_v<ordinal_t, uint8_t> ? 6 : 0;
   const int input_width = ordinal_input.width();
@@ -449,15 +502,25 @@ void FastIsotropicMedianFilterOrdinal(
   const int output_height = cardinal_output.height();
   const int radius = (input_width - output_width) / 2;
 
+  std::cout << "FastIsotropicMedianFilterOrdinal: percentile=" << percentile
+            << ", support=" << support << ", inset_len=" << inset.size()
+            << ", first_row_offsets=" << (first_row_offsets ? "true" : "false")
+            << ", last_row_offsets=" << (last_row_offsets ? "true" : "false")
+            << ", ordinal_input dim=(" << ordinal_input.width() << ", "
+            << ordinal_input.height() << ")"
+            << ", cardinal_output dim=(" << cardinal_output.width() << ", "
+            << cardinal_output.height() << ")"
+            << ", radius=" << radius << std::endl;
+
   // Consistency checks.
-   assert(input_width - output_width == input_height - output_height);
-   assert(input_width > output_width);
-   assert(input_height > output_height);
-   assert((input_width - output_width) % 2 == 0);
-   assert((input_height - output_height) % 2 == 0);
-   assert(percentile >= 0.f);
-   assert(percentile <= 1.f);
-   assert(output_width <= kMaxOutputTileCols);
+  assert(input_width - output_width == input_height - output_height);
+  assert(input_width > output_width);
+  assert(input_height > output_height);
+  assert((input_width - output_width) % 2 == 0);
+  assert((input_height - output_height) % 2 == 0);
+  assert(percentile >= 0.f);
+  assert(percentile <= 1.f);
+  assert(output_width <= kMaxOutputTileCols);
 
   // Note: `rank` is 1-based. E.g. for a 3x3 kernel it will be in [1 .. 9].
   const int rank = static_cast<int>(percentile * (support - 1) + 1.5f);
@@ -507,7 +570,7 @@ void FastIsotropicMedianFilterOrdinal(
           const int dx = coords_x - (col + radius);
           const int dy = coords_y - radius;
           if (dx * dx + dy * dy <= threshold) --ct;
-           assert(ct >= 0);
+          assert(ct >= 0);
         }
         assert(found);
         cardinal_output(col, 0) = ordinal_to_cardinal_lut[piv + ind];
@@ -538,8 +601,9 @@ void FastIsotropicMedianFilterOrdinal(
       }
     }
   } else {
-    SolveFirstRow(ordinal_input, rank, support, omnigram, inset,
-                  ordinal_to_cardinal_lut, pivot, count, cardinal_output);
+    SolveFirstRow<ordinal_t, cardinal_t>(ordinal_input, rank, support, omnigram,
+                                         inset, ordinal_to_cardinal_lut, pivot,
+                                         count, cardinal_output);
   }
 
   const int threshold = ThresholdForRadius(radius);
@@ -551,10 +615,10 @@ void FastIsotropicMedianFilterOrdinal(
     const bool encode = last_row_offsets != nullptr && row == output_height - 1;
     // Using pivots and counts as a starting point, searches the compound
     // histogram for solutions for this output column.
-    SearchUpDownRow<ordinal_t>(
-        row, radius, output_width, threshold, rank, omnigram, pivot, count,
-        ordinal_to_cardinal_lut,
-        encode ? last_row_offsets : nullptr, cardinal_output);
+    SearchUpDownRow<ordinal_t>(row, radius, output_width, threshold, rank,
+                               omnigram, pivot, count, ordinal_to_cardinal_lut,
+                               encode ? last_row_offsets : nullptr,
+                               cardinal_output);
   }
 
   // If this is not the last tile in the column, finds the offset of the
@@ -588,8 +652,16 @@ int GetTargetOutputTileSize(int radius) {
 
 template <typename ordinal_t, typename cardinal_t>
 void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
-                  float percentile, int support, const uint8_t* inset,
+                  float percentile, int support, std::span<const uint8_t> inset,
                   int out_tile_size_y, WriteViewGray<cardinal_t> output_block) {
+  std::cout << "ProcessBlock: radius=" << radius
+            << ", percentile=" << percentile << ", support=" << support
+            << ", inset_len=" << inset.size()
+            << ", out_tile_size_y=" << out_tile_size_y << ", input_block dim=("
+            << input_block.width() << "," << input_block.height() << ")"
+            << ", output_block dim=(" << output_block.width() << ","
+            << output_block.height() << ")" << std::endl;
+
   // Multiple of 32 bytes for SIMD friendliness.
   constexpr int kTileWidthAlignment = 16 / sizeof(ordinal_t);
   const int output_block_height = output_block.height();
@@ -631,8 +703,8 @@ void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
                                row + in_tile_height);
     auto output_tile = FastCrop(output_block, 0, row, output_block.width(),
                                 row + out_tile_height);
-     assert(input_tile.width() == output_tile.width() + 2 * radius);
-     assert(input_tile.height() == output_tile.height() + 2 * radius);
+    assert(input_tile.width() == output_tile.width() + 2 * radius);
+    assert(input_tile.height() == output_tile.height() + 2 * radius);
     auto input_ordinal_cropped =
         FastCrop(input_ordinal.WriteView(), 0, 0, input_tile.width(),
                  input_tile.height());
@@ -650,17 +722,14 @@ void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
     intptr_t base = reinterpret_cast<intptr_t>(&sorted_coords[kHistPad]);
     base = (base + 31) & ~31;
     std::span<uint16_t> omnigram(reinterpret_cast<uint16_t*>(base),
-                                  input_tile.width() * input_tile.height());
-    OrdinalTransformSimple(
-        input_tile, input_ordinal_cropped,
-        std::span<cardinal_t>(ordinal_to_cardinal_lut.data(),
-                               input_tile.width() * input_tile.height()),
-        omnigram);
+                                 input_tile.width() * input_tile.height());
+    OrdinalTransformSimple(input_tile, input_ordinal_cropped,
+                           std::span(ordinal_to_cardinal_lut), omnigram);
 
     if (kFeedForward) {
       FastIsotropicMedianFilterOrdinal<ordinal_t, cardinal_t>(
           input_ordinal_cropped.ReadView(), percentile, support, inset,
-          ordinal_to_cardinal_lut, omnigram.data(),
+          std::span(ordinal_to_cardinal_lut), omnigram,
           /*first_row_offsets=*/row > 0 ? pixel_offsets.data() : nullptr,
           /*last_row_offsets=*/row + out_tile_size_y < output_block_height
               ? pixel_offsets.data()
@@ -674,7 +743,7 @@ void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
     } else {
       FastIsotropicMedianFilterOrdinal<ordinal_t, cardinal_t>(
           input_ordinal_cropped.ReadView(), percentile, support, inset,
-          ordinal_to_cardinal_lut, omnigram.data(),
+          std::span(ordinal_to_cardinal_lut), omnigram,
           /*first_row_offsets=*/nullptr,
           /*last_row_offsets=*/nullptr, output_tile);
     }
@@ -698,13 +767,13 @@ void FastIsotropicMedianFilterSimpleImpl(ReadViewGray<cardinal_t> input,
   const int square_support = (2 * radius + 1) * (2 * radius + 1);
 
   // Consistency checks.
-   assert(input_width - output_width == input_height - output_height);
-   assert(input_width > output_width);
-   assert((input_width - output_width) % 2 == 0);
-   assert(radius <= kMaximumFilterRadius);
-   assert(percentile >= 0.f);
-   assert(percentile <= 1.f);
-   assert(thread_pool != nullptr);
+  assert(input_width - output_width == input_height - output_height);
+  assert(input_width > output_width);
+  assert((input_width - output_width) % 2 == 0);
+  assert(radius <= kMaximumFilterRadius);
+  assert(percentile >= 0.f);
+  assert(percentile <= 1.f);
+  assert(thread_pool != nullptr);
 
   uint8_t inset_data[kMaximumFilterRadius + 1] = {0};
   int support = square_support;
@@ -716,8 +785,9 @@ void FastIsotropicMedianFilterSimpleImpl(ReadViewGray<cardinal_t> input,
     inset_data[rad] = radius - chord;
     support -= 4 * inset_data[rad];
   }
-   assert(inset_data[radius] > 0);  // The kernel shouldn't be a perfect square!
-  const uint8_t* inset = inset_data;  // For threading, avoids copying array.
+  assert(inset_data[radius] > 0);  // The kernel shouldn't be a perfect square!
+  std::span<const uint8_t> inset =
+      inset_data;  // For threading, avoids copying array.
 
   // Determines the optimal output tile size.
   const int target_output_tile_size =
@@ -818,12 +888,10 @@ void FastIsotropicMedianFilterSimpleImpl(
     WriteViewGray<T> output) {
   if (options.radius < 1 || options.radius > kMaximumFilterRadius) {
     throw std::invalid_argument("Radius must be in range [1 .. " +
-                                      std::to_string(kMaximumFilterRadius) +
-                                      "].");
+                                std::to_string(kMaximumFilterRadius) + "].");
   }
   if (options.percentile < 0.0f || options.percentile > 1.0f) {
-    throw std::invalid_argument(
-        "Percentile must be in range [0.0 .. 1.0].");
+    throw std::invalid_argument("Percentile must be in range [0.0 .. 1.0].");
   }
 
   if (input.width() != output.width() + 2 * options.radius ||

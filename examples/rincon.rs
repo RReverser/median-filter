@@ -1,4 +1,4 @@
-use median_filter::{median_filter, median_filter_cpp_rs};
+use median_filter::median_filter_cpp_rs;
 
 fn main() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap();

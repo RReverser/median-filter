@@ -18,11 +18,15 @@ cc = { version = "1.0", optional = true }
 [dev-dependencies]
 median-filter = { path = ".", features = ["cc"] }
 imageproc = "0.25.0"
-proptest = { version = "1.4", features = ["attr-macro"] }
+proptest = { version = "1.8", features = ["attr-macro"] }
 criterion = "0.7.0"
 color-backtrace = "0.7.1"
 ctor = "0.6.0"
+pretty_assertions = "1.4.1"
 
 [[bench]]
 name = "median_bench"
 harness = false
+
+[profile.test]
+opt-level = 2
