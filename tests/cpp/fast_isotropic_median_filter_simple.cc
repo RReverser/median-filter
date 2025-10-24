@@ -202,7 +202,7 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
     }
   }
   // Either inner loop should eventually return; we shouldn't reach this point.
-  assert(false && "End of FindRank() unexpectedly reached!");
+  throw std::runtime_error("End of FindRank() unexpectedly reached!");
 }
 
 template <typename ordinal_t>
@@ -275,7 +275,7 @@ static void TransposeFirstRows(ReadViewGray<ordinal_t> ordinal_input,
       }
       const int dr = std::abs(row + dy - radius);
       const int inset_v = inset[dr];
-      pl[dy] = &ordinal_input(inset_v, row + dy) - 1;
+      pl[dy] = &ordinal_input(inset_v, row + dy);
       pr[dy] = &ordinal_input(2 * radius - inset_v, row + dy);
     }
 
@@ -418,7 +418,7 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   // Walks across the row, updating pivot and count for each output pixel.
   for (int col = 1; col < output_width; ++col) {
     const ordinal_t* pixels_left_ptr =
-        pixels_left.data() + col * kernel_width_ceil;
+        pixels_left.data() + (col - 1) * kernel_width_ceil;
     const ordinal_t* pixels_right_ptr =
         pixels_right.data() + col * kernel_width_ceil;
 
