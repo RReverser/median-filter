@@ -2,29 +2,25 @@ fn main() {
     #[cfg(feature = "cc")]
     {
         let mut build = cc::Build::new();
+        // build.prefer_clang_cl_over_msvc(true);
+        build.compiler("clang");
+        // panic!("{:?}", build.get_compiler());
 
-        let compiler = build.get_compiler();
-        let msvc = compiler.is_like_msvc();
+        let flags = if build.get_compiler().is_like_msvc() {
+            ["/EHsc", "/fsanitize=address"]
+        } else {
+            ["-fexceptions", "-fsanitize=address"]
+        };
 
         build
             .file("tests/cpp/filter_wrapper.cpp")
             .file("tests/cpp/fast_isotropic_median_filter_simple.cc")
+            .cpp(true)
             .std("c++20")
             // enable exceptions
-            .flag_if_supported(if msvc { "/EHsc" } else { "-fexceptions" })
-            // .flag(if msvc { "/openmp" } else { "-fopenmp" })
-            // .flag(if msvc {
-            //     "/fsanitize=address"
-            // } else {
-            //     "-fsanitize=address"
-            // })
+            .flags(flags)
             .warnings(false)
             .compile("fast_median_cpp");
-
-        println!(
-            "cargo:rustc-link-search=cdylib={}",
-            compiler.path().parent().unwrap().display()
-        );
 
         println!("cargo:rerun-if-changed=tests/cpp");
     }

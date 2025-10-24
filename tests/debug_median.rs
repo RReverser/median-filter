@@ -7,12 +7,7 @@ fn test_debug_median() {
     BacktracePrinter::default()
         .add_frame_filter(Box::new(|frames| {
             // only preserve my own frames
-            frames.retain(|frame| {
-                frame
-                    .filename
-                    .as_deref()
-                    .is_some_and(|f| f.starts_with(env!("CARGO_MANIFEST_DIR")))
-            });
+            frames.retain(|frame| !frame.is_dependency_code());
         }))
         .install(default_output_stream());
 

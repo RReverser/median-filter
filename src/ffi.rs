@@ -151,18 +151,16 @@ unsafe extern "C-unwind" {
 
 #[must_use]
 pub fn median_filter_cpp_rs(img: &GrayImage, radius: u32) -> GrayImage {
-    let src = img.as_flat_samples();
     let mut out = img.buffer_like();
-    let dst = out.as_flat_samples_mut();
 
     unsafe {
         median_filter_cpp(
-            src.samples.as_ptr(),
-            dst.samples.as_mut_ptr(),
+            img.as_ptr(),
+            out.as_mut_ptr(),
             img.width(),
             img.height(),
             img.width(),
-            img.width(),
+            out.width(),
             radius,
         );
     }

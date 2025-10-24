@@ -35,12 +35,7 @@ fn init() {
     BacktracePrinter::default()
         .add_frame_filter(Box::new(|frames| {
             // only preserve my own frames
-            frames.retain(|frame| {
-                frame
-                    .filename
-                    .as_deref()
-                    .is_some_and(|f| f.starts_with(env!("CARGO_MANIFEST_DIR")))
-            });
+            frames.retain(|frame| !frame.is_dependency_code());
         }))
         .install(default_output_stream());
 }
@@ -48,7 +43,7 @@ fn init() {
 #[property_test]
 fn prop_median_filter_matches_cpp(
     #[strategy = random_img(5, 5)] img: PrintableImg,
-    #[strategy = 0u32..=5] radius: u32,
+    #[strategy = 1u32..=25] radius: u32,
 ) {
     let cpp = median_filter_cpp_rs(&img.0, radius);
     let rust = median_filter(&img.0, radius);
