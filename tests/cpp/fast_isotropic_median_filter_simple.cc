@@ -1,3 +1,41 @@
+#include <cassert>
+#include <span>
+#include <stdexcept>
+
+#define CHECK assert
+#define CHECK_EQ(a, b) assert((a) == (b))
+#define CHECK_NE(a, b) assert((a) != (b))
+#define CHECK_GE(a, b) assert((a) >= (b))
+#define CHECK_GT(a, b) assert((a) > (b))
+#define CHECK_LE(a, b) assert((a) <= (b))
+#define CHECK_LT(a, b) assert((a) < (b))
+
+namespace absl {
+  using Status = void;
+
+  template <typename T>
+  using Span = std::span<T>;
+
+  template <typename T>
+  using MakeSpan = std::span<T>;
+
+  void InvalidArgumentError(const std::string& msg) {
+    throw std::invalid_argument(msg);
+  }
+
+  void FailedPreconditionError(const std::string& msg) {
+    throw std::runtime_error(msg);
+  }
+
+  void OkStatus() {
+    // No-op for this adapter.
+  }
+}  // namespace absl
+
+// Above: adapters to build without Abseil.
+// Below: adapted file content from https://github.com/google/fast-isotropic-median-filter/blob/main/fast_isotropic_median_filter_simple.cc
+// (except for the removed abseil includes).
+
 // Copyright 2025 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,12 +53,9 @@
 #include "fast_isotropic_median_filter_simple.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <iostream>
-#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -28,19 +63,6 @@
 
 #include "image.h"
 #include "thread_pool.h"
-
-#define CHECK assert
-#define CHECK_EQ(a, b) assert((a) == (b))
-#define CHECK_NE(a, b) assert((a) != (b))
-#define CHECK_GE(a, b) assert((a) >= (b))
-#define CHECK_GT(a, b) assert((a) > (b))
-#define CHECK_LE(a, b) assert((a) <= (b))
-#define CHECK_LT(a, b) assert((a) < (b))
-
-namespace absl {
-  template <typename T>
-  using Span = std::span<T>;
-}  // namespace absl
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -58,7 +80,7 @@ namespace absl {
 // final output for that tile.
 namespace fast_isotropic_median_filter {
 namespace {
-// constexpr int kHistPad = 128;
+constexpr int kHistPad = 128;
 constexpr int kMaximumFilterRadius = 100;
 
 // Empirical threshold for switching between quantized 8-bit and full 16-bit
@@ -142,18 +164,9 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
                   int rank, uint16_t* count_col_ptr, ordinal_t* pivot_col_ptr) {
   constexpr int kOrdinalShift = std::is_same_v<ordinal_t, uint8_t> ? 6 : 0;
   constexpr int kPivotStep = 64;
-  uint16_t count_val = *count_col_ptr;
+  int count_val = *count_col_ptr;
   int pivot_val = *pivot_col_ptr << kOrdinalShift;
   const uint16_t* histp = omnigram + pivot_val;
-
-  std::cout << "FindRank: direction="
-            << (direction == kSearchUpward ? "Upward" : "Downward")
-            << ", col=" << col << ", row=" << row
-            << ", threshold=" << threshold
-            << ", rank=" << rank
-            << ", pivot_val=" << pivot_val
-            << ", count_val=" << count_val
-            << std::endl;
 
   if (direction == kSearchDownward) {
     CHECK_GE(pivot_val, kPivotStep);
@@ -175,16 +188,6 @@ uint16_t FindRank(const uint16_t* omnigram, int col, int row, int threshold,
     CHECK_LE(pivot_val, 65536 - kPivotStep);
     while (count_val < rank) {
       for (int ind = 0; ind < kPivotStep; ++ind) {
-        static int totalcnt = 0;
-        if (totalcnt++ < 100)
-        std::cout << "ValueInRange ind=" << ind
-                  << ", pivot_val=" << pivot_val
-                  << ", ind+pivot_val=" << (ind + pivot_val)
-                  // << ", histp_size=" << omnigram.size()
-                  << ", col=" << col
-                  << ", row=" << row
-                  << ", threshold=" << threshold
-                  << std::endl;
         count_val += ValueInRange(histp[ind], col, row, threshold);
         if (count_val >= rank) {
           return pivot_val + ind;
@@ -206,10 +209,6 @@ template <typename ordinal_t>
 uint16_t SearchUpDown(int col, int row, int threshold, int rank,
                       const uint16_t* omnigram, ordinal_t* pivot_col_ptr,
                       uint16_t* count_col_ptr) {
-  std::cout << "SearchUpDown: col=" << col << ", row=" << row
-            << ", threshold=" << threshold << ", rank=" << rank
-            << ", pivot=" << (int)*pivot_col_ptr << ", count=" << *count_col_ptr
-            << std::endl;
   return (*count_col_ptr < rank)
              ? FindRank<kSearchUpward>(omnigram, col, row, threshold, rank,
                                        count_col_ptr, pivot_col_ptr)
@@ -276,7 +275,7 @@ static void TransposeFirstRows(ReadViewGray<ordinal_t> ordinal_input,
       }
       const int dr = std::abs(row + dy - radius);
       const int inset_v = inset[dr];
-      pl[dy] = &ordinal_input(inset_v, row + dy);
+      pl[dy] = &ordinal_input(inset_v, row + dy) - 1;
       pr[dy] = &ordinal_input(2 * radius - inset_v, row + dy);
     }
 
@@ -402,8 +401,8 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   SolveFirstPixel(ordinal_input, rank, support, omnigram, inset,
                   ordinal_to_cardinal_lut, pivot, count, cardinal_output);
 
-  ordinal_t pivot_val = pivot[0];
-  uint16_t count_val = count[0];
+  int pivot_val = pivot[0];
+  int count_val = count[0];
 
   const int radius = (ordinal_input.width() - cardinal_output.width()) / 2;
   const int threshold = ThresholdForRadius(radius);
@@ -419,7 +418,7 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   // Walks across the row, updating pivot and count for each output pixel.
   for (int col = 1; col < output_width; ++col) {
     const ordinal_t* pixels_left_ptr =
-        pixels_left.data() + (col - 1) * kernel_width_ceil;
+        pixels_left.data() + col * kernel_width_ceil;
     const ordinal_t* pixels_right_ptr =
         pixels_right.data() + col * kernel_width_ceil;
 
@@ -579,7 +578,7 @@ void FastIsotropicMedianFilterOrdinal(
     // histogram for solutions for this output column.
     SearchUpDownRow<ordinal_t>(
         row, radius, output_width, threshold, rank, omnigram, pivot, count,
-        std::span(ordinal_to_cardinal_lut),
+        absl::MakeSpan(ordinal_to_cardinal_lut),
         encode ? last_row_offsets : nullptr, cardinal_output);
   }
 
@@ -669,15 +668,14 @@ void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
     // inner loop which scans the array with a large stride. We allocate an
     // extra 16 elements (32 bytes) to allow for SIMD alignment.
     std::vector<uint16_t> sorted_coords(
-        input_tile.width() * input_tile.height());
+        input_tile.width() * input_tile.height() + 2 * kHistPad + 16);
 
     // For the base pointer of the omnigram, we want to inset by kHistPad, but
     // also align to a multiple of 32 bytes for optimal SIMD performance.
-    // intptr_t base = reinterpret_cast<intptr_t>(&sorted_coords[kHistPad]);
-    // base = (base + 31) & ~31;
-    absl::Span<uint16_t> omnigram(sorted_coords);
-    // printf("omnigram length: %d\n", omnigram.size());
-    std::cout << "omnigram length: " << omnigram.size() << std::endl;
+    intptr_t base = reinterpret_cast<intptr_t>(&sorted_coords[kHistPad]);
+    base = (base + 31) & ~31;
+    absl::Span<uint16_t> omnigram(reinterpret_cast<uint16_t*>(base),
+                                  input_tile.width() * input_tile.height());
     OrdinalTransformSimple(
         input_tile, input_ordinal_cropped,
         absl::Span<cardinal_t>(ordinal_to_cardinal_lut.data(),
@@ -840,52 +838,51 @@ void FastIsotropicMedianFilterSimple(ReadViewGrayF input, float percentile,
 }
 
 template <typename T>
-void FastIsotropicMedianFilterSimpleImpl(
+absl::Status FastIsotropicMedianFilterSimpleImpl(
     ReadViewGray<T> input,
     const FastIsotropicMedianFilterSimpleOptions& options,
     WriteViewGray<T> output) {
-    std::cout << "input: " << input.width() << "x" << input.height() << std::endl;
-    std::cout << "output: " << output.width() << "x" << output.height() << std::endl;
-    std::cout << "radius: " << options.radius << std::endl;
   if (options.radius < 1 || options.radius > kMaximumFilterRadius) {
-    throw std::runtime_error("Radius must be in range [1 .. " +
+    return absl::InvalidArgumentError("Radius must be in range [1 .. " +
                                       std::to_string(kMaximumFilterRadius) +
                                       "].");
   }
   if (options.percentile < 0.0f || options.percentile > 1.0f) {
-    throw std::runtime_error(
+    return absl::InvalidArgumentError(
         "Percentile must be in range [0.0 .. 1.0].");
   }
 
   if (input.width() != output.width() + 2 * options.radius ||
       input.height() != output.height() + 2 * options.radius) {
-    throw std::runtime_error(
+    return absl::InvalidArgumentError(
         "Input must be padded by radius on each side with respect to output.");
   }
 
   if (thread_pool == nullptr) {
-    throw std::runtime_error("Thread pool must be set.");
+    return absl::FailedPreconditionError("Thread pool must be set.");
   }
 
   FastIsotropicMedianFilterSimple(input, options.percentile, output);
+
+  return absl::OkStatus();
 }
 }  // namespace
 
 // Public API.
 void SetThreadPoolSimple(ThreadPool* pool) { thread_pool = pool; }
 
-void FastIsotropicMedianFilterSimple(
+absl::Status FastIsotropicMedianFilterSimple(
     ReadViewGrayU8 input, const FastIsotropicMedianFilterSimpleOptions& options,
     WriteViewGrayU8 output) {
   return FastIsotropicMedianFilterSimpleImpl(input, options, output);
 }
-void FastIsotropicMedianFilterSimple(
+absl::Status FastIsotropicMedianFilterSimple(
     ReadViewGrayU16 input,
     const FastIsotropicMedianFilterSimpleOptions& options,
     WriteViewGrayU16 output) {
   return FastIsotropicMedianFilterSimpleImpl(input, options, output);
 }
-void FastIsotropicMedianFilterSimple(
+absl::Status FastIsotropicMedianFilterSimple(
     ReadViewGrayF input, const FastIsotropicMedianFilterSimpleOptions& options,
     WriteViewGrayF output) {
   return FastIsotropicMedianFilterSimpleImpl(input, options, output);
