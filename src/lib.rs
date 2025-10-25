@@ -1022,7 +1022,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     // Initializes the 'inset' array to a circular shape.
     let threshold = threshold_for_radius(radius);
     for (rad, inset) in inset_data.iter_mut().enumerate().take(radius + 1) {
-        let chord = ((threshold - rad.pow(2)) as f64).sqrt() as usize;
+        let chord = (threshold - rad.pow(2)).isqrt();
         #[expect(clippy::cast_possible_truncation)]
         {
             *inset = (radius - chord) as u8;
