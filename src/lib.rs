@@ -954,37 +954,22 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
             omnigram,
         );
 
-        if FEED_FORWARD {
-            fast_isotropic_median_filter_ordinal::<O, C>(
-                input_ordinal_cropped.view(),
-                percentile,
-                support,
-                inset,
-                &ordinal_to_cardinal_lut,
-                omnigram,
-                row > 0,
-                out_tile_size_y.wrapping_add_signed(row) < output_block_height,
-                &mut pixel_offsets,
-                output_tile,
-            );
-            // If not last tile in row, sets up next tile to overlap one row to
-            // process encoded solutions.
-            if out_tile_size_y.wrapping_add_signed(row) < output_block_height {
-                row -= 1;
-            }
-        } else {
-            fast_isotropic_median_filter_ordinal::<O, C>(
-                input_ordinal_cropped.view(),
-                percentile,
-                support,
-                inset,
-                &ordinal_to_cardinal_lut,
-                omnigram,
-                false,
-                false,
-                &mut pixel_offsets,
-                output_tile,
-            );
+        fast_isotropic_median_filter_ordinal::<O, C>(
+            input_ordinal_cropped.view(),
+            percentile,
+            support,
+            inset,
+            &ordinal_to_cardinal_lut,
+            omnigram,
+            FEED_FORWARD && row > 0,
+            FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height,
+            &mut pixel_offsets,
+            output_tile,
+        );
+        // If not last tile in row, sets up next tile to overlap one row to
+        // process encoded solutions.
+        if FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height {
+            row -= 1;
         }
 
         row = row.wrapping_add_unsigned(out_tile_size_y);
