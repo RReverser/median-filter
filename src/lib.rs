@@ -362,8 +362,8 @@ impl OrdinalType for u16 {
             while (piv & 63) != 0 {
                 let [x, y] = omnigram[usize::from(piv)].xy();
                 piv += 1;
-                let dx = x - col - radius;
-                let dy = y - radius;
+                let dx = x.abs_diff(col + radius);
+                let dy = y.abs_diff(radius);
                 if dx.pow(2) + dy.pow(2) <= threshold {
                     *ct += 1;
                 }
@@ -372,8 +372,8 @@ impl OrdinalType for u16 {
             while (piv & 63) != 0 {
                 piv -= 1;
                 let [x, y] = omnigram[usize::from(piv)].xy();
-                let dx = x - col - radius;
-                let dy = y - radius;
+                let dx = x.abs_diff(col + radius);
+                let dy = y.abs_diff(radius);
                 if dx.pow(2) + dy.pow(2) <= threshold {
                     *ct -= 1;
                 }
