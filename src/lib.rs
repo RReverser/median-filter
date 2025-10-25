@@ -715,7 +715,7 @@ fn search_up_down_row<O: OrdinalType, C: PrimInt>(
     pivot: &mut [Pivot<O>],
     ordinal_to_cardinal_lut: &[C],
     mut last_row_offsets: Option<&mut [PixelOffset]>,
-    mut cardinal_output: WriteViewGray<C>,
+    mut cardinal_output: ArrayViewMut1<C>,
 ) {
     for (col, pivot) in pivot.iter_mut().enumerate() {
         let ordinal_output =
@@ -724,7 +724,7 @@ fn search_up_down_row<O: OrdinalType, C: PrimInt>(
         if let Some(ref mut offsets) = last_row_offsets {
             offsets[col] = PixelOffset::from_u16(ordinal_output);
         } else {
-            cardinal_output[[row, col]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+            cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
         }
     }
 }
@@ -828,7 +828,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             &mut pivot,
             ordinal_to_cardinal_lut,
             encode.then_some(offsets),
-            cardinal_output.view_mut(),
+            cardinal_output.row_mut(row),
         );
     }
 
