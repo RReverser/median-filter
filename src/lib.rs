@@ -101,6 +101,12 @@ impl PixelOffset {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+struct Pivot<O: OrdinalType> {
+    value: O,
+    count: u16,
+}
+
 trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign + Default {
     const ZERO: Self;
 
@@ -136,8 +142,7 @@ trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign +
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        pivot: &mut Self,
-        count: &mut u16,
+        pivot: &mut Pivot<Self>,
         cardinal_output: WriteViewGray<C>,
     );
 
@@ -190,8 +195,7 @@ impl OrdinalType for u8 {
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        pivot: &mut Self,
-        count: &mut u16,
+        pivot: &mut Pivot<Self>,
         mut cardinal_output: WriteViewGray<C>,
     ) {
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
@@ -210,8 +214,10 @@ impl OrdinalType for u8 {
         for (h, i) in hist.iter().zip(0..) {
             ct += h;
             if ct >= rank {
-                *pivot = i;
-                *count = ct - h; // Count of values below 'i'.
+                *pivot = Pivot {
+                    value: i,
+                    count: ct - h, // Count of values below 'i'.
+                };
                 break;
             }
         }
@@ -229,8 +235,7 @@ impl OrdinalType for u8 {
         //         .unwrap()
         // });
 
-        let ordinal_output =
-            search_up_down(radius, radius, threshold, rank, omnigram, pivot, count);
+        let ordinal_output = search_up_down(radius, radius, threshold, rank, omnigram, pivot);
         cardinal_output[[0, 0]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
     }
 
@@ -307,8 +312,7 @@ impl OrdinalType for u16 {
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        pivot: &mut Self,
-        count: &mut u16,
+        pivot: &mut Pivot<Self>,
         mut cardinal_output: WriteViewGray<C>,
     ) {
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
@@ -342,8 +346,10 @@ impl OrdinalType for u16 {
             }
         }
 
-        *pivot = pivot_val;
-        *count = count_val;
+        *pivot = Pivot {
+            value: pivot_val,
+            count: count_val,
+        };
     }
 
     fn incorporate_forwarded_solutions(
@@ -470,11 +476,10 @@ fn find_rank<O: OrdinalType>(
     row: usize,
     threshold: usize,
     rank: u16,
-    count_col_ptr: &mut u16,
-    pivot_col_ptr: &mut O,
+    pivot_ptr: &mut Pivot<O>,
 ) -> u16 {
-    let mut count_val = *count_col_ptr;
-    let mut pivot_val = pivot_col_ptr.cast_to_u16();
+    let mut count_val = pivot_ptr.count;
+    let mut pivot_val = pivot_ptr.value.cast_to_u16();
 
     match direction {
         SearchDirection::Downward => {
@@ -490,8 +495,10 @@ fn find_rank<O: OrdinalType>(
                 }
 
                 pivot_val -= PIVOT_STEP;
-                *count_col_ptr = count_val;
-                *pivot_col_ptr = O::cast_from_u16(pivot_val);
+                *pivot_ptr = Pivot {
+                    value: O::cast_from_u16(pivot_val),
+                    count: count_val,
+                };
             }
         }
         SearchDirection::Upward => {
@@ -507,8 +514,10 @@ fn find_rank<O: OrdinalType>(
                 }
 
                 pivot_val += PIVOT_STEP;
-                *count_col_ptr = count_val;
-                *pivot_col_ptr = O::cast_from_u16(pivot_val);
+                *pivot_ptr = Pivot {
+                    value: O::cast_from_u16(pivot_val),
+                    count: count_val,
+                };
             }
         }
     }
@@ -522,11 +531,10 @@ fn search_up_down<O: OrdinalType>(
     threshold: usize,
     rank: u16,
     omnigram: &[PackedCoord],
-    pivot_col_ptr: &mut O,
-    count_col_ptr: &mut u16,
+    pivot_ptr: &mut Pivot<O>,
 ) -> u16 {
     find_rank(
-        if *count_col_ptr < rank {
+        if pivot_ptr.count < rank {
             SearchDirection::Upward
         } else {
             SearchDirection::Downward
@@ -536,8 +544,7 @@ fn search_up_down<O: OrdinalType>(
         row,
         threshold,
         rank,
-        count_col_ptr,
-        pivot_col_ptr,
+        pivot_ptr,
     )
 }
 
@@ -546,8 +553,7 @@ fn update_counts<O: OrdinalType>(
     radius: usize,
     row: usize,
     inset: &[u8],
-    pivot: &[O],
-    count: &mut [u16],
+    pivot: &mut [Pivot<O>],
 ) {
     let output_width = ordinal_input.ncols() - 2 * radius;
     for col in 0..=(2 * radius) {
@@ -555,11 +561,11 @@ fn update_counts<O: OrdinalType>(
         for ind in 0..output_width {
             let val_t = ordinal_input[[row + inset_val, col + ind]];
             let val_b = ordinal_input[[row + 2 * radius + 1 - inset_val, col + ind]];
-            if val_b < pivot[ind] {
-                count[ind] += 1;
+            if val_b < pivot[ind].value {
+                pivot[ind].count += 1;
             }
-            if val_t < pivot[ind] {
-                count[ind] -= 1;
+            if val_t < pivot[ind].value {
+                pivot[ind].count -= 1;
             }
         }
     }
@@ -635,8 +641,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     omnigram: &[PackedCoord],
     inset: &[u8],
     ordinal_to_cardinal_lut: &[C],
-    pivot: &mut [O; MAX_OUTPUT_TILE_COLS],
-    count: &mut [u16; MAX_OUTPUT_TILE_COLS],
+    pivot: &mut [Pivot<O>; MAX_OUTPUT_TILE_COLS],
     mut cardinal_output: WriteViewGray<C>,
 ) {
     let output_width = cardinal_output.ncols();
@@ -650,12 +655,10 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         inset,
         ordinal_to_cardinal_lut,
         &mut pivot[0],
-        &mut count[0],
         cardinal_output.view_mut(),
     );
 
-    let mut pivot_val = pivot[0];
-    let mut count_val = count[0];
+    let mut cur_pivot = pivot[0];
 
     let radius = (ordinal_input.ncols() - output_width) / 2;
     let threshold = threshold_for_radius(radius);
@@ -679,16 +682,15 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         let pixels_right_ptr = &pixels_right[(col * kernel_width_ceil)..];
 
         for row in 0..=2 * radius {
-            if pixels_left_ptr[row] < pivot_val {
-                count_val -= 1;
+            if pixels_left_ptr[row] < cur_pivot.value {
+                cur_pivot.count -= 1;
             }
-            if pixels_right_ptr[row] < pivot_val {
-                count_val += 1;
+            if pixels_right_ptr[row] < cur_pivot.value {
+                cur_pivot.count += 1;
             }
         }
 
-        pivot[col] = pivot_val;
-        count[col] = count_val;
+        pivot[col] = cur_pivot;
 
         let ordinal_output = search_up_down(
             col + radius,
@@ -697,11 +699,9 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
             rank,
             omnigram,
             &mut pivot[col],
-            &mut count[col],
         );
 
-        pivot_val = pivot[col];
-        count_val = count[col];
+        cur_pivot = pivot[col];
         cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
     }
 }
@@ -713,8 +713,7 @@ fn search_up_down_row<O: OrdinalType, C: PrimInt>(
     threshold: usize,
     rank: u16,
     omnigram: &[PackedCoord],
-    pivot: &mut [O; MAX_OUTPUT_TILE_COLS],
-    count: &mut [u16; MAX_OUTPUT_TILE_COLS],
+    pivot: &mut [Pivot<O>; MAX_OUTPUT_TILE_COLS],
     ordinal_to_cardinal_lut: &[C],
     mut last_row_offsets: Option<&mut [PixelOffset]>,
     mut cardinal_output: WriteViewGray<C>,
@@ -727,7 +726,6 @@ fn search_up_down_row<O: OrdinalType, C: PrimInt>(
             rank,
             omnigram,
             &mut pivot[col],
-            &mut count[col],
         );
         // Inverts the ordinal transform for this pixel and writes to output.
         if let Some(ref mut offsets) = last_row_offsets {
@@ -779,8 +777,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     // updated as the ROI's sweep from top to bottom of the tile.
     // Note: the arrays are allocated with `alignas` to ensure 32-byte vector
     // alignment, required for certain AVX load and store instructions.
-    let mut pivot = [O::default(); MAX_OUTPUT_TILE_COLS];
-    let mut count = [0u16; MAX_OUTPUT_TILE_COLS];
+    let mut pivot = [Pivot::default(); MAX_OUTPUT_TILE_COLS];
 
     let threshold = threshold_for_radius(radius);
 
@@ -802,8 +799,10 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 omnigram, radius, threshold, col, offset_x, offset_y, piv, &mut ct,
             );
             cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
-            count[col] = ct;
-            pivot[col] = pivot_value;
+            pivot[col] = Pivot {
+                value: pivot_value,
+                count: ct,
+            };
         }
     } else {
         solve_first_row(
@@ -814,14 +813,13 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             inset,
             ordinal_to_cardinal_lut,
             &mut pivot,
-            &mut count,
             cardinal_output.view_mut(),
         );
     }
 
     for row in 1..output_height {
         // Updates 'counts' array from previous row.
-        update_counts(ordinal_input, radius, row - 1, inset, &pivot, &mut count);
+        update_counts(ordinal_input, radius, row - 1, inset, &mut pivot);
 
         let encode = last_row_offsets && row == output_height - 1;
 
@@ -835,7 +833,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             rank,
             omnigram,
             &mut pivot,
-            &mut count,
             ordinal_to_cardinal_lut,
             encode.then_some(offsets),
             cardinal_output.view_mut(),
