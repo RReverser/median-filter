@@ -271,10 +271,7 @@ impl OrdinalType for u8 {
                 found = true;
                 break;
             }
-            let [coords_x, coords_y] = coords_xy.xy();
-            let dx = coords_x.abs_diff(col + radius);
-            let dy = coords_y.abs_diff(radius);
-            if dx.pow(2) + dy.pow(2) <= threshold {
+            if value_in_range(coords_xy, col + radius, radius, threshold) {
                 *ct -= 1;
             }
             ind += 1;
@@ -370,21 +367,15 @@ impl OrdinalType for u16 {
         // Sets the pivot to an 64-element-aligned value.
         if piv < 0x8000 {
             while (piv & 63) != 0 {
-                let [x, y] = omnigram[usize::from(piv)].xy();
                 piv += 1;
-                let dx = x.abs_diff(col + radius);
-                let dy = y.abs_diff(radius);
-                if dx.pow(2) + dy.pow(2) <= threshold {
+                if value_in_range(omnigram[usize::from(piv)], col + radius, radius, threshold) {
                     *ct += 1;
                 }
             }
         } else {
             while (piv & 63) != 0 {
                 piv -= 1;
-                let [x, y] = omnigram[usize::from(piv)].xy();
-                let dx = x.abs_diff(col + radius);
-                let dy = y.abs_diff(radius);
-                if dx.pow(2) + dy.pow(2) <= threshold {
+                if value_in_range(omnigram[usize::from(piv)], col + radius, radius, threshold) {
                     *ct -= 1;
                 }
             }
@@ -458,12 +449,11 @@ fn threshold_for_radius(radius: usize) -> usize {
     }
 }
 
+#[expect(clippy::cast_possible_wrap)]
 fn value_in_range(v: PackedCoord, col: usize, row: usize, threshold: usize) -> bool {
-    let mut v = v.xy();
-    v[0] = v[0].abs_diff(col);
-    v[1] = v[1].abs_diff(row);
-    let [dx_sq, dy_sq] = v.map(|v| v.pow(2));
-    dx_sq + dy_sq <= threshold
+    let [x, y] = v.xy();
+    ((x as isize - col as isize).pow(2) as usize) + ((y as isize - row as isize).pow(2) as usize)
+        <= threshold
 }
 
 fn find_rank<O: OrdinalType>(
