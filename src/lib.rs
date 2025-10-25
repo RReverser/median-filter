@@ -26,7 +26,7 @@
 pub mod ffi;
 pub use ffi::median_filter_cpp_rs;
 
-use image::{GenericImageView, GrayImage, ImageBuffer};
+use image::{GenericImageView, GrayImage};
 use ndarray::parallel::prelude::*;
 use ndarray::{
     Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut1,
@@ -556,17 +556,16 @@ fn update_counts<O: OrdinalType>(
     inset: &[u8],
     pivot: &mut [Pivot<O>],
 ) {
-    let output_width = ordinal_input.ncols() - 2 * radius;
     for col in 0..=(2 * radius) {
         let inset_val = usize::from(inset[col.abs_diff(radius)]);
-        for ind in 0..output_width {
+        for (ind, pivot) in pivot.iter_mut().enumerate() {
             let val_t = ordinal_input[[row + inset_val, col + ind]];
             let val_b = ordinal_input[[row + 2 * radius + 1 - inset_val, col + ind]];
-            if val_b < pivot[ind].value {
-                pivot[ind].count += 1;
+            if val_b < pivot.value {
+                pivot.count += 1;
             }
-            if val_t < pivot[ind].value {
-                pivot[ind].count -= 1;
+            if val_t < pivot.value {
+                pivot.count -= 1;
             }
         }
     }
@@ -710,7 +709,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
 fn search_up_down_row<O: OrdinalType, C: PrimInt>(
     row: usize,
     radius: usize,
-    output_width: usize,
     threshold: usize,
     rank: u16,
     omnigram: &[PackedCoord],
@@ -719,15 +717,9 @@ fn search_up_down_row<O: OrdinalType, C: PrimInt>(
     mut last_row_offsets: Option<&mut [PixelOffset]>,
     mut cardinal_output: WriteViewGray<C>,
 ) {
-    for col in 0..output_width {
-        let ordinal_output = search_up_down(
-            col + radius,
-            row + radius,
-            threshold,
-            rank,
-            omnigram,
-            &mut pivot[col],
-        );
+    for (col, pivot) in pivot.iter_mut().enumerate() {
+        let ordinal_output =
+            search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
         // Inverts the ordinal transform for this pixel and writes to output.
         if let Some(ref mut offsets) = last_row_offsets {
             offsets[col] = PixelOffset::from_u16(ordinal_output);
@@ -830,7 +822,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         search_up_down_row(
             row,
             radius,
-            output_width,
             threshold,
             rank,
             omnigram,
