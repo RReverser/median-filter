@@ -538,15 +538,15 @@ fn search_up_down<O: OrdinalType>(
 fn update_counts<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
-    row: usize,
     inset: &[u8],
     pivot: &mut [Pivot<O>],
 ) {
     for col in 0..=(2 * radius) {
         let inset_val = usize::from(inset[col.abs_diff(radius)]);
         for (ind, pivot) in pivot.iter_mut().enumerate() {
-            let val_t = ordinal_input[[row + inset_val, col + ind]];
-            let val_b = ordinal_input[[row + 2 * radius + 1 - inset_val, col + ind]];
+            let col = ordinal_input.column(col + ind);
+            let val_t = col[inset_val];
+            let val_b = col[2 * radius + 1 - inset_val];
             if val_b < pivot.value {
                 pivot.count += 1;
             }
@@ -799,7 +799,12 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
 
     for row in 1..output_height {
         // Updates 'counts' array from previous row.
-        update_counts(ordinal_input, radius, row - 1, inset, &mut pivot);
+        update_counts(
+            ordinal_input.slice(s![row - 1.., ..]),
+            radius,
+            inset,
+            &mut pivot,
+        );
 
         let encode = last_row_offsets && row == output_height - 1;
 
