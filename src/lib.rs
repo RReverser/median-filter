@@ -1042,34 +1042,34 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     out_tile_size_x = min(out_tile_size_x, 256 - 2 * radius) & !(O::BLOCK_SIZE - 1);
     let in_tile_size_x = out_tile_size_x + 2 * radius;
 
+    // Tile widths, padded to ensure alignment.
+    let out_tile_width =
+        (out_tile_size_x + (tile_width_alignment - 1)) & !(tile_width_alignment - 1);
+    let in_tile_width = out_tile_width + 2 * radius;
+
+    // Loops through vertical blocks of tiles, rather than entire columns. (The
+    // finer granularity helps load-balance the work across threads.)
+    let tiles_per_block = max(
+        1,
+        TARGET_OUTPUT_PIXELS_PER_BLOCK / (out_tile_size_x * out_tile_size_y),
+    );
+    let rows_per_block =
+        out_tile_size_y * tiles_per_block - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
+
     // Loops through columns of tiles.
     output
         .axis_chunks_iter_mut(Axis(1), out_tile_size_x)
         .into_par_iter()
         .enumerate()
-        .for_each(|(i, mut output_column)| {
+        .for_each(move |(i, mut output_column)| {
             let col = i * out_tile_size_x;
             let input_column = input.slice(s![.., col..(col + in_tile_size_x).min(input_width)]);
-
-            // Tile widths, padded to ensure alignment.
-            let out_tile_width =
-                (out_tile_size_x + (tile_width_alignment - 1)) & !(tile_width_alignment - 1);
-            let in_tile_width = out_tile_width + 2 * radius;
-
-            // Loops through vertical blocks of tiles, rather than entire columns. (The
-            // finer granularity helps load-balance the work across threads.)
-            let tiles_per_block = max(
-                1,
-                TARGET_OUTPUT_PIXELS_PER_BLOCK / (out_tile_size_x * out_tile_size_y),
-            );
-            let rows_per_block = out_tile_size_y * tiles_per_block
-                - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
 
             output_column
                 .axis_chunks_iter_mut(Axis(0), rows_per_block)
                 .into_par_iter()
                 .enumerate()
-                .for_each(|(j, output_block)| {
+                .for_each(move |(j, output_block)| {
                     let block_top = j * rows_per_block;
                     let input_block = input_column.slice_move(s![
                         block_top
