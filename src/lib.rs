@@ -101,23 +101,29 @@ impl PixelOffset {
     }
 }
 
-trait OrdinalType:
-    'static + PrimInt + Into<u16> + Into<usize> + Display + Debug + AddAssign + SubAssign + Default
-{
+trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign + Default {
     const ZERO: Self;
-    const ORDINAL_SHIFT: usize;
 
     const BLOCK_SIZE: usize;
     type BlockSized<T: Copy + Default>: IndexMut<usize, Output = T> + Copy + Default;
 
-    fn cast_from_usize(value: usize) -> Self;
+    fn cast_from_u16(value: u16) -> Self;
 
-    fn cast_to_u16(self) -> u16 {
-        self.into()
+    fn cast_to_u16(self) -> u16;
+
+    fn cast_from_usize(value: usize) -> Self {
+        #[cfg(debug_assertions)]
+        let value = value.try_into().expect("value out of range");
+
+        #[cfg(not(debug_assertions))]
+        #[expect(clippy::cast_possible_truncation)]
+        let value = value as u16;
+
+        Self::cast_from_u16(value)
     }
 
     fn cast_to_usize(self) -> usize {
-        self.into()
+        usize::from(self.cast_to_u16())
     }
 
     // Solves for the top left pixel in the ordinal image, placing the exact
@@ -153,15 +159,17 @@ trait OrdinalType:
     }
 }
 
+const U8_ORDINAL_SHIFT: usize = 6;
+
 impl OrdinalType for u8 {
     const ZERO: Self = 0;
-    const ORDINAL_SHIFT: usize = 6;
 
     const BLOCK_SIZE: usize = 16;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
     #[expect(clippy::cast_possible_truncation)]
-    fn cast_from_usize(value: usize) -> Self {
+    fn cast_from_u16(mut value: u16) -> Self {
+        value >>= U8_ORDINAL_SHIFT;
         if cfg!(debug_assertions) {
             value
                 .try_into()
@@ -170,6 +178,10 @@ impl OrdinalType for u8 {
         } else {
             value as Self
         }
+    }
+
+    fn cast_to_u16(self) -> u16 {
+        u16::from(self) << U8_ORDINAL_SHIFT
     }
 
     fn solve_first_pixel<C: PrimInt>(
@@ -242,7 +254,7 @@ impl OrdinalType for u8 {
         ct: &mut u16,
     ) -> (/* solution */ u16, /* pivot */ Self) {
         let solution = piv;
-        let piv = u16::from(piv) << Self::ORDINAL_SHIFT;
+        let piv = piv.cast_to_u16();
 
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
@@ -256,7 +268,7 @@ impl OrdinalType for u8 {
 
         let mut found = false;
         let mut ind = 0;
-        while ind < (1 << Self::ORDINAL_SHIFT) {
+        while ind < 1u8.cast_to_u16() {
             let coords_xy = omnigram[(piv + ind) as usize];
             if coords_xy == target_xy {
                 found = true;
@@ -285,18 +297,16 @@ impl OrdinalType for u8 {
 
 impl OrdinalType for u16 {
     const ZERO: Self = 0;
-    const ORDINAL_SHIFT: usize = 0;
 
     const BLOCK_SIZE: usize = 8;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
-    #[expect(clippy::cast_possible_truncation)]
-    fn cast_from_usize(value: usize) -> Self {
-        if cfg!(debug_assertions) {
-            value.try_into().expect("value out of range")
-        } else {
-            value as Self
-        }
+    fn cast_from_u16(value: u16) -> Self {
+        value
+    }
+
+    fn cast_to_u16(self) -> u16 {
+        self
     }
 
     fn solve_first_pixel<C: PrimInt>(
@@ -434,7 +444,7 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
         let [col, row] = coord.xy();
         *sorted_value = pixel;
         *sorted_coord = coord;
-        ordinal_output[[row, col]] = O::cast_from_usize(i >> O::ORDINAL_SHIFT);
+        ordinal_output[[row, col]] = O::cast_from_usize(i);
     }
 }
 
@@ -474,7 +484,7 @@ fn find_rank<O: OrdinalType>(
     pivot_col_ptr: &mut O,
 ) -> u16 {
     let mut count_val = *count_col_ptr;
-    let mut pivot_val = pivot_col_ptr.cast_to_u16() << O::ORDINAL_SHIFT;
+    let mut pivot_val = pivot_col_ptr.cast_to_u16();
 
     match direction {
         SearchDirection::Downward => {
@@ -491,7 +501,7 @@ fn find_rank<O: OrdinalType>(
 
                 pivot_val -= PIVOT_STEP;
                 *count_col_ptr = count_val;
-                *pivot_col_ptr = O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT));
+                *pivot_col_ptr = O::cast_from_u16(pivot_val);
             }
         }
         SearchDirection::Upward => {
@@ -508,7 +518,7 @@ fn find_rank<O: OrdinalType>(
 
                 pivot_val += PIVOT_STEP;
                 *count_col_ptr = count_val;
-                *pivot_col_ptr = O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT));
+                *pivot_col_ptr = O::cast_from_u16(pivot_val);
             }
         }
     }
