@@ -1,4 +1,3 @@
-// restored header
 // Copyright 2025 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,8 +32,6 @@ use ndarray::{
     Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
 use num_traits::PrimInt;
-#[cfg(test)]
-use pretty_assertions::assert_eq;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, IndexMut, SubAssign};
@@ -187,17 +184,6 @@ impl OrdinalType for u8 {
         mut cardinal_output: WriteViewGray<C>,
         col: usize,
     ) {
-        // println!(
-        //     "solve_first_pixel<u8>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
-        //     rank,
-        //     support,
-        //     col,
-        //     ordinal_input.dim(),
-        //     cardinal_output.dim(),
-        //     omnigram.len(),
-        //     inset.len(),
-        //     ordinal_to_cardinal_lut.len()
-        // );
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
         // Makes a histogram of the top left circular ROI.
@@ -220,21 +206,6 @@ impl OrdinalType for u8 {
             }
         }
 
-        // println!(
-        //     "DEBUG solve_first_pixel_u8: col={}, radius={}, threshold={}, rank={}, pivot={}, count={}",
-        //     col,
-        //     radius,
-        //     threshold_for_radius(radius),
-        //     rank,
-        //     pivot[col],
-        //     count[col]
-        // );
-        // print!("DEBUG omnigram first 10 values: ");
-        // for value in omnigram.iter().take(10) {
-        //     print!("{} ", value.0);
-        // }
-        // println!();
-
         // Finds the exact solution in the omnigram and writes to output.
         // TODO: This is slight overkill. We know the solution is in the
         // next 64 values of the omnigram, so we could find it without the full
@@ -248,20 +219,6 @@ impl OrdinalType for u8 {
         //         .unwrap()
         // });
 
-        // let mut ffi_pivot_col = *pivot;
-        // let mut ffi_count_col = *count;
-        // let ffi_res = unsafe {
-        //     ffi::search_up_down(
-        //         radius + col,
-        //         radius,
-        //         threshold,
-        //         rank,
-        //         omnigram.as_ptr().cast(),
-        //         &raw mut ffi_pivot_col,
-        //         &raw mut ffi_count_col,
-        //     )
-        // };
-
         let ordinal_output = search_up_down(
             radius + col,
             radius,
@@ -271,9 +228,6 @@ impl OrdinalType for u8 {
             pivot,
             count,
         );
-        // debug_assert_eq!(ffi_pivot_col, *pivot);
-        // debug_assert_eq!(ffi_count_col, *count);
-        // debug_assert_eq!(ffi_res, ordinal_output);
         cardinal_output[[0, col]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
     }
 
@@ -357,17 +311,6 @@ impl OrdinalType for u16 {
         mut cardinal_output: WriteViewGray<C>,
         col: usize,
     ) {
-        // println!(
-        //     "solve_first_pixel<u16>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
-        //     rank,
-        //     support,
-        //     col,
-        //     ordinal_input.dim(),
-        //     cardinal_output.dim(),
-        //     omnigram.len(),
-        //     inset.len(),
-        //     ordinal_to_cardinal_lut.len()
-        // );
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
         // Gathers pixels from the top left circular ROI.
@@ -467,11 +410,6 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     sorted_values: &mut [C],
     sorted_coords: &mut [PackedCoord],
 ) {
-    // println!(
-    //     "ordinal_transform_simple: cardinal_input dim={:?}, ordinal_output dim={:?}",
-    //     cardinal_input.dim(),
-    //     ordinal_output.dim()
-    // );
     debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
     let size = ordinal_output.len();
     debug_assert!(sorted_values.len() >= size);
@@ -538,19 +476,6 @@ fn find_rank<O: OrdinalType>(
     let mut count_val = *count_col_ptr;
     let mut pivot_val = pivot_col_ptr.cast_to_u16() << O::ORDINAL_SHIFT;
 
-    // println!(
-    //     "DEBUG find_rank: direction={:?}, col={}, row={}, threshold={}, rank={}, initial_count={}, initial_pivot={}, shifted_pivot={}, omnigram_len={}",
-    //     direction,
-    //     col,
-    //     row,
-    //     threshold,
-    //     rank,
-    //     count_val,
-    //     pivot_col_ptr,
-    //     pivot_val,
-    //     omnigram.len()
-    // );
-
     match direction {
         SearchDirection::Downward => {
             while count_val >= rank {
@@ -565,7 +490,6 @@ fn find_rank<O: OrdinalType>(
                 }
 
                 pivot_val -= PIVOT_STEP;
-                // println!("DEBUG: Downward - stepped pivot to {pivot_val}");
                 *count_col_ptr = count_val;
                 *pivot_col_ptr = O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT));
             }
@@ -583,14 +507,12 @@ fn find_rank<O: OrdinalType>(
                 }
 
                 pivot_val += PIVOT_STEP;
-                // println!("DEBUG: Upward - stepped pivot to {pivot_val}");
                 *count_col_ptr = count_val;
                 *pivot_col_ptr = O::cast_from_usize(usize::from(pivot_val >> O::ORDINAL_SHIFT));
             }
         }
     }
 
-    // println!("DEBUG: find_rank failed - count_val={count_val}, rank={rank}, pivot_val={pivot_val}");
     panic!("End of FindRank() unexpectedly reached!");
 }
 
@@ -603,26 +525,7 @@ fn search_up_down<O: OrdinalType>(
     pivot_col_ptr: &mut O,
     count_col_ptr: &mut u16,
 ) -> u16 {
-    // println!(
-    //     "search_up_down: col={}, row={}, threshold={}, rank={}, pivot={}, count={}",
-    //     col, row, threshold, rank, *pivot_col_ptr, *count_col_ptr
-    // );
-
-    // let mut ffi_pivot_col = *pivot_col_ptr;
-    // let mut ffi_count_col = *count_col_ptr;
-    // let ffi_res = unsafe {
-    //     ffi::search_up_down(
-    //         col,
-    //         row,
-    //         threshold,
-    //         rank,
-    //         omnigram.as_ptr().cast(),
-    //         (&raw mut ffi_pivot_col).cast(),
-    //         &raw mut ffi_count_col,
-    //     )
-    // };
-
-    let rs_res = find_rank(
+    find_rank(
         if *count_col_ptr < rank {
             SearchDirection::Upward
         } else {
@@ -635,13 +538,7 @@ fn search_up_down<O: OrdinalType>(
         rank,
         count_col_ptr,
         pivot_col_ptr,
-    );
-
-    // debug_assert_eq!(ffi_pivot_col, *pivot_col_ptr);
-    // debug_assert_eq!(ffi_count_col, *count_col_ptr);
-    // debug_assert_eq!(ffi_res, rs_res);
-
-    rs_res
+    )
 }
 
 fn update_counts<O: OrdinalType>(
@@ -692,49 +589,6 @@ fn transpose_first_rows<O: OrdinalType>(
     pixels_left: &mut [O],
     pixels_right: &mut [O],
 ) {
-    // println!(
-    //     "transpose_first_rows: ordinal_input dim={:?}, radius={}, inset size={}, pixels_left size={}, pixels_right size={}",
-    //     ordinal_input.dim(),
-    //     radius,
-    //     inset.len(),
-    //     pixels_left.len(),
-    //     pixels_right.len()
-    // );
-
-    // let mut ffi_pixels_left = pixels_left.to_owned();
-    // let mut ffi_pixels_right = pixels_right.to_owned();
-    // unsafe {
-    //     if size_of::<O>() == 1 {
-    //         ffi::transpose_first_rows_u8(
-    //             ordinal_input.as_ptr().cast(),
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             radius.to_i32().unwrap(),
-    //             inset.as_ptr(),
-    //             inset.len(),
-    //             ffi_pixels_left.as_mut_ptr().cast(),
-    //             ffi_pixels_left.len(),
-    //             ffi_pixels_right.as_mut_ptr().cast(),
-    //             ffi_pixels_right.len(),
-    //         );
-    //     } else {
-    //         ffi::transpose_first_rows_u16(
-    //             ordinal_input.as_ptr().cast(),
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             radius.to_i32().unwrap(),
-    //             inset.as_ptr(),
-    //             inset.len(),
-    //             ffi_pixels_left.as_mut_ptr().cast(),
-    //             ffi_pixels_left.len(),
-    //             ffi_pixels_right.as_mut_ptr().cast(),
-    //             ffi_pixels_right.len(),
-    //         );
-    //     }
-    // }
-
     let kernel_width_ceil = (2 * radius + 16) & !15;
 
     let output_width = ordinal_input.ncols() - 2 * radius;
@@ -772,9 +626,6 @@ fn transpose_first_rows<O: OrdinalType>(
             }
         }
     }
-
-    // debug_assert_eq!(ffi_pixels_left, pixels_left);
-    // debug_assert_eq!(ffi_pixels_right, pixels_right);
 }
 
 fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
@@ -788,65 +639,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     count: &mut [u16; MAX_OUTPUT_TILE_COLS],
     mut cardinal_output: WriteViewGray<C>,
 ) {
-    // println!(
-    //     "solve_first_row: ordinal_input dim={:?}, rank={}, support={}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}, pivot size={}, count size={}, cardinal_output dim={:?}",
-    //     ordinal_input.dim(),
-    //     rank,
-    //     support,
-    //     omnigram.len(),
-    //     inset.len(),
-    //     ordinal_to_cardinal_lut.len(),
-    //     pivot.len(),
-    //     count.len(),
-    //     cardinal_output.dim()
-    // );
-
-    // Invoke the C++ equivalent for the entire SolveFirstRow and store outputs separately
-    // let mut whole_ffi_pivot = *pivot;
-    // let mut whole_ffi_count = *count;
-    // let mut whole_ffi_cardinal_output = cardinal_output.to_owned();
-    // if size_of::<C>() == 1 {
-    //     unsafe {
-    //         ffi::solve_first_row_u8(
-    //             ordinal_input.as_ptr().cast(),
-    //             rank,
-    //             support,
-    //             omnigram.as_ptr().cast(),
-    //             inset.as_ptr(),
-    //             ordinal_to_cardinal_lut.as_ptr().cast(),
-    //             whole_ffi_pivot.as_mut_ptr().cast(),
-    //             whole_ffi_count.as_mut_ptr(),
-    //             whole_ffi_cardinal_output.as_mut_ptr().cast(),
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             cardinal_output.ncols(),
-    //             cardinal_output.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             cardinal_output.stride_of(Axis(0)).cast_unsigned(),
-    //         );
-    //     }
-    // } else {
-    //     unsafe {
-    //         ffi::solve_first_row_u16(
-    //             ordinal_input.as_ptr().cast(),
-    //             rank,
-    //             support,
-    //             omnigram.as_ptr().cast(),
-    //             inset.as_ptr(),
-    //             ordinal_to_cardinal_lut.as_ptr().cast(),
-    //             whole_ffi_pivot.as_mut_ptr().cast(),
-    //             whole_ffi_count.as_mut_ptr(),
-    //             whole_ffi_cardinal_output.as_mut_ptr().cast(),
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             cardinal_output.ncols(),
-    //             cardinal_output.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             cardinal_output.stride_of(Axis(0)).cast_unsigned(),
-    //         );
-    //     }
-    // }
-
     let output_width = cardinal_output.ncols();
     debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
@@ -860,54 +652,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     //                               count, cardinal_output, col);
     //     }
 
-    // Invoke the C++ equivalent
-    // let mut ffi_pivot = pivot[0];
-    // let mut ffi_count = count[0];
-    // let mut ffi_cardinal_output = cardinal_output.to_owned();
-    // if size_of::<C>() == 1 {
-    //     unsafe {
-    //         ffi::solve_first_pixel_u8(
-    //             ordinal_input.as_ptr().cast(),
-    //             rank,
-    //             support,
-    //             omnigram.as_ptr().cast(),
-    //             inset.as_ptr(),
-    //             ordinal_to_cardinal_lut.as_ptr().cast(),
-    //             (&raw mut ffi_pivot).cast(),
-    //             &raw mut ffi_count,
-    //             ffi_cardinal_output.as_mut_ptr().cast(),
-    //             0,
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             cardinal_output.ncols(),
-    //             cardinal_output.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             cardinal_output.stride_of(Axis(0)).cast_unsigned(),
-    //         );
-    //     }
-    // } else {
-    //     unsafe {
-    //         ffi::solve_first_pixel_u16(
-    //             ordinal_input.as_ptr().cast(),
-    //             rank,
-    //             support,
-    //             omnigram.as_ptr().cast(),
-    //             inset.as_ptr(),
-    //             ordinal_to_cardinal_lut.as_ptr().cast(),
-    //             (&raw mut ffi_pivot).cast(),
-    //             &raw mut ffi_count,
-    //             ffi_cardinal_output.as_mut_ptr().cast(),
-    //             0,
-    //             ordinal_input.ncols(),
-    //             ordinal_input.nrows(),
-    //             cardinal_output.ncols(),
-    //             cardinal_output.nrows(),
-    //             ordinal_input.stride_of(Axis(0)).cast_unsigned(),
-    //             cardinal_output.stride_of(Axis(0)).cast_unsigned(),
-    //         );
-    //     }
-    // }
-
     O::solve_first_pixel(
         ordinal_input,
         rank,
@@ -920,17 +664,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         cardinal_output.view_mut(),
         0,
     );
-
-    // println!(
-    //     "solve_first_pixel({rank}, {support}) => pivot={}, count={}, cardinal={:?}",
-    //     pivot[0],
-    //     count[0],
-    //     cardinal_output[[0, 0]]
-    // );
-
-    // debug_assert_eq!(ffi_pivot, pivot[0]);
-    // debug_assert_eq!(ffi_count, count[0]);
-    // debug_assert_eq!(ffi_cardinal_output, cardinal_output.to_owned());
 
     let mut pivot_val = pivot[0];
     let mut count_val = count[0];
@@ -982,22 +715,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         count_val = count[col];
         cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
     }
-
-    // for col in 0..output_width {
-    //     debug_assert_eq!(
-    //         whole_ffi_pivot[col], pivot[col],
-    //         "pivot mismatch at col {col}"
-    //     );
-    //     debug_assert_eq!(
-    //         whole_ffi_count[col], count[col],
-    //         "count mismatch at col {col}"
-    //     );
-    //     debug_assert_eq!(
-    //         whole_ffi_cardinal_output[[0, col]],
-    //         cardinal_output[[0, col]],
-    //         "cardinal_output mismatch at col {col}"
-    //     );
-    // }
 }
 
 fn search_up_down_row<O: OrdinalType, C: PrimInt>(
@@ -1048,18 +765,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     let (output_height, output_width) = cardinal_output.dim();
     let radius = (input_width - output_width) / 2;
 
-    // println!(
-    //     "fast_isotropic_median_filter_ordinal: percentile={}, support={}, inset_len={}, first_row_offsets={}, last_row_offsets={}, ordinal_input dim={:?}, cardinal_output dim={:?}, radius={}",
-    //     percentile,
-    //     support,
-    //     inset.len(),
-    //     first_row_offsets,
-    //     last_row_offsets,
-    //     ordinal_input.dim(),
-    //     cardinal_output.dim(),
-    //     radius,
-    // );
-
     // Consistency checks.
     debug_assert_eq!(input_width - output_width, input_height - output_height);
     debug_assert!(input_width > output_width);
@@ -1101,9 +806,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 radius.wrapping_add_signed(offset_y),
                 col + radius.wrapping_add_signed(offset_x),
             ]];
-            // println!(
-            //     "col={col}, offset=({offset_x}, {offset_y}), radius={radius}, rank={rank}, piv={piv}"
-            // );
 
             let mut ct = rank - 1;
 
@@ -1113,16 +815,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
             count[col] = ct;
             pivot[col] = pivot_value;
-
-            // println!(
-            //     "[{},{}] col: {} pivot: {} count: {} cardinal: {:?}",
-            //     col + radius.wrapping_add_signed(offset_x),
-            //     radius.wrapping_add_signed(offset_y),
-            //     col,
-            //     pivot[col],
-            //     count[col],
-            //     cardinal_output[[0, col]]
-            // );
         }
     } else {
         solve_first_row(
@@ -1193,17 +885,6 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     out_tile_size_y: usize,
     output_block: WriteViewGray<C>,
 ) {
-    // println!(
-    //     "process_block: radius={}, percentile={}, support={}, inset_len={}, out_tile_size_y={}, input_block dim={:?}, output_block dim={:?}",
-    //     radius,
-    //     percentile,
-    //     support,
-    //     inset.len(),
-    //     out_tile_size_y,
-    //     input_block.dim(),
-    //     output_block.dim()
-    // );
-
     // Multiple of 32 bytes for SIMD friendliness.
     let tile_width_alignment = 16 / size_of::<O>();
     let output_block_height = output_block.nrows();
