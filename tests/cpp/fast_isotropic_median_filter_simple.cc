@@ -402,9 +402,9 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   SolveFirstPixel(ordinal_input, rank, support, omnigram, inset,
                   ordinal_to_cardinal_lut, pivot, count, cardinal_output);
 
-                  std::cout << "solve_first_pixel(" << rank << ", " << support << ") => pivot=" << (int)pivot[0]
-                        << ", count=" << count[0]
-                        << ", cardinal=" << static_cast<int>(cardinal_output(0, 0)) << std::endl;
+                  // std::cout << "solve_first_pixel(" << rank << ", " << support << ") => pivot=" << (int)pivot[0]
+                  //       << ", count=" << count[0]
+                  //       << ", cardinal=" << static_cast<int>(cardinal_output(0, 0)) << std::endl;
 
   int pivot_val = pivot[0];
   int count_val = count[0];
@@ -517,7 +517,7 @@ void FastIsotropicMedianFilterOrdinal(
       int piv = orig_piv << kOrdinalShift;
       int ct = rank - 1;
 
-      std::cout << "col=" << col << ", offset=(" << offset_x << "," << offset_y << "), radius=" << radius << ", rank=" << rank << ", piv=" << (int)orig_piv << "\n";
+      // std::cout << "col=" << col << ", offset=(" << offset_x << "," << offset_y << "), radius=" << radius << ", rank=" << rank << ", piv=" << (int)orig_piv << "\n";
 
       if constexpr (std::is_same_v<ordinal_t, uint8_t>) {
         pivot[col] = piv >> kOrdinalShift;
@@ -549,8 +549,8 @@ void FastIsotropicMedianFilterOrdinal(
         CHECK(found);
         cardinal_output(col, 0) = ordinal_to_cardinal_lut[piv + ind];
         count[col] = ct;
-        std::cout << "[" << target_x << "," << target_y << "]"
-                  << " col: " << col << " pivot: " << (int)pivot[col] << " count: " << count[col] << " cardinal: " << (int)cardinal_output(col, 0) << std::endl;
+        // std::cout << "[" << target_x << "," << target_y << "]"
+        //           << " col: " << col << " pivot: " << (int)pivot[col] << " count: " << count[col] << " cardinal: " << (int)cardinal_output(col, 0) << std::endl;
       } else {  // 16-bit ordinal image.
         // We've found the solution for this pixel, so we can write it to the
         // output immediately.
@@ -629,14 +629,14 @@ template <typename ordinal_t, typename cardinal_t>
 void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
                   float percentile, int support, const uint8_t* inset,
                   int out_tile_size_y, WriteViewGray<cardinal_t> output_block) {
-                    std::cout << "process_block: radius=" << radius
-                          << ", percentile=" << percentile
-                          << ", support=" << support
-                          << ", inset_len=" << (radius + 1)
-                          << ", out_tile_size_y=" << out_tile_size_y
-                          << ", input_block dim=(" << input_block.width() << "," << input_block.height() << ")"
-                          << ", output_block dim=(" << output_block.width() << "," << output_block.height() << ")"
-                          << std::endl;
+                    // std::cout << "process_block: radius=" << radius
+                    //       << ", percentile=" << percentile
+                    //       << ", support=" << support
+                    //       << ", inset_len=" << (radius + 1)
+                    //       << ", out_tile_size_y=" << out_tile_size_y
+                    //       << ", input_block dim=(" << input_block.width() << "," << input_block.height() << ")"
+                    //       << ", output_block dim=(" << output_block.width() << "," << output_block.height() << ")"
+                    //       << std::endl;
 
   // Multiple of 32 bytes for SIMD friendliness.
   constexpr int kTileWidthAlignment = 16 / sizeof(ordinal_t);

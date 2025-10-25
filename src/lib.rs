@@ -21,6 +21,7 @@
     unused_qualifications
 )]
 #![expect(clippy::too_many_arguments, clippy::similar_names)]
+#![allow(clippy::too_many_lines)]
 
 // FFI to existing C++ implementation
 pub mod ffi;
@@ -919,12 +920,12 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         0,
     );
 
-    println!(
-        "solve_first_pixel({rank}, {support}) => pivot={}, count={}, cardinal={:?}",
-        pivot[0],
-        count[0],
-        cardinal_output[[0, 0]]
-    );
+    // println!(
+    //     "solve_first_pixel({rank}, {support}) => pivot={}, count={}, cardinal={:?}",
+    //     pivot[0],
+    //     count[0],
+    //     cardinal_output[[0, 0]]
+    // );
 
     // assert_eq!(ffi_pivot, pivot[0]);
     // assert_eq!(ffi_count, count[0]);
@@ -1099,9 +1100,9 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 radius.wrapping_add_signed(offset_y),
                 col + radius.wrapping_add_signed(offset_x),
             ]];
-            println!(
-                "col={col}, offset=({offset_x}, {offset_y}), radius={radius}, rank={rank}, piv={piv}"
-            );
+            // println!(
+            //     "col={col}, offset=({offset_x}, {offset_y}), radius={radius}, rank={rank}, piv={piv}"
+            // );
 
             let mut ct = rank - 1;
 
@@ -1112,15 +1113,15 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             count[col] = ct;
             pivot[col] = pivot_value;
 
-            println!(
-                "[{},{}] col: {} pivot: {} count: {} cardinal: {:?}",
-                col + radius.wrapping_add_signed(offset_x),
-                radius.wrapping_add_signed(offset_y),
-                col,
-                pivot[col],
-                count[col],
-                cardinal_output[[0, col]]
-            );
+            // println!(
+            //     "[{},{}] col: {} pivot: {} count: {} cardinal: {:?}",
+            //     col + radius.wrapping_add_signed(offset_x),
+            //     radius.wrapping_add_signed(offset_y),
+            //     col,
+            //     pivot[col],
+            //     count[col],
+            //     cardinal_output[[0, col]]
+            // );
         }
     } else {
         solve_first_row(
@@ -1162,7 +1163,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     // If this is not the last tile in the column, finds the offset of the
     // solution for each output pixel in the last row.
     if last_row_offsets {
-        for (col, offset) in offsets.iter_mut().enumerate() {
+        for (col, offset) in offsets.iter_mut().enumerate().take(output_width) {
             let ordv = offset.to_u16();
             let [x, y] = omnigram[ordv as usize].xy();
 
@@ -1191,16 +1192,16 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     out_tile_size_y: usize,
     output_block: WriteViewGray<C>,
 ) {
-    println!(
-        "process_block: radius={}, percentile={}, support={}, inset_len={}, out_tile_size_y={}, input_block dim={:?}, output_block dim={:?}",
-        radius,
-        percentile,
-        support,
-        inset.len(),
-        out_tile_size_y,
-        input_block.dim(),
-        output_block.dim()
-    );
+    // println!(
+    //     "process_block: radius={}, percentile={}, support={}, inset_len={}, out_tile_size_y={}, input_block dim={:?}, output_block dim={:?}",
+    //     radius,
+    //     percentile,
+    //     support,
+    //     inset.len(),
+    //     out_tile_size_y,
+    //     input_block.dim(),
+    //     output_block.dim()
+    // );
 
     // Multiple of 32 bytes for SIMD friendliness.
     let tile_width_alignment = 16 / size_of::<O>();
@@ -1244,17 +1245,23 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
         );
         let in_tile_height = out_tile_height + 2 * radius;
         let input_tile = input_block.slice(s![
-            row.max(0) as usize..in_tile_height.wrapping_add_signed(row),
+            row.max(0) as usize
+                ..in_tile_height
+                    .wrapping_add_signed(row)
+                    .min(input_block.nrows()),
             ..
         ]);
         let output_tile = output_block.slice_mut(s![
-            row.max(0) as usize..out_tile_height.wrapping_add_signed(row),
+            row.max(0) as usize
+                ..out_tile_height
+                    .wrapping_add_signed(row)
+                    .min(output_block.nrows()),
             ..
         ]);
         assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
         assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
-        let input_ordinal_cropped =
-            input_ordinal.slice_mut(s![0..in_tile_height, 0..input_tile.ncols()]);
+        let mut input_ordinal_cropped =
+            input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
 
         // The sorted_coords array can be thought of as an "omnigram"; any
         // element of the binary histogram of any region of the ordinal image
@@ -1273,17 +1280,14 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
 
         ordinal_transform_simple(
             input_tile,
-            input_ordinal_cropped,
+            input_ordinal_cropped.view_mut(),
             &mut ordinal_to_cardinal_lut,
             omnigram,
         );
 
-        let input_ordinal_cropped =
-            input_ordinal.slice(s![0..in_tile_height, 0..input_tile.ncols()]);
-
         if FEED_FORWARD {
             fast_isotropic_median_filter_ordinal::<O, C>(
-                input_ordinal_cropped,
+                input_ordinal_cropped.view(),
                 percentile,
                 support,
                 inset,
@@ -1301,7 +1305,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
             }
         } else {
             fast_isotropic_median_filter_ordinal::<O, C>(
-                input_ordinal_cropped,
+                input_ordinal_cropped.view(),
                 percentile,
                 support,
                 inset,

@@ -22,8 +22,8 @@ impl fmt::Debug for PrintableImg {
     }
 }
 
-fn random_img(max_width: u32, max_height: u32) -> impl Strategy<Value = PrintableImg> {
-    (0u32..=max_width, 0u32..=max_height).prop_flat_map(|(width, height)| {
+fn random_img(max_size: u32) -> impl Strategy<Value = PrintableImg> {
+    (0u32..=max_size, 0u32..=max_size).prop_flat_map(|(width, height)| {
         proptest::collection::vec(proptest::num::u8::ANY, (width * height) as usize).prop_map(
             move |pixels| PrintableImg(GrayImage::from_vec(width, height, pixels).unwrap()),
         )
@@ -41,17 +41,11 @@ fn init() {
 }
 
 #[property_test]
-fn prop_median_filter_matches_cpp(// #[strategy = random_img(5, 5)] img: PrintableImg,
-    // #[strategy = 2u32..=25] radius: u32,
+fn prop_median_filter_matches_cpp(
+    #[strategy = random_img(40)] img: PrintableImg,
+    #[strategy = 1u32..=80] radius: u32,
 ) {
-    let img = PrintableImg(
-        image::open("examples/rincon.png")
-            .expect("failed to open examples/rincon.png")
-            .into_luma8(),
-    );
-    let radius = 2;
     let cpp = median_filter_cpp_rs(&img.0, radius);
-    println!("---Rust---");
     let rust = median_filter(&img.0, radius);
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
