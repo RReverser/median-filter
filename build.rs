@@ -2,14 +2,11 @@ fn main() {
     #[cfg(feature = "cc")]
     {
         let mut build = cc::Build::new();
-        // build.prefer_clang_cl_over_msvc(true);
-        build.compiler("clang");
-        // panic!("{:?}", build.get_compiler());
 
         let flags = if build.get_compiler().is_like_msvc() {
-            ["/EHsc", "/fsanitize=address"]
+            ["/EHsc"]
         } else {
-            ["-fexceptions", "-fsanitize=address"]
+            ["-fexceptions"]
         };
 
         build

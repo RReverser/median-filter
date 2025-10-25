@@ -42,8 +42,8 @@ fn init() {
 
 #[property_test]
 fn prop_median_filter_matches_cpp(
-    #[strategy = random_img(40)] img: PrintableImg,
-    #[strategy = 1u32..=80] radius: u32,
+    #[strategy = random_img(100)] img: PrintableImg,
+    #[strategy = 1u32..=100] radius: u32,
 ) {
     let cpp = median_filter_cpp_rs(&img.0, radius);
     let rust = median_filter(&img.0, radius);
