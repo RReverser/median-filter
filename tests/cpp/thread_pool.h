@@ -71,11 +71,10 @@ class ThreadPool {
 
   // Adds a task to the thread pool.
   void Enqueue(std::function<void()> fn) {
-    // std::unique_lock<std::mutex> lock(mutex_);
-    // tasks_.push_back(fn);
-    // ++active_tasks_;
-    // cv_.notify_one();
-    fn();
+    std::unique_lock<std::mutex> lock(mutex_);
+    tasks_.push_back(fn);
+    ++active_tasks_;
+    cv_.notify_one();
   }
 
   // Barrier to wait until all queued tasks are completed.

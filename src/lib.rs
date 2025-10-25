@@ -28,6 +28,7 @@ pub mod ffi;
 pub use ffi::median_filter_cpp_rs;
 
 use image::{GenericImageView, GrayImage, ImageBuffer};
+use ndarray::parallel::prelude::*;
 use ndarray::{
     Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
@@ -241,7 +242,7 @@ impl OrdinalType for u8 {
         // output, since it was already written by the previous tile.
         let threshold = threshold_for_radius(radius);
 
-        // assert_eq!(threshold, unsafe {
+        // debug_assert_eq!(threshold, unsafe {
         //     ffi::threshold_for_radius(radius.to_i32().unwrap())
         //         .to_usize()
         //         .unwrap()
@@ -270,9 +271,9 @@ impl OrdinalType for u8 {
             pivot,
             count,
         );
-        // assert_eq!(ffi_pivot_col, *pivot);
-        // assert_eq!(ffi_count_col, *count);
-        // assert_eq!(ffi_res, ordinal_output);
+        // debug_assert_eq!(ffi_pivot_col, *pivot);
+        // debug_assert_eq!(ffi_count_col, *count);
+        // debug_assert_eq!(ffi_res, ordinal_output);
         cardinal_output[[0, col]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
     }
 
@@ -315,7 +316,7 @@ impl OrdinalType for u8 {
             }
             ind += 1;
         }
-        assert!(found);
+        debug_assert!(found);
 
         (piv + ind, solution)
     }
@@ -377,7 +378,7 @@ impl OrdinalType for u16 {
                 top_left_pixels.push(ordinal_input[[y, x + col]]);
             }
         }
-        assert_eq!(top_left_pixels.len(), support);
+        debug_assert_eq!(top_left_pixels.len(), support);
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
         // result for this output pixel.
@@ -636,9 +637,9 @@ fn search_up_down<O: OrdinalType>(
         pivot_col_ptr,
     );
 
-    // assert_eq!(ffi_pivot_col, *pivot_col_ptr);
-    // assert_eq!(ffi_count_col, *count_col_ptr);
-    // assert_eq!(ffi_res, rs_res);
+    // debug_assert_eq!(ffi_pivot_col, *pivot_col_ptr);
+    // debug_assert_eq!(ffi_count_col, *count_col_ptr);
+    // debug_assert_eq!(ffi_res, rs_res);
 
     rs_res
 }
@@ -772,8 +773,8 @@ fn transpose_first_rows<O: OrdinalType>(
         }
     }
 
-    // assert_eq!(ffi_pixels_left, pixels_left);
-    // assert_eq!(ffi_pixels_right, pixels_right);
+    // debug_assert_eq!(ffi_pixels_left, pixels_left);
+    // debug_assert_eq!(ffi_pixels_right, pixels_right);
 }
 
 fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
@@ -847,7 +848,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     // }
 
     let output_width = cardinal_output.ncols();
-    assert_eq!(output_width % O::BLOCK_SIZE, 0);
+    debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
     // Note: for reference, the entire first row could be solved "brute-force"
     // as follows:
@@ -927,9 +928,9 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     //     cardinal_output[[0, 0]]
     // );
 
-    // assert_eq!(ffi_pivot, pivot[0]);
-    // assert_eq!(ffi_count, count[0]);
-    // assert_eq!(ffi_cardinal_output, cardinal_output.to_owned());
+    // debug_assert_eq!(ffi_pivot, pivot[0]);
+    // debug_assert_eq!(ffi_count, count[0]);
+    // debug_assert_eq!(ffi_cardinal_output, cardinal_output.to_owned());
 
     let mut pivot_val = pivot[0];
     let mut count_val = count[0];
@@ -983,15 +984,15 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     }
 
     // for col in 0..output_width {
-    //     assert_eq!(
+    //     debug_assert_eq!(
     //         whole_ffi_pivot[col], pivot[col],
     //         "pivot mismatch at col {col}"
     //     );
-    //     assert_eq!(
+    //     debug_assert_eq!(
     //         whole_ffi_count[col], count[col],
     //         "count mismatch at col {col}"
     //     );
-    //     assert_eq!(
+    //     debug_assert_eq!(
     //         whole_ffi_cardinal_output[[0, col]],
     //         cardinal_output[[0, col]],
     //         "cardinal_output mismatch at col {col}"
@@ -1060,14 +1061,14 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     // );
 
     // Consistency checks.
-    assert_eq!(input_width - output_width, input_height - output_height);
-    assert!(input_width > output_width);
-    assert!(input_height > output_height);
-    assert_eq!((input_width - output_width) % 2, 0);
-    assert_eq!((input_height - output_height) % 2, 0);
-    assert!(percentile >= 0.0);
-    assert!(percentile <= 1.0);
-    assert!(output_width <= MAX_OUTPUT_TILE_COLS);
+    debug_assert_eq!(input_width - output_width, input_height - output_height);
+    debug_assert!(input_width > output_width);
+    debug_assert!(input_height > output_height);
+    debug_assert_eq!((input_width - output_width) % 2, 0);
+    debug_assert_eq!((input_height - output_height) % 2, 0);
+    debug_assert!(percentile >= 0.0);
+    debug_assert!(percentile <= 1.0);
+    debug_assert!(output_width <= MAX_OUTPUT_TILE_COLS);
 
     // Note: `rank` is 1-based. E.g. for a 3x3 kernel it will be in [1 .. 9].
     #[expect(
@@ -1258,8 +1259,8 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
                     .min(output_block.nrows()),
             ..
         ]);
-        assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
-        assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
+        debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
+        debug_assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
         let mut input_ordinal_cropped =
             input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
 
@@ -1341,12 +1342,12 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     let square_support = (2 * radius + 1).pow(2);
 
     // Consistency checks.
-    assert_eq!(input_width - output_width, input_height - output_height);
-    assert!(input_width > output_width);
-    assert_eq!((input_width - output_width) % 2, 0);
-    assert!(radius <= MAXIMUM_FILTER_RADIUS);
-    assert!(percentile >= 0.0);
-    assert!(percentile <= 1.0);
+    debug_assert_eq!(input_width - output_width, input_height - output_height);
+    debug_assert!(input_width > output_width);
+    debug_assert_eq!((input_width - output_width) % 2, 0);
+    debug_assert!(radius <= MAXIMUM_FILTER_RADIUS);
+    debug_assert!(percentile >= 0.0);
+    debug_assert!(percentile <= 1.0);
 
     let mut inset_data = [0u8; MAXIMUM_FILTER_RADIUS + 1];
     let mut support = square_support;
@@ -1362,7 +1363,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
         support -= 4 * usize::from(*inset);
     }
     // The kernel shouldn't be a perfect square!
-    assert!(inset_data[radius] > 0);
+    debug_assert!(inset_data[radius] > 0);
     // For threading, avoids copying array.
     let inset = &inset_data;
 
@@ -1377,6 +1378,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     // Loops through columns of tiles.
     output
         .axis_chunks_iter_mut(Axis(1), out_tile_size_x)
+        .into_par_iter()
         .enumerate()
         .for_each(|(i, mut output_column)| {
             let col = i * out_tile_size_x;
@@ -1398,6 +1400,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
 
             output_column
                 .axis_chunks_iter_mut(Axis(0), rows_per_block)
+                .into_par_iter()
                 .enumerate()
                 .for_each(|(j, output_block)| {
                     let block_top = j * rows_per_block;

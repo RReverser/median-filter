@@ -13,7 +13,7 @@ fn bench_median(c: &mut Criterion) {
 
     let radii = [5u32, 10u32, 50u32];
 
-    let mut group = c.benchmark_group("median_filter_vs_cpp");
+    let mut group = c.benchmark_group("median_filter");
     group.sample_size(40);
     for r in &radii {
         group.bench_with_input(BenchmarkId::new("imageproc", r), r, |b, &r| {
