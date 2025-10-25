@@ -1,6 +1,6 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use image::GrayImage;
-use median_filter::{median_filter, median_filter_cpp_rs};
+use median_filter::{ffi, median_filter};
 use std::hint::black_box;
 
 fn bench_median(c: &mut Criterion) {
@@ -8,7 +8,7 @@ fn bench_median(c: &mut Criterion) {
     let img = black_box(
         image::open("examples/rincon.png")
             .expect("failed to open examples/rincon.png")
-            .to_luma8(),
+            .into_luma8(),
     );
 
     let radii = [25u32, 50u32, 100u32];
@@ -27,7 +27,7 @@ fn bench_median(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("cpp", r), r, |b, &r| {
             b.iter(|| {
                 // call C++ implementation via FFI
-                let out: GrayImage = median_filter_cpp_rs(&img, r);
+                let out: GrayImage = ffi::median_filter_u8(&img, r);
                 black_box(out);
             });
         });

@@ -24,9 +24,8 @@
 
 // FFI to existing C++ implementation
 pub mod ffi;
-pub use ffi::median_filter_cpp_rs;
 
-use image::{GenericImageView, GrayImage};
+use image::{GenericImageView, GrayImage, ImageBuffer, Luma};
 use ndarray::parallel::prelude::*;
 use ndarray::{
     Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut1,
@@ -108,7 +107,18 @@ struct Pivot<O: OrdinalType> {
     count: u16,
 }
 
-trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign + Default {
+trait OrdinalType:
+    'static
+    + PrimInt
+    + Display
+    + Debug
+    + AddAssign
+    + SubAssign
+    + Default
+    + image::Primitive
+    + Sync
+    + Send
+{
     const ZERO: Self;
 
     const BLOCK_SIZE: usize;
@@ -1075,7 +1085,10 @@ fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync + Debug>(
 
 #[must_use]
 #[expect(clippy::missing_panics_doc)] // the panics here are unreachable
-pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
+pub fn median_filter<O: OrdinalType>(
+    img: &ImageBuffer<Luma<O>, Vec<O>>,
+    radius: u32,
+) -> ImageBuffer<Luma<O>, Vec<O>> {
     let (w, h) = img.dimensions();
     let w = w as usize;
     let h = h as usize;

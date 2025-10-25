@@ -1,32 +1,38 @@
 use color_backtrace::BacktracePrinter;
 use color_backtrace::default_output_stream;
 use image::GrayImage;
-use median_filter::ffi::median_filter_cpp_rs;
+use image::ImageBuffer;
+use image::Luma;
+use image::Primitive;
+use median_filter::ffi;
 use median_filter::median_filter;
 use proptest::prelude::*;
 use proptest::property_test;
 use std::fmt;
+use std::fmt::Debug;
 
 #[derive(PartialEq)]
-struct PrintableImg(GrayImage);
+struct PrintableImg<T: Primitive>(ImageBuffer<Luma<T>, Vec<T>>);
 
-impl fmt::Debug for PrintableImg {
+impl<T: Primitive + Debug> fmt::Debug for PrintableImg<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for row in self.0.rows() {
             writeln!(f)?;
             for pixel in row {
-                write!(f, "{:02X} ", pixel[0])?;
+                pixel[0].fmt(f)?;
             }
         }
         Ok(())
     }
 }
 
-fn random_img(max_size: u32) -> impl Strategy<Value = PrintableImg> {
+fn random_img<T: Primitive + Debug>(max_size: u32) -> impl Strategy<Value = PrintableImg<T>> {
     (0u32..=max_size, 0u32..=max_size).prop_flat_map(|(width, height)| {
-        proptest::collection::vec(proptest::num::u8::ANY, (width * height) as usize).prop_map(
-            move |pixels| PrintableImg(GrayImage::from_vec(width, height, pixels).unwrap()),
+        proptest::collection::vec(
+            proptest::bool::ANY.prop_map(|b| if b { T::zero() } else { T::one() }),
+            (width * height) as usize,
         )
+        .prop_map(move |pixels| PrintableImg(ImageBuffer::from_vec(width, height, pixels).unwrap()))
     })
 }
 
@@ -41,11 +47,21 @@ fn init() {
 }
 
 #[property_test]
-fn prop_median_filter_matches_cpp(
-    #[strategy = random_img(100)] img: PrintableImg,
+fn test_u8(
+    #[strategy = random_img(100)] img: PrintableImg<u8>,
     #[strategy = 1u32..=100] radius: u32,
 ) {
-    let cpp = median_filter_cpp_rs(&img.0, radius);
+    let cpp = ffi::median_filter_u8(&img.0, radius);
+    let rust = median_filter(&img.0, radius);
+    prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
+}
+
+#[property_test]
+fn test_u16(
+    #[strategy = random_img(100)] img: PrintableImg<u16>,
+    #[strategy = 1u32..=100] radius: u32,
+) {
+    let cpp = ffi::median_filter_u16(&img.0, radius);
     let rust = median_filter(&img.0, radius);
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
