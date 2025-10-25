@@ -586,36 +586,18 @@ fn transpose_first_rows<O: OrdinalType>(
     let output_width = ordinal_input.ncols() - 2 * radius;
 
     // Process pixels in (kBlockSize x kBlockSize) blocks
-    for row in (0..kernel_width_ceil).step_by(O::BLOCK_SIZE) {
-        let mut pl: O::BlockSized<Option<ArrayView1<O>>> = Default::default();
-        let mut pr: O::BlockSized<Option<ArrayView1<O>>> = Default::default();
-
-        // Sets up slices.
-        for dy in 0..O::BLOCK_SIZE {
-            if row + dy > 2 * radius {
-                break;
-            }
-            let dr = (row + dy).abs_diff(radius);
-            let inset_v = usize::from(inset[dr]);
-            let row_view = ordinal_input.row(row + dy);
-            pl[dy] = Some(row_view.slice_move(s![inset_v..]));
-            pr[dy] = Some(row_view.slice_move(s![2 * radius - inset_v..]));
-        }
+    for y in 0..=2 * radius {
+        let dr = y.abs_diff(radius);
+        let inset_v = usize::from(inset[dr]);
+        let row_view = ordinal_input.row(y);
+        let pl = row_view.slice_move(s![inset_v..]);
+        let pr = row_view.slice_move(s![2 * radius - inset_v..]);
 
         // Steps through blocks and shears/transposes into buffers.
-        for col in (0..output_width).step_by(O::BLOCK_SIZE) {
-            for dy in 0..O::BLOCK_SIZE {
-                for dx in 0..O::BLOCK_SIZE {
-                    let x = col + dx;
-                    let idx = x * kernel_width_ceil + (row + dy);
-                    if let Some(pl) = pl[dy] {
-                        pixels_left[idx] = pl[x];
-                    }
-                    if let Some(pr) = pr[dy] {
-                        pixels_right[idx] = pr[x];
-                    }
-                }
-            }
+        for x in 0..output_width {
+            let idx = x * kernel_width_ceil + y;
+            pixels_left[idx] = pl[x];
+            pixels_right[idx] = pr[x];
         }
     }
 }
