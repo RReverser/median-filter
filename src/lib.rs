@@ -29,7 +29,8 @@ pub use ffi::median_filter_cpp_rs;
 use image::{GenericImageView, GrayImage, ImageBuffer};
 use ndarray::parallel::prelude::*;
 use ndarray::{
-    Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
+    Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut1,
+    ArrayViewMut2 as WriteViewGray, Axis, s,
 };
 use num_traits::PrimInt;
 use std::cmp::{max, min};
@@ -142,7 +143,7 @@ trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign +
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        cardinal_output: WriteViewGray<C>,
+        cardinal_output: ArrayViewMut1<C>,
     ) -> Pivot<Self>;
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
@@ -194,9 +195,9 @@ impl OrdinalType for u8 {
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        mut cardinal_output: WriteViewGray<C>,
+        mut cardinal_output: ArrayViewMut1<C>,
     ) -> Pivot<Self> {
-        let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
+        let radius = (ordinal_input.ncols() - cardinal_output.len()) / 2;
 
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
@@ -235,7 +236,7 @@ impl OrdinalType for u8 {
         // });
 
         let ordinal_output = search_up_down(radius, radius, threshold, rank, omnigram, &mut pivot);
-        cardinal_output[[0, 0]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
 
         pivot
     }
@@ -313,9 +314,9 @@ impl OrdinalType for u16 {
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
-        mut cardinal_output: WriteViewGray<C>,
+        mut cardinal_output: ArrayViewMut1<C>,
     ) -> Pivot<Self> {
-        let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
+        let radius = (ordinal_input.ncols() - cardinal_output.len()) / 2;
 
         // Gathers pixels from the top left circular ROI.
         let mut top_left_pixels = Vec::with_capacity(support);
@@ -332,7 +333,7 @@ impl OrdinalType for u16 {
         let rank_idx = usize::from(rank) - 1;
         top_left_pixels.select_nth_unstable(rank_idx);
 
-        cardinal_output[[0, 0]] = ordinal_to_cardinal_lut[usize::from(top_left_pixels[rank_idx])];
+        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(top_left_pixels[rank_idx])];
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
         let pivot_val = top_left_pixels[rank_idx] & 0xFFC0;
@@ -641,9 +642,9 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     omnigram: &[PackedCoord],
     inset: &[u8],
     ordinal_to_cardinal_lut: &[C],
-    mut cardinal_output: WriteViewGray<C>,
+    mut cardinal_output: ArrayViewMut1<C>,
 ) -> Vec<Pivot<O>> {
-    let output_width = cardinal_output.ncols();
+    let output_width = cardinal_output.len();
     debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
     let mut cur_pivot = O::solve_first_pixel(
@@ -699,7 +700,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
             );
 
             cur_pivot = pivot_col;
-            cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
+            cardinal_output[col] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
 
             pivot_col
         }))
@@ -814,7 +815,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             omnigram,
             inset,
             ordinal_to_cardinal_lut,
-            cardinal_output.view_mut(),
+            cardinal_output.row_mut(0),
         )
     };
 
