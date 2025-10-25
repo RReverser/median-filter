@@ -1,6 +1,7 @@
 #include <cassert>
 #include <span>
 #include <stdexcept>
+#include <iostream>
 
 #define CHECK assert
 #define CHECK_EQ(a, b) assert((a) == (b))
@@ -401,6 +402,10 @@ void SolveFirstRow(ReadViewGray<ordinal_t> ordinal_input, int rank, int support,
   SolveFirstPixel(ordinal_input, rank, support, omnigram, inset,
                   ordinal_to_cardinal_lut, pivot, count, cardinal_output);
 
+                  std::cout << "solve_first_pixel(" << rank << ", " << support << ") => pivot=" << (int)pivot[0]
+                        << ", count=" << count[0]
+                        << ", cardinal=" << static_cast<int>(cardinal_output(0, 0)) << std::endl;
+
   int pivot_val = pivot[0];
   int count_val = count[0];
 
@@ -484,6 +489,10 @@ void FastIsotropicMedianFilterOrdinal(
   CHECK_LE(percentile, 1.f);
   CHECK_LE(output_width, kMaxOutputTileCols);
 
+  if (first_row_offsets != nullptr && last_row_offsets != nullptr) {
+    CHECK_EQ(first_row_offsets, last_row_offsets);
+  }
+
   // Note: `rank` is 1-based. E.g. for a 3x3 kernel it will be in [1 .. 9].
   const int rank = static_cast<int>(percentile * (support - 1) + 1.5f);
 
@@ -504,12 +513,15 @@ void FastIsotropicMedianFilterOrdinal(
       const int offset_x = first_row_offsets[col].dx;
       const int offset_y = first_row_offsets[col].dy;
 
-      int piv = ordinal_input(col + radius + offset_x, radius + offset_y)
-                << kOrdinalShift;
+      ordinal_t orig_piv = ordinal_input(col + radius + offset_x, radius + offset_y);
+      int piv = orig_piv << kOrdinalShift;
       int ct = rank - 1;
+
+      std::cout << "col=" << col << ", offset=(" << offset_x << "," << offset_y << "), radius=" << radius << ", rank=" << rank << ", piv=" << (int)orig_piv << "\n";
 
       if constexpr (std::is_same_v<ordinal_t, uint8_t>) {
         pivot[col] = piv >> kOrdinalShift;
+        CHECK_EQ(pivot[col], orig_piv);
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
         // pivot value. The exact value is somewhere in [piv .. piv + 63]. As
@@ -531,12 +543,14 @@ void FastIsotropicMedianFilterOrdinal(
           const int coords_y = coords_xy >> 8;
           const int dx = coords_x - (col + radius);
           const int dy = coords_y - radius;
-          if (dx * dx + dy * dy <= threshold) --ct;
           CHECK_GE(ct, 0);
+          if (dx * dx + dy * dy <= threshold) --ct;
         }
         CHECK(found);
         cardinal_output(col, 0) = ordinal_to_cardinal_lut[piv + ind];
         count[col] = ct;
+        std::cout << "[" << target_x << "," << target_y << "]"
+                  << " col: " << col << " pivot: " << (int)pivot[col] << " count: " << count[col] << " cardinal: " << (int)cardinal_output(col, 0) << std::endl;
       } else {  // 16-bit ordinal image.
         // We've found the solution for this pixel, so we can write it to the
         // output immediately.
@@ -615,6 +629,15 @@ template <typename ordinal_t, typename cardinal_t>
 void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
                   float percentile, int support, const uint8_t* inset,
                   int out_tile_size_y, WriteViewGray<cardinal_t> output_block) {
+                    std::cout << "process_block: radius=" << radius
+                          << ", percentile=" << percentile
+                          << ", support=" << support
+                          << ", inset_len=" << (radius + 1)
+                          << ", out_tile_size_y=" << out_tile_size_y
+                          << ", input_block dim=(" << input_block.width() << "," << input_block.height() << ")"
+                          << ", output_block dim=(" << output_block.width() << "," << output_block.height() << ")"
+                          << std::endl;
+
   // Multiple of 32 bytes for SIMD friendliness.
   constexpr int kTileWidthAlignment = 16 / sizeof(ordinal_t);
   const int output_block_height = output_block.height();

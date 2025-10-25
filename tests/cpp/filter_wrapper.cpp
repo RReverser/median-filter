@@ -67,6 +67,8 @@ void median_filter_cpp(const uint8_t* src, uint8_t* dst, uint32_t W, uint32_t H,
   FastIsotropicMedianFilterSimpleOptions options = {.radius = (int)radius};
   FastIsotropicMedianFilterSimpleImpl(input_padded.ReadView(), options,
                                       WriteViewGrayU8(dst, w, h, dst_step));
+
+  std::cout << std::flush;
 }
 
 }  // extern "C"

@@ -51,6 +51,7 @@ fn prop_median_filter_matches_cpp(// #[strategy = random_img(5, 5)] img: Printab
     );
     let radius = 2;
     let cpp = median_filter_cpp_rs(&img.0, radius);
+    println!("---Rust---");
     let rust = median_filter(&img.0, radius);
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }

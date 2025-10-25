@@ -147,7 +147,7 @@ trait OrdinalType:
         offset_y: isize,
         piv: Self,
         ct: &mut u16,
-    ) -> (/* solution */ Self, /* pivot */ Self);
+    ) -> (/* solution */ u16, /* pivot */ Self);
 
     fn out_tile_size_y(x: usize, _radius: usize) -> usize {
         x
@@ -185,17 +185,17 @@ impl OrdinalType for u8 {
         mut cardinal_output: WriteViewGray<C>,
         col: usize,
     ) {
-        println!(
-            "solve_first_pixel<u8>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
-            rank,
-            support,
-            col,
-            ordinal_input.dim(),
-            cardinal_output.dim(),
-            omnigram.len(),
-            inset.len(),
-            ordinal_to_cardinal_lut.len()
-        );
+        // println!(
+        //     "solve_first_pixel<u8>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
+        //     rank,
+        //     support,
+        //     col,
+        //     ordinal_input.dim(),
+        //     cardinal_output.dim(),
+        //     omnigram.len(),
+        //     inset.len(),
+        //     ordinal_to_cardinal_lut.len()
+        // );
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
         // Makes a histogram of the top left circular ROI.
@@ -284,7 +284,10 @@ impl OrdinalType for u8 {
         offset_y: isize,
         piv: Self,
         ct: &mut u16,
-    ) -> (/* solution */ Self, /* pivot */ Self) {
+    ) -> (/* solution */ u16, /* pivot */ Self) {
+        let solution = piv;
+        let piv = u16::from(piv) << Self::ORDINAL_SHIFT;
+
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
         // pivot value. The exact value is somewhere in [piv .. piv + 63]. As
@@ -313,7 +316,7 @@ impl OrdinalType for u8 {
         }
         assert!(found);
 
-        (piv + ind, piv >> Self::ORDINAL_SHIFT)
+        (piv + ind, solution)
     }
 
     // If the ordinal image is quantized to 8-bit, we can have a maximum of 16384
@@ -352,17 +355,17 @@ impl OrdinalType for u16 {
         mut cardinal_output: WriteViewGray<C>,
         col: usize,
     ) {
-        println!(
-            "solve_first_pixel<u16>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
-            rank,
-            support,
-            col,
-            ordinal_input.dim(),
-            cardinal_output.dim(),
-            omnigram.len(),
-            inset.len(),
-            ordinal_to_cardinal_lut.len()
-        );
+        // println!(
+        //     "solve_first_pixel<u16>: rank={}, support={}, col={}, ordinal_input dim={:?}, cardinal_output dim={:?}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}",
+        //     rank,
+        //     support,
+        //     col,
+        //     ordinal_input.dim(),
+        //     cardinal_output.dim(),
+        //     omnigram.len(),
+        //     inset.len(),
+        //     ordinal_to_cardinal_lut.len()
+        // );
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
         // Gathers pixels from the top left circular ROI.
@@ -462,11 +465,11 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     sorted_values: &mut [C],
     sorted_coords: &mut [PackedCoord],
 ) {
-    println!(
-        "ordinal_transform_simple: cardinal_input dim={:?}, ordinal_output dim={:?}",
-        cardinal_input.dim(),
-        ordinal_output.dim()
-    );
+    // println!(
+    //     "ordinal_transform_simple: cardinal_input dim={:?}, ordinal_output dim={:?}",
+    //     cardinal_input.dim(),
+    //     ordinal_output.dim()
+    // );
     debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
     let size = ordinal_output.len();
     debug_assert!(sorted_values.len() >= size);
@@ -598,10 +601,10 @@ fn search_up_down<O: OrdinalType>(
     pivot_col_ptr: &mut O,
     count_col_ptr: &mut u16,
 ) -> u16 {
-    println!(
-        "search_up_down: col={}, row={}, threshold={}, rank={}, pivot={}, count={}",
-        col, row, threshold, rank, *pivot_col_ptr, *count_col_ptr
-    );
+    // println!(
+    //     "search_up_down: col={}, row={}, threshold={}, rank={}, pivot={}, count={}",
+    //     col, row, threshold, rank, *pivot_col_ptr, *count_col_ptr
+    // );
 
     // let mut ffi_pivot_col = *pivot_col_ptr;
     // let mut ffi_count_col = *count_col_ptr;
@@ -687,14 +690,14 @@ fn transpose_first_rows<O: OrdinalType>(
     pixels_left: &mut [O],
     pixels_right: &mut [O],
 ) {
-    println!(
-        "transpose_first_rows: ordinal_input dim={:?}, radius={}, inset size={}, pixels_left size={}, pixels_right size={}",
-        ordinal_input.dim(),
-        radius,
-        inset.len(),
-        pixels_left.len(),
-        pixels_right.len()
-    );
+    // println!(
+    //     "transpose_first_rows: ordinal_input dim={:?}, radius={}, inset size={}, pixels_left size={}, pixels_right size={}",
+    //     ordinal_input.dim(),
+    //     radius,
+    //     inset.len(),
+    //     pixels_left.len(),
+    //     pixels_right.len()
+    // );
 
     // let mut ffi_pixels_left = pixels_left.to_owned();
     // let mut ffi_pixels_right = pixels_right.to_owned();
@@ -783,18 +786,18 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     count: &mut [u16; MAX_OUTPUT_TILE_COLS],
     mut cardinal_output: WriteViewGray<C>,
 ) {
-    println!(
-        "solve_first_row: ordinal_input dim={:?}, rank={}, support={}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}, pivot size={}, count size={}, cardinal_output dim={:?}",
-        ordinal_input.dim(),
-        rank,
-        support,
-        omnigram.len(),
-        inset.len(),
-        ordinal_to_cardinal_lut.len(),
-        pivot.len(),
-        count.len(),
-        cardinal_output.dim()
-    );
+    // println!(
+    //     "solve_first_row: ordinal_input dim={:?}, rank={}, support={}, omnigram size={}, inset size={}, ordinal_to_cardinal_lut size={}, pivot size={}, count size={}, cardinal_output dim={:?}",
+    //     ordinal_input.dim(),
+    //     rank,
+    //     support,
+    //     omnigram.len(),
+    //     inset.len(),
+    //     ordinal_to_cardinal_lut.len(),
+    //     pivot.len(),
+    //     count.len(),
+    //     cardinal_output.dim()
+    // );
 
     // Invoke the C++ equivalent for the entire SolveFirstRow and store outputs separately
     // let mut whole_ffi_pivot = *pivot;
@@ -914,6 +917,13 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         &mut count[0],
         cardinal_output.view_mut(),
         0,
+    );
+
+    println!(
+        "solve_first_pixel({rank}, {support}) => pivot={}, count={}, cardinal={:?}",
+        pivot[0],
+        count[0],
+        cardinal_output[[0, 0]]
     );
 
     // assert_eq!(ffi_pivot, pivot[0]);
@@ -1036,17 +1046,17 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     let (output_height, output_width) = cardinal_output.dim();
     let radius = (input_width - output_width) / 2;
 
-    println!(
-        "fast_isotropic_median_filter_ordinal: percentile={}, support={}, inset_len={}, first_row_offsets={}, last_row_offsets={}, ordinal_input dim={:?}, cardinal_output dim={:?}, radius={}",
-        percentile,
-        support,
-        inset.len(),
-        first_row_offsets,
-        last_row_offsets,
-        ordinal_input.dim(),
-        cardinal_output.dim(),
-        radius,
-    );
+    // println!(
+    //     "fast_isotropic_median_filter_ordinal: percentile={}, support={}, inset_len={}, first_row_offsets={}, last_row_offsets={}, ordinal_input dim={:?}, cardinal_output dim={:?}, radius={}",
+    //     percentile,
+    //     support,
+    //     inset.len(),
+    //     first_row_offsets,
+    //     last_row_offsets,
+    //     ordinal_input.dim(),
+    //     cardinal_output.dim(),
+    //     radius,
+    // );
 
     // Consistency checks.
     assert_eq!(input_width - output_width, input_height - output_height);
@@ -1089,6 +1099,10 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 radius.wrapping_add_signed(offset_y),
                 col + radius.wrapping_add_signed(offset_x),
             ]];
+            println!(
+                "col={col}, offset=({offset_x}, {offset_y}), radius={radius}, rank={rank}, piv={piv}"
+            );
+
             let mut ct = rank - 1;
 
             let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
@@ -1097,6 +1111,16 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             cardinal_output[[0, col]] = ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
             count[col] = ct;
             pivot[col] = pivot_value;
+
+            println!(
+                "[{},{}] col: {} pivot: {} count: {} cardinal: {:?}",
+                col + radius.wrapping_add_signed(offset_x),
+                radius.wrapping_add_signed(offset_y),
+                col,
+                pivot[col],
+                count[col],
+                cardinal_output[[0, col]]
+            );
         }
     } else {
         solve_first_row(
@@ -1212,12 +1236,21 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block.ncols()];
 
     // Steps down the column of tiles, processing them sequentially.
-    let mut row = 0;
-    while row < output_block_height {
-        let out_tile_height = min(out_tile_size_y, output_block_height - row);
+    let mut row: isize = 0;
+    while row < output_block_height as isize {
+        let out_tile_height = min(
+            out_tile_size_y,
+            output_block_height.wrapping_add_signed(row),
+        );
         let in_tile_height = out_tile_height + 2 * radius;
-        let input_tile = input_block.slice(s![row..row + in_tile_height, ..]);
-        let output_tile = output_block.slice_mut(s![row..row + out_tile_height, ..]);
+        let input_tile = input_block.slice(s![
+            row.max(0) as usize..in_tile_height.wrapping_add_signed(row),
+            ..
+        ]);
+        let output_tile = output_block.slice_mut(s![
+            row.max(0) as usize..out_tile_height.wrapping_add_signed(row),
+            ..
+        ]);
         assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
         assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
         let input_ordinal_cropped =
@@ -1257,14 +1290,14 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
                 &ordinal_to_cardinal_lut,
                 omnigram,
                 row > 0,
-                row + out_tile_size_y < output_block_height,
+                out_tile_size_y.wrapping_add_signed(row) < output_block_height,
                 &mut pixel_offsets,
                 output_tile,
             );
             // If not last tile in row, sets up next tile to overlap one row to
             // process encoded solutions.
-            if row + out_tile_size_y < output_block_height {
-                row = row.saturating_sub(1);
+            if out_tile_size_y.wrapping_add_signed(row) < output_block_height {
+                row -= 1;
             }
         } else {
             fast_isotropic_median_filter_ordinal::<O, C>(
@@ -1281,7 +1314,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
             );
         }
 
-        row += out_tile_size_y;
+        row = row.wrapping_add_unsigned(out_tile_size_y);
     }
 
     if let Some(mut output_block_orig) = output_block_orig {
@@ -1317,7 +1350,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     // Initializes the 'inset' array to a circular shape.
     let threshold = threshold_for_radius(radius);
     for (rad, inset) in inset_data.iter_mut().enumerate().take(radius + 1) {
-        let chord = (threshold - rad.pow(2)).isqrt();
+        let chord = ((threshold - rad.pow(2)) as f64).sqrt() as usize;
         #[expect(clippy::cast_possible_truncation)]
         {
             *inset = (radius - chord) as u8;
