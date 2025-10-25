@@ -118,17 +118,6 @@ trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign +
 
     fn cast_to_u16(self) -> u16;
 
-    fn cast_from_usize(value: usize) -> Self {
-        #[cfg(debug_assertions)]
-        let value = value.try_into().expect("value out of range");
-
-        #[cfg(not(debug_assertions))]
-        #[expect(clippy::cast_possible_truncation)]
-        let value = value as u16;
-
-        Self::cast_from_u16(value)
-    }
-
     fn cast_to_usize(self) -> usize {
         usize::from(self.cast_to_u16())
     }
@@ -432,16 +421,13 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     // solution-forwarding from one to the next, we use stable_sort here.
     tuples.sort();
 
-    for (i, (((pixel, coord), sorted_value), sorted_coord)) in tuples
-        .into_iter()
-        .zip(sorted_values)
-        .zip(sorted_coords)
-        .enumerate()
+    for (i, (pixel, coord), sorted_value, sorted_coord) in
+        itertools::multizip((0.., tuples, sorted_values, sorted_coords))
     {
         let [col, row] = coord.xy();
         *sorted_value = pixel;
         *sorted_coord = coord;
-        ordinal_output[[row, col]] = O::cast_from_usize(i);
+        ordinal_output[[row, col]] = O::cast_from_u16(i);
     }
 }
 
