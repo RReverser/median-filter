@@ -1152,12 +1152,6 @@ pub fn median_filter(img: &GrayImage, radius: u32) -> GrayImage {
         .slice_mut(s![radius..radius + h, radius..radius + w])
         .assign(&input_view);
 
-    ImageBuffer::from_fn(in_w as u32, in_h as u32, |x, y| {
-        image::Luma([input_padded[[y as usize, x as usize]]])
-    })
-    .save("padded_input.png")
-    .unwrap();
-
     // Create the output GrayImage.
     let mut out = img.buffer_like();
 
