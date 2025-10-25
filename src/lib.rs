@@ -139,7 +139,6 @@ trait OrdinalType: 'static + PrimInt + Display + Debug + AddAssign + SubAssign +
         pivot: &mut Self,
         count: &mut u16,
         cardinal_output: WriteViewGray<C>,
-        col: usize,
     );
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
@@ -194,7 +193,6 @@ impl OrdinalType for u8 {
         pivot: &mut Self,
         count: &mut u16,
         mut cardinal_output: WriteViewGray<C>,
-        col: usize,
     ) {
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
@@ -202,7 +200,7 @@ impl OrdinalType for u8 {
         let mut hist = [0u16; 256];
         for y in 0..=2 * radius {
             let inset_v = usize::from(inset[radius.abs_diff(y)]);
-            for x in col + inset_v..=(col + 2 * radius - inset_v) {
+            for x in inset_v..=2 * radius - inset_v {
                 hist[usize::from(ordinal_input[[y, x]])] += 1;
             }
         }
@@ -231,16 +229,9 @@ impl OrdinalType for u8 {
         //         .unwrap()
         // });
 
-        let ordinal_output = search_up_down(
-            radius + col,
-            radius,
-            threshold,
-            rank,
-            omnigram,
-            pivot,
-            count,
-        );
-        cardinal_output[[0, col]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+        let ordinal_output =
+            search_up_down(radius, radius, threshold, rank, omnigram, pivot, count);
+        cardinal_output[[0, 0]] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
     }
 
     fn incorporate_forwarded_solutions(
@@ -319,7 +310,6 @@ impl OrdinalType for u16 {
         pivot: &mut Self,
         count: &mut u16,
         mut cardinal_output: WriteViewGray<C>,
-        col: usize,
     ) {
         let radius = (ordinal_input.ncols() - cardinal_output.ncols()) / 2;
 
@@ -328,7 +318,7 @@ impl OrdinalType for u16 {
         for y in 0..=2 * radius {
             let inset_v = usize::from(inset[y.abs_diff(radius)]);
             for x in inset_v..=(2 * radius - inset_v) {
-                top_left_pixels.push(ordinal_input[[y, x + col]]);
+                top_left_pixels.push(ordinal_input[[y, x]]);
             }
         }
         debug_assert_eq!(top_left_pixels.len(), support);
@@ -338,7 +328,7 @@ impl OrdinalType for u16 {
         let rank_idx = usize::from(rank) - 1;
         top_left_pixels.select_nth_unstable(rank_idx);
 
-        cardinal_output[[0, col]] = ordinal_to_cardinal_lut[usize::from(top_left_pixels[rank_idx])];
+        cardinal_output[[0, 0]] = ordinal_to_cardinal_lut[usize::from(top_left_pixels[rank_idx])];
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
         let pivot_val = top_left_pixels[rank_idx] & 0xFFC0;
@@ -652,16 +642,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     let output_width = cardinal_output.ncols();
     debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
-    // Note: for reference, the entire first row could be solved "brute-force"
-    // as follows:
-    //
-    //     for (int col = 0; col < output_width; ++col) {
-    //       SolveFirstPixel(ordinal_input, rank, support, omnigram,
-    //       inset,
-    //                               ordinal_to_cardinal_lut, pivot,
-    //                               count, cardinal_output, col);
-    //     }
-
     O::solve_first_pixel(
         ordinal_input,
         rank,
@@ -672,7 +652,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         &mut pivot[0],
         &mut count[0],
         cardinal_output.view_mut(),
-        0,
     );
 
     let mut pivot_val = pivot[0];
