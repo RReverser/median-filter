@@ -367,8 +367,9 @@ impl OrdinalType for u16 {
         // Sets the pivot to an 64-element-aligned value.
         if piv < 0x8000 {
             while (piv & 63) != 0 {
+                let cur = omnigram[usize::from(piv)];
                 piv += 1;
-                if value_in_range(omnigram[usize::from(piv)], col + radius, radius, threshold) {
+                if value_in_range(cur, col + radius, radius, threshold) {
                     *ct += 1;
                 }
             }
