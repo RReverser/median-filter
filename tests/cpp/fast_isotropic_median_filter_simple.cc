@@ -671,12 +671,14 @@ void ProcessBlock(ReadViewGray<cardinal_t> input_block, int radius,
   std::vector<PixelOffset> pixel_offsets(input_block.width());
 
   // Steps down the column of tiles, processing them sequentially.
+  // std::cout << "C++ input block = (" << input_block.height() << "," << input_block.width() << ")\n";
   for (int row = 0; row < output_block_height; row += out_tile_size_y) {
     const int out_tile_height =
         std::min(row + out_tile_size_y, output_block_height) - row;
     const int in_tile_height = out_tile_height + 2 * radius;
     auto input_tile = FastCrop(input_block, 0, row, input_block.width(),
                                row + in_tile_height);
+    // std::cout << "C++ input_tile = (" << input_tile.height() << "," << input_tile.width() << ")\n";
     auto output_tile = FastCrop(output_block, 0, row, output_block.width(),
                                 row + out_tile_height);
     CHECK_EQ(input_tile.width(), output_tile.width() + 2 * radius);
@@ -798,6 +800,12 @@ void FastIsotropicMedianFilterSimpleImpl(ReadViewGray<cardinal_t> input,
         output_column.width() + (kTileWidthAlignment - 1) &
         ~(kTileWidthAlignment - 1);
     const int in_tile_width = out_tile_width + 2 * radius;
+
+    // std::cout << "C++: col=" << col
+    //       << ", input_column=(" << input_column.height() << "," << input_column.width() << ")"
+    //       << ", output_column=(" << output_column.height() << "," << output_column.width() << ")"
+    //       << ", out_tile_width=" << out_tile_width
+    //       << ", in_tile_width=" << in_tile_width << std::endl;
 
     // Loops through vertical blocks of tiles, rather than entire columns. (The
     // finer granularity helps load-balance the work across threads.)

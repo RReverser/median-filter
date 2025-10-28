@@ -872,6 +872,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block.ncols()];
 
     // Steps down the column of tiles, processing them sequentially.
+    // println!("Rust input block = {:?}", input_block.dim());
     let mut row: isize = 0;
     while row < output_block_height as isize {
         let out_tile_height = min(
@@ -886,6 +887,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
                     .min(input_block.nrows()),
             ..
         ]);
+        // println!("Rust input_tile = {:?}", input_tile.dim());
         let output_tile = output_block.slice_mut(s![
             row.max(0) as usize
                 ..out_tile_height
@@ -991,7 +993,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     let mut out_tile_size_x = target_output_tile_size.clamp(32, 256);
     let out_tile_size_y = O::out_tile_size_y(out_tile_size_x, radius);
 
-    out_tile_size_x = min(out_tile_size_x, 256 - 2 * radius) & !(O::BLOCK_SIZE - 1);
+    out_tile_size_x = min(out_tile_size_x, 256 - 2 * radius) & !(tile_width_alignment - 1);
     let in_tile_size_x = out_tile_size_x + 2 * radius;
 
     // Tile widths, padded to ensure alignment.
@@ -1016,6 +1018,17 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
         .for_each(move |(i, mut output_column)| {
             let col = i * out_tile_size_x;
             let input_column = input.slice(s![.., col..(col + in_tile_size_x).min(input_width)]);
+
+            // println!(
+            //     "Rust: col={}, input_column=({}, {}), output_column=({}, {}), out_tile_width={}, in_tile_width={}",
+            //     col,
+            //     input_column.nrows(),
+            //     input_column.ncols(),
+            //     output_column.nrows(),
+            //     output_column.ncols(),
+            //     out_tile_width,
+            //     in_tile_width
+            // );
 
             output_column
                 .axis_chunks_iter_mut(Axis(0), rows_per_block)
