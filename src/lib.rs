@@ -638,19 +638,17 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     // Walks across the row, updating pivot and count for each output pixel.
     std::iter::once(cur_pivot)
         .chain((1..output_width).map(|col| {
-            let pixels_left_ptr = pixels_left.row(col - 1);
-            let pixels_right_ptr = pixels_right.row(col);
+            cur_pivot.count -= pixels_left
+                .slice(s![col - 1, 0..=2 * radius])
+                .iter()
+                .filter(|&&p| p < cur_pivot.value)
+                .count() as u16;
 
-            for row in 0..=2 * radius {
-                if pixels_left_ptr[row] < cur_pivot.value {
-                    cur_pivot.count -= 1;
-                }
-                if pixels_right_ptr[row] < cur_pivot.value {
-                    cur_pivot.count += 1;
-                }
-            }
-
-            let mut pivot_col = cur_pivot;
+            cur_pivot.count += pixels_right
+                .slice(s![col, 0..=2 * radius])
+                .iter()
+                .filter(|&&p| p < cur_pivot.value)
+                .count() as u16;
 
             let ordinal_output = search_up_down(
                 col + radius,
@@ -658,13 +656,12 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
                 threshold,
                 rank,
                 omnigram,
-                &mut pivot_col,
+                &mut cur_pivot,
             );
 
-            cur_pivot = pivot_col;
             cardinal_output[col] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
 
-            pivot_col
+            cur_pivot
         }))
         .collect()
 }
