@@ -589,19 +589,20 @@ fn transpose_first_rows<O: OrdinalType>(
     let mut pixels_left = Gray::<O>::zeros((output_width, kernel_width_ceil));
     let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
 
-    // Process pixels in (kBlockSize x kBlockSize) blocks
-    for y in 0..=2 * radius {
+    for (y, mut pixels_left, mut pixels_right) in itertools::multizip((
+        0..=2 * radius,
+        pixels_left.columns_mut(),
+        pixels_right.columns_mut(),
+    )) {
         let dr = y.abs_diff(radius);
         let inset_v = usize::from(inset[dr]);
         let row_view = ordinal_input.row(y);
-        let pl = row_view.slice_move(s![inset_v..]);
-        let pr = row_view.slice_move(s![2 * radius - inset_v..]);
+        let pl = row_view.slice_move(s![inset_v..inset_v + output_width]);
+        let pr = row_view.slice_move(s![2 * radius - inset_v..2 * radius - inset_v + output_width]);
 
         // Steps through blocks and shears/transposes into buffers.
-        for x in 0..output_width {
-            pixels_left[[x, y]] = pl[x];
-            pixels_right[[x, y]] = pr[x];
-        }
+        pixels_left.assign(&pl);
+        pixels_right.assign(&pr);
     }
 
     (pixels_left, pixels_right)
