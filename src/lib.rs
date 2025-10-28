@@ -423,8 +423,10 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     // solution-forwarding from one to the next, we use stable_sort here.
     tuples.sort();
 
-    for (i, (pixel, coord), sorted_value, sorted_coord) in
-        itertools::multizip((0.., tuples, sorted_values, sorted_coords))
+    debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
+
+    for ((pixel, coord), sorted_value, sorted_coord, i) in
+        itertools::multizip((tuples, sorted_values, sorted_coords, 0..=u16::MAX))
     {
         let [col, row] = coord.xy();
         *sorted_value = pixel;
