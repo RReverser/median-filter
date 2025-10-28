@@ -737,10 +737,13 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     // If solutions have been forwarded from previous tile, incorporates them.
     let mut pivot = if first_row_offsets {
         // Use forwarded solutions from previous tile
-        (0..output_width)
-            .map(|col| {
-                let offset_x = isize::from(offsets[col].dx);
-                let offset_y = isize::from(offsets[col].dy);
+        cardinal_output
+            .row_mut(0)
+            .indexed_iter_mut()
+            .zip(&*offsets)
+            .map(|((col, cardinal_dst), offset)| {
+                let offset_x = isize::from(offset.dx);
+                let offset_y = isize::from(offset.dy);
 
                 let piv = ordinal_input[[
                     radius.wrapping_add_signed(offset_y),
@@ -752,8 +755,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
                     omnigram, radius, threshold, col, offset_x, offset_y, piv, &mut ct,
                 );
-                cardinal_output[[0, col]] =
-                    ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
+                *cardinal_dst = ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
                 Pivot {
                     value: pivot_value,
                     count: ct,
