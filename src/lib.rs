@@ -581,12 +581,13 @@ fn transpose_first_rows<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
     inset: &[u8],
-    pixels_left: &mut [O],
-    pixels_right: &mut [O],
-) {
+) -> (Gray<O>, Gray<O>) {
     let kernel_width_ceil = (2 * radius + 16) & !15;
 
     let output_width = ordinal_input.ncols() - 2 * radius;
+
+    let mut pixels_left = Gray::<O>::zeros((output_width, kernel_width_ceil));
+    let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
 
     // Process pixels in (kBlockSize x kBlockSize) blocks
     for y in 0..=2 * radius {
@@ -598,11 +599,12 @@ fn transpose_first_rows<O: OrdinalType>(
 
         // Steps through blocks and shears/transposes into buffers.
         for x in 0..output_width {
-            let idx = x * kernel_width_ceil + y;
-            pixels_left[idx] = pl[x];
-            pixels_right[idx] = pr[x];
+            pixels_left[[x, y]] = pl[x];
+            pixels_right[[x, y]] = pr[x];
         }
     }
+
+    (pixels_left, pixels_right)
 }
 
 fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
@@ -629,25 +631,15 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
 
     let radius = (ordinal_input.ncols() - output_width) / 2;
     let threshold = threshold_for_radius(radius);
-    let kernel_width_ceil = (2 * radius + 16) & !15;
 
     // Rearranges the pixels in the top 'kernel_width' rows.
-    let mut pixels_left = vec![O::ZERO; output_width * kernel_width_ceil];
-    let mut pixels_right = vec![O::ZERO; output_width * kernel_width_ceil];
-
-    transpose_first_rows(
-        ordinal_input,
-        radius,
-        inset,
-        &mut pixels_left,
-        &mut pixels_right,
-    );
+    let (pixels_left, pixels_right) = transpose_first_rows(ordinal_input, radius, inset);
 
     // Walks across the row, updating pivot and count for each output pixel.
     std::iter::once(cur_pivot)
         .chain((1..output_width).map(|col| {
-            let pixels_left_ptr = &pixels_left[((col - 1) * kernel_width_ceil)..];
-            let pixels_right_ptr = &pixels_right[(col * kernel_width_ceil)..];
+            let pixels_left_ptr = pixels_left.row(col - 1);
+            let pixels_right_ptr = pixels_right.row(col);
 
             for row in 0..=2 * radius {
                 if pixels_left_ptr[row] < cur_pivot.value {
