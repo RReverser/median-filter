@@ -545,14 +545,9 @@ fn update_counts<O: OrdinalType>(
         let inset_val = usize::from(inset[col.abs_diff(radius)]);
         for (ind, pivot) in pivot.iter_mut().enumerate() {
             let col = ordinal_input.column(col + ind);
-            let val_t = col[inset_val];
-            let val_b = col[2 * radius + 1 - inset_val];
-            if val_b < pivot.value {
-                pivot.count += 1;
-            }
-            if val_t < pivot.value {
-                pivot.count -= 1;
-            }
+
+            pivot.count -= u16::from(col[inset_val] < pivot.value);
+            pivot.count += u16::from(col[2 * radius + 1 - inset_val] < pivot.value);
         }
     }
 }
