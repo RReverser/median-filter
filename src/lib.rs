@@ -543,11 +543,13 @@ fn update_counts<O: OrdinalType>(
 ) {
     for col in 0..=(2 * radius) {
         let inset_val = usize::from(inset[col.abs_diff(radius)]);
-        for (ind, pivot) in pivot.iter_mut().enumerate() {
-            let col = ordinal_input.column(col + ind);
 
-            pivot.count -= u16::from(col[inset_val] < pivot.value);
-            pivot.count += u16::from(col[2 * radius + 1 - inset_val] < pivot.value);
+        let start = ordinal_input.row(inset_val);
+        let end = ordinal_input.row(2 * radius + 1 - inset_val);
+
+        for (ind, pivot) in pivot.iter_mut().enumerate() {
+            pivot.count -= u16::from(start[col + ind] < pivot.value);
+            pivot.count += u16::from(end[col + ind] < pivot.value);
         }
     }
 }
