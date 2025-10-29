@@ -418,10 +418,7 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
         .map(|((row, col), &pixel)| (pixel, PackedCoord::new(col, row)))
         .collect::<Vec<_>>();
 
-    // Note: since some of the cardinal values may be duplicates, and the relative
-    // ordering must be consistent between overlapping tiles in order to enable
-    // solution-forwarding from one to the next, we use stable_sort here.
-    tuples.sort();
+    tuples.sort_unstable();
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
