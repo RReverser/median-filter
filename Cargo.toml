@@ -28,5 +28,10 @@ ctor = "0.6.0"
 name = "median_bench"
 harness = false
 
+[profile.bench]
+debug = "limited"
+lto = "thin"
+codegen-units = 1
+
 [profile.test]
 opt-level = 2
