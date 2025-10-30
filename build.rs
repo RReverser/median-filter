@@ -61,6 +61,7 @@ fn main() {
 
         build.compile("fast_median_cpp");
 
+        println!("cargo:rerun-if-changed=tests/filter_wrapper.cpp");
         println!("cargo:rerun-if-changed=tests/abseil-cpp");
         println!("cargo:rerun-if-changed=tests/cpp");
     }
