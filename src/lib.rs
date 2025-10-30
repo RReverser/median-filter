@@ -310,37 +310,29 @@ impl OrdinalType for u16 {
         let radius = (ordinal_input.ncols() - cardinal_output.len()) / 2;
 
         // Gathers pixels from the top left circular ROI.
-        let mut top_left_pixels = Vec::with_capacity(support);
-        for y in 0..=2 * radius {
-            let inset_v = usize::from(inset[y.abs_diff(radius)]);
-            for x in inset_v..=(2 * radius - inset_v) {
-                top_left_pixels.push(ordinal_input[[y, x]]);
-            }
-        }
+        let mut top_left_pixels = (0..=2 * radius)
+            .flat_map(|y| {
+                let inset_v = usize::from(inset[y.abs_diff(radius)]);
+                (inset_v..=(2 * radius - inset_v)).map(move |x| ordinal_input[[y, x]])
+            })
+            .collect::<Vec<_>>();
         debug_assert_eq!(top_left_pixels.len(), support);
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
         // result for this output pixel.
         let rank_idx = usize::from(rank) - 1;
-        top_left_pixels.select_nth_unstable(rank_idx);
+        let (smaller, &mut pivot, _) = top_left_pixels.select_nth_unstable(rank_idx);
 
-        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(top_left_pixels[rank_idx])];
+        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(pivot)];
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
-        let pivot_val = top_left_pixels[rank_idx] & 0xFFC0;
-
-        // Counts the number of pixels in the top left circular ROI that are below
-        // the 'rank'th value.
-        let mut count_val = 0;
-        for &pixel in &top_left_pixels[..rank_idx] {
-            if pixel < pivot_val {
-                count_val += 1;
-            }
-        }
+        let pivot_val = pivot & 0xFFC0;
 
         Pivot {
             value: pivot_val,
-            count: count_val,
+            // Counts the number of pixels in the top left circular ROI that are below
+            // the 'rank'th value.
+            count: count_below_pivot(&*smaller, pivot_val),
         }
     }
 
@@ -449,6 +441,10 @@ fn value_in_range(v: PackedCoord, col: usize, row: usize, threshold: usize) -> b
     let [x, y] = v.xy();
     ((x as isize - col as isize).pow(2) as usize) + ((y as isize - row as isize).pow(2) as usize)
         <= threshold
+}
+
+fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>, pivot: O) -> u16 {
+    i.into_iter().filter(move |&p| *p < pivot).count() as u16
 }
 
 fn find_rank<O: OrdinalType>(
@@ -628,17 +624,13 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     // Walks across the row, updating pivot and count for each output pixel.
     std::iter::once(cur_pivot)
         .chain((1..output_width).map(|col| {
-            cur_pivot.count -= pixels_left
-                .slice(s![col - 1, 0..=2 * radius])
-                .iter()
-                .filter(|&&p| p < cur_pivot.value)
-                .count() as u16;
+            cur_pivot.count -= count_below_pivot(
+                pixels_left.slice(s![col - 1, 0..=2 * radius]),
+                cur_pivot.value,
+            );
 
-            cur_pivot.count += pixels_right
-                .slice(s![col, 0..=2 * radius])
-                .iter()
-                .filter(|&&p| p < cur_pivot.value)
-                .count() as u16;
+            cur_pivot.count +=
+                count_below_pivot(pixels_right.slice(s![col, 0..=2 * radius]), cur_pivot.value);
 
             let ordinal_output = search_up_down(
                 col + radius,
