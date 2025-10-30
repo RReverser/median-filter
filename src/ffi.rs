@@ -1,7 +1,7 @@
 use image::{GenericImageView, GrayImage, ImageBuffer, Luma};
 
 #[link(name = "fast_median_cpp")]
-unsafe extern "C-unwind" {
+unsafe extern "C" {
     fn median_filter_cpp_u8(
         src: *const u8,
         dst: *mut u8,

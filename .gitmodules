@@ -1,0 +1,6 @@
+[submodule "tests/cpp"]
+	path = tests/cpp
+	url = https://github.com/google/fast-isotropic-median-filter
+[submodule "tests/abseil-cpp"]
+	path = tests/abseil-cpp
+	url = https://github.com/abseil/abseil-cpp

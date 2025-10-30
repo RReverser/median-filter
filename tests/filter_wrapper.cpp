@@ -8,8 +8,8 @@
 #include <memory>
 #include <span>
 
-#include "fast_isotropic_median_filter_simple.cc"
-#include "fast_isotropic_median_filter_simple.h"
+#include "fast_isotropic_median_filter.cc"
+#include "fast_isotropic_median_filter.h"
 #include "image.h"
 #include "thread_pool.h"
 

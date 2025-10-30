@@ -1,24 +1,53 @@
 fn main() {
-    #[cfg(feature = "cc")]
+    #[cfg(feature = "test")]
     {
+        let dst = cmake::Config::new("tests/abseil-cpp")
+            .define("CMAKE_CXX_STANDARD", "17")
+            .build();
+
         let mut build = cc::Build::new();
 
-        let flags = if build.get_compiler().is_like_msvc() {
-            ["/EHsc"]
-        } else {
-            ["-fexceptions"]
-        };
-
         build
-            .file("tests/cpp/filter_wrapper.cpp")
-            .file("tests/cpp/fast_isotropic_median_filter_simple.cc")
+            .include(dst.join("include"))
+            .files([
+                "tests/filter_wrapper.cpp",
+                "tests/cpp/fast_isotropic_median_filter.cc",
+                "tests/cpp/ordinal_transform.cc",
+            ])
             .cpp(true)
-            .std("c++20")
-            // enable exceptions
-            .flags(flags)
-            .warnings(false)
-            .compile("fast_median_cpp");
+            .std("c++17");
 
+        if cfg!(target_arch = "x86_64") {
+            build.files([
+                "tests/cpp/fast_isotropic_median_filter_avx2.cc",
+                "tests/cpp/fast_isotropic_median_filter_avx512.cc",
+                "tests/cpp/ordinal_transform_avx2.cc",
+            ]);
+        } else if cfg!(target_arch = "aarch64") {
+            build.files([
+                "tests/cpp/fast_isotropic_median_filter_neon.cc",
+                "tests/cpp/ordinal_transform_neon.cc",
+            ]);
+        }
+
+        if build.get_compiler().is_like_msvc() {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::is_x86_feature_detected!("avx512f") {
+                build.flag("/arch:AVX512");
+            } else if std::is_x86_feature_detected!("avx2") {
+                build.flag("/arch:AVX2");
+            } else if std::is_x86_feature_detected!("avx") {
+                build.flag("/arch:AVX");
+            } else if std::is_x86_feature_detected!("sse4.2") {
+                build.flag("/arch:SSE4.2");
+            }
+        } else {
+            build.flag("-march=native");
+        }
+
+        build.compile("fast_median_cpp");
+
+        println!("cargo:rerun-if-changed=tests/abseil-cpp");
         println!("cargo:rerun-if-changed=tests/cpp");
     }
 }
