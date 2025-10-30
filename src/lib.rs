@@ -35,7 +35,7 @@ use ndarray::{
 use num_traits::PrimInt;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
-use std::ops::{AddAssign, IndexMut, SubAssign};
+use std::ops::{AddAssign, SubAssign};
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -121,7 +121,6 @@ trait OrdinalType:
     + Send
 {
     const BLOCK_SIZE: usize;
-    type BlockSized<T: Copy + Default>: IndexMut<usize, Output = T> + Copy + Default;
 
     fn cast_from_u16(value: u16) -> Self;
 
@@ -165,7 +164,6 @@ const U8_ORDINAL_SHIFT: usize = 6;
 
 impl OrdinalType for u8 {
     const BLOCK_SIZE: usize = 16;
-    type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
     #[expect(clippy::cast_possible_truncation)]
     fn cast_from_u16(mut value: u16) -> Self {
@@ -288,7 +286,6 @@ impl OrdinalType for u8 {
 
 impl OrdinalType for u16 {
     const BLOCK_SIZE: usize = 8;
-    type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
     fn cast_from_u16(value: u16) -> Self {
         value
