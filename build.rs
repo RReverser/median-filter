@@ -5,10 +5,24 @@ fn main() {
             .define("CMAKE_CXX_STANDARD", "17")
             .build();
 
+        let abseil_lib_dir = dst.join("lib");
+        abseil_lib_dir
+            .read_dir()
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.metadata().unwrap().is_file())
+            .for_each(|lib| {
+                println!(
+                    "cargo:rustc-link-arg={}",
+                    abseil_lib_dir.join(lib.file_name()).display()
+                );
+            });
+
         let mut build = cc::Build::new();
 
         build
             .include(dst.join("include"))
+            .include("tests/cpp")
             .files([
                 "tests/filter_wrapper.cpp",
                 "tests/cpp/fast_isotropic_median_filter.cc",

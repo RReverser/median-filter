@@ -1,6 +1,5 @@
 use color_backtrace::BacktracePrinter;
 use color_backtrace::default_output_stream;
-use image::GrayImage;
 use image::ImageBuffer;
 use image::Luma;
 use image::Primitive;

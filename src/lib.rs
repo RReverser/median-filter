@@ -23,6 +23,7 @@
 #![allow(clippy::too_many_lines)]
 
 // FFI to existing C++ implementation
+#[cfg(feature = "test")]
 pub mod ffi;
 
 use image::{GenericImageView, GrayImage, ImageBuffer, Luma};
