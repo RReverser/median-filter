@@ -1,5 +1,4 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use image::GrayImage;
 use median_filter::{ffi, median_filter};
 use std::hint::black_box;
 

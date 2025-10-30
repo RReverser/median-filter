@@ -26,11 +26,11 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
-use image::{GenericImageView, GrayImage, ImageBuffer, Luma};
+use image::{GenericImageView, ImageBuffer, Luma};
 use ndarray::parallel::prelude::*;
 use ndarray::{
-    Array2 as Gray, ArrayView1, ArrayView2 as ReadViewGray, ArrayViewMut1,
-    ArrayViewMut2 as WriteViewGray, Axis, s,
+    Array2 as Gray, ArrayView2 as ReadViewGray, ArrayViewMut1, ArrayViewMut2 as WriteViewGray,
+    Axis, s,
 };
 use num_traits::PrimInt;
 use std::cmp::{max, min};
@@ -120,8 +120,6 @@ trait OrdinalType:
     + Sync
     + Send
 {
-    const ZERO: Self;
-
     const BLOCK_SIZE: usize;
     type BlockSized<T: Copy + Default>: IndexMut<usize, Output = T> + Copy + Default;
 
@@ -166,8 +164,6 @@ trait OrdinalType:
 const U8_ORDINAL_SHIFT: usize = 6;
 
 impl OrdinalType for u8 {
-    const ZERO: Self = 0;
-
     const BLOCK_SIZE: usize = 16;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
@@ -191,7 +187,7 @@ impl OrdinalType for u8 {
     fn solve_first_pixel<C: PrimInt>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        support: usize,
+        _support: usize,
         omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
@@ -291,8 +287,6 @@ impl OrdinalType for u8 {
 }
 
 impl OrdinalType for u16 {
-    const ZERO: Self = 0;
-
     const BLOCK_SIZE: usize = 8;
     type BlockSized<T: Copy + Default> = [T; Self::BLOCK_SIZE];
 
@@ -308,7 +302,7 @@ impl OrdinalType for u16 {
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
-        omnigram: &[PackedCoord],
+        _omnigram: &[PackedCoord],
         inset: &[u8],
         ordinal_to_cardinal_lut: &[C],
         mut cardinal_output: ArrayViewMut1<C>,
@@ -1059,7 +1053,7 @@ fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync + Debug>(
 }
 
 #[must_use]
-#[expect(clippy::missing_panics_doc)] // the panics here are unreachable
+#[expect(clippy::missing_panics_doc, private_bounds)] // the panics here are unreachable
 pub fn median_filter<O: OrdinalType>(
     img: &ImageBuffer<Luma<O>, Vec<O>>,
     radius: u32,
