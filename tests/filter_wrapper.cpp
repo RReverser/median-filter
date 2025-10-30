@@ -51,8 +51,10 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
   );
 
   // Ensure a ThreadPool is installed for the algorithm.
-  static std::unique_ptr<ThreadPool> pool = std::make_unique<ThreadPool>(ThreadPool::DefaultNumThreads());
-  SetThreadPool(pool.get());
+  static std::once_flag pool_init_flag;
+  std::call_once(pool_init_flag, []() {
+    SetThreadPool(new ThreadPool(ThreadPool::DefaultNumThreads()));
+  });
 
   // Run the median filter. Use 0.5 percentile => median.
   FastIsotropicMedianFilterOptions options;
