@@ -86,22 +86,6 @@ struct PixelOffset {
     dy: i8,
 }
 
-impl PixelOffset {
-    #[expect(clippy::cast_sign_loss)]
-    const fn to_u16(self) -> u16 {
-        u16::from_ne_bytes([self.dx as u8, self.dy as u8])
-    }
-
-    #[expect(clippy::cast_possible_wrap)]
-    const fn from_u16(value: u16) -> Self {
-        let [dx, dy] = value.to_ne_bytes();
-        Self {
-            dx: dx as i8,
-            dy: dy as i8,
-        }
-    }
-}
-
 #[derive(Default, Debug, Clone, Copy)]
 struct Pivot<O: OrdinalType> {
     value: O,
@@ -645,29 +629,6 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         .collect()
 }
 
-fn search_up_down_row<O: OrdinalType, C: PrimInt>(
-    row: usize,
-    radius: usize,
-    threshold: usize,
-    rank: u16,
-    omnigram: &[PackedCoord],
-    pivot: &mut [Pivot<O>],
-    ordinal_to_cardinal_lut: &[C],
-    mut last_row_offsets: Option<&mut [PixelOffset]>,
-    mut cardinal_output: ArrayViewMut1<C>,
-) {
-    for (col, pivot) in pivot.iter_mut().enumerate() {
-        let ordinal_output =
-            search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
-        // Inverts the ordinal transform for this pixel and writes to output.
-        if let Some(ref mut offsets) = last_row_offsets {
-            offsets[col] = PixelOffset::from_u16(ordinal_output);
-        } else {
-            cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
-        }
-    }
-}
-
 fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     ordinal_input: ReadViewGray<O>,
     percentile: f32,
@@ -752,7 +713,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         )
     };
 
-    for row in 1..output_height {
+    for row in 1..output_height - usize::from(last_row_offsets) {
         // Updates 'counts' array from previous row.
         update_counts(
             ordinal_input.slice(s![row - 1.., ..]),
@@ -761,29 +722,39 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             &mut pivot,
         );
 
-        let encode = last_row_offsets && row == output_height - 1;
-
         // Using pivots and counts as a starting point, searches the compound
         // histogram for solutions for this output column.
-        search_up_down_row(
-            row,
-            radius,
-            threshold,
-            rank,
-            omnigram,
-            &mut pivot,
-            ordinal_to_cardinal_lut,
-            encode.then_some(offsets),
-            cardinal_output.row_mut(row),
-        );
+        {
+            let mut cardinal_output = cardinal_output.row_mut(row);
+            for (col, pivot) in pivot.iter_mut().enumerate() {
+                let ordinal_output =
+                    search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
+                // Inverts the ordinal transform for this pixel and writes to output.
+                cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+            }
+        };
     }
 
     // If this is not the last tile in the column, finds the offset of the
     // solution for each output pixel in the last row.
     if last_row_offsets {
-        for (col, offset) in offsets.iter_mut().enumerate().take(output_width) {
-            let ordv = offset.to_u16();
-            let [x, y] = omnigram[ordv as usize].xy();
+        let row = output_height - 1;
+        // Updates 'counts' array from previous row.
+        update_counts(
+            ordinal_input.slice(s![row - 1.., ..]),
+            radius,
+            inset,
+            &mut pivot,
+        );
+        for ((col, offset), pivot) in offsets
+            .iter_mut()
+            .enumerate()
+            .take(output_width)
+            .zip(&mut pivot)
+        {
+            let ordv = search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
+            // Inverts the ordinal transform for this pixel and writes to output.
+            let [x, y] = omnigram[usize::from(ordv)].xy();
 
             let offset_x = x.cast_signed().wrapping_sub_unsigned(col + radius);
             let offset_y = y
