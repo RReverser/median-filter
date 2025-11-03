@@ -116,15 +116,14 @@ trait OrdinalType:
     // Solves for the top left pixel in the ordinal image, placing the exact
     // cardinal solution in cardinal_output(0, 0), and the quantized pivot and count
     // values in *pivot and *count, respectively.
-    fn solve_first_pixel<C: PrimInt>(
+    fn solve_first_pixel(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
         omnigram: &[PackedCoord],
         inset: &[u8],
-        ordinal_to_cardinal_lut: &[C],
-        cardinal_output: &mut [C],
-    ) -> Pivot<Self>;
+        radius: usize,
+    ) -> (u16, Pivot<Self>);
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
     fn incorporate_forwarded_solutions(
@@ -165,17 +164,14 @@ impl OrdinalType for u8 {
         u16::from(self) << U8_ORDINAL_SHIFT
     }
 
-    fn solve_first_pixel<C: PrimInt>(
+    fn solve_first_pixel(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         _support: usize,
         omnigram: &[PackedCoord],
         inset: &[u8],
-        ordinal_to_cardinal_lut: &[C],
-        cardinal_output: &mut [C],
-    ) -> Pivot<Self> {
-        let radius = (ordinal_input.ncols() - cardinal_output.len()) / 2;
-
+        radius: usize,
+    ) -> (u16, Pivot<Self>) {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
         for y in 0..=2 * radius {
@@ -213,9 +209,8 @@ impl OrdinalType for u8 {
         // });
 
         let ordinal_output = search_up_down(radius, radius, threshold, rank, omnigram, &mut pivot);
-        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
 
-        pivot
+        (ordinal_output, pivot)
     }
 
     fn incorporate_forwarded_solutions(
@@ -278,17 +273,14 @@ impl OrdinalType for u16 {
         self
     }
 
-    fn solve_first_pixel<C: PrimInt>(
+    fn solve_first_pixel(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
         _omnigram: &[PackedCoord],
         inset: &[u8],
-        ordinal_to_cardinal_lut: &[C],
-        cardinal_output: &mut [C],
-    ) -> Pivot<Self> {
-        let radius = (ordinal_input.ncols() - cardinal_output.len()) / 2;
-
+        radius: usize,
+    ) -> (u16, Pivot<Self>) {
         // Gathers pixels from the top left circular ROI.
         let mut top_left_pixels = (0..=2 * radius)
             .flat_map(|y| {
@@ -303,17 +295,20 @@ impl OrdinalType for u16 {
         let rank_idx = usize::from(rank) - 1;
         let (smaller, &mut pivot, _) = top_left_pixels.select_nth_unstable(rank_idx);
 
-        cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(pivot)];
+        let ordinal_output = pivot;
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
         let pivot_val = pivot & 0xFFC0;
 
-        Pivot {
-            value: pivot_val,
-            // Counts the number of pixels in the top left circular ROI that are below
-            // the 'rank'th value.
-            count: count_below_pivot(&*smaller, pivot_val),
-        }
+        (
+            ordinal_output,
+            Pivot {
+                value: pivot_val,
+                // Counts the number of pixels in the top left circular ROI that are below
+                // the 'rank'th value.
+                count: count_below_pivot(&*smaller, pivot_val),
+            },
+        )
     }
 
     fn incorporate_forwarded_solutions(
@@ -585,17 +580,13 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     let output_width = cardinal_output.len();
     debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
 
-    let mut cur_pivot = O::solve_first_pixel(
-        ordinal_input,
-        rank,
-        support,
-        omnigram,
-        inset,
-        ordinal_to_cardinal_lut,
-        cardinal_output,
-    );
-
     let radius = (ordinal_input.ncols() - output_width) / 2;
+
+    let (ordinal_output, mut cur_pivot) =
+        O::solve_first_pixel(ordinal_input, rank, support, omnigram, inset, radius);
+
+    cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+
     let threshold = threshold_for_radius(radius);
 
     // Rearranges the pixels in the top 'kernel_width' rows.
