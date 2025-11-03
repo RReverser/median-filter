@@ -811,7 +811,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     output_block: WriteViewGray<C>,
 ) {
     // Multiple of 32 bytes for SIMD friendliness.
-    let tile_width_alignment = 16 / size_of::<O>();
+    let tile_width_alignment = 32 / size_of::<O>();
     let output_block_height = output_block.nrows();
     let in_tile_size_y = out_tile_size_y + 2 * radius;
 
