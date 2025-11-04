@@ -236,22 +236,14 @@ impl OrdinalType for u8 {
         let target_y = radius.wrapping_add_signed(offset_y);
         let target_xy = PackedCoord::new(target_x, target_y);
 
-        let mut found = false;
-        let mut ind = 0;
-        while ind < 1u8.cast_to_u16() {
-            let coords_xy = omnigram[(piv + ind) as usize];
+        for (i, &coords_xy) in omnigram.iter().enumerate().skip(piv.into()) {
             if coords_xy == target_xy {
-                found = true;
-                break;
+                return (i as u16, solution);
             }
-            if value_in_range(coords_xy, col + radius, radius, threshold) {
-                *ct -= 1;
-            }
-            ind += 1;
+            *ct -= u16::from(value_in_range(coords_xy, col + radius, radius, threshold));
         }
-        debug_assert!(found);
 
-        (piv + ind, solution)
+        unreachable!()
     }
 
     // If the ordinal image is quantized to 8-bit, we can have a maximum of 16384
@@ -318,7 +310,7 @@ impl OrdinalType for u16 {
         col: usize,
         _offset_x: isize,
         _offset_y: isize,
-        mut piv: Self,
+        piv: Self,
         ct: &mut u16,
     ) -> (/* solution */ Self, /* pivot */ Self) {
         // 16-bit ordinal image.
@@ -327,24 +319,26 @@ impl OrdinalType for u16 {
         let solution = piv;
 
         // Sets the pivot to an 64-element-aligned value.
-        if piv < 0x8000 {
-            while (piv & 63) != 0 {
-                let cur = omnigram[usize::from(piv)];
-                piv += 1;
-                if value_in_range(cur, col + radius, radius, threshold) {
-                    *ct += 1;
-                }
-            }
+        let end_piv = if piv < 0x8000 {
+            // Upward: align piv to next multiple of 64
+            let end_piv = (piv + 63) & !63;
+            *ct += omnigram[usize::from(piv)..usize::from(end_piv)]
+                .iter()
+                .filter(|&&cur| value_in_range(cur, col + radius, radius, threshold))
+                .count() as u16;
+            end_piv
         } else {
-            while (piv & 63) != 0 {
-                piv -= 1;
-                if value_in_range(omnigram[usize::from(piv)], col + radius, radius, threshold) {
-                    *ct -= 1;
-                }
-            }
-        }
+            // Downward: align piv to previous multiple of 64
+            let end_piv = piv & !63;
+            *ct -= omnigram[usize::from(end_piv)..usize::from(piv)]
+                .iter()
+                .rev()
+                .filter(|&&cur| value_in_range(cur, col + radius, radius, threshold))
+                .count() as u16;
+            end_piv
+        };
 
-        (solution, piv)
+        (solution, end_piv)
     }
 }
 
