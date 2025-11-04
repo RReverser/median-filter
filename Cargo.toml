@@ -36,7 +36,7 @@ name = "median_bench"
 harness = false
 
 [profile.bench]
-debug = "limited"
+debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 

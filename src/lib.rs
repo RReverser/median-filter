@@ -970,11 +970,9 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
         out_tile_size_y * tiles_per_block - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
 
     // Loops through columns of tiles.
-    let parent_span = tracing::Span::current();
-
     output
         .axis_chunks_iter_mut(Axis(1), out_tile_size_x)
-        // .into_par_iter()
+        .into_par_iter()
         .enumerate()
         .for_each(move |(i, mut output_column)| {
             // let row_span = &tracing::debug_span!("process_output_column");
