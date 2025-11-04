@@ -32,6 +32,7 @@ use ndarray::{
     Array2 as Gray, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
 use num_traits::PrimInt;
+use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
@@ -164,6 +165,7 @@ impl OrdinalType for u8 {
         u16::from(self) << U8_ORDINAL_SHIFT
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
@@ -213,6 +215,7 @@ impl OrdinalType for u8 {
         (ordinal_output, pivot)
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solutions(
         omnigram: &[PackedCoord],
         radius: usize,
@@ -265,6 +268,7 @@ impl OrdinalType for u16 {
         self
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
@@ -303,6 +307,7 @@ impl OrdinalType for u16 {
         )
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solutions(
         omnigram: &[PackedCoord],
         radius: usize,
@@ -358,6 +363,7 @@ impl PackedCoord {
     }
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     cardinal_input: ReadViewGray<C>,
     mut ordinal_output: WriteViewGray<O>,
@@ -412,10 +418,12 @@ fn value_in_range(v: PackedCoord, col: usize, row: usize, threshold: usize) -> b
         <= threshold
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>, pivot: O) -> u16 {
     i.into_iter().filter(move |&p| *p < pivot).count() as u16
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
 fn find_rank<O: OrdinalType>(
     direction: SearchDirection,
     omnigram: &[PackedCoord],
@@ -472,6 +480,7 @@ fn find_rank<O: OrdinalType>(
     panic!("End of FindRank() unexpectedly reached!");
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn search_up_down<O: OrdinalType>(
     col: usize,
     row: usize,
@@ -495,6 +504,7 @@ fn search_up_down<O: OrdinalType>(
     )
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn update_counts<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
@@ -531,6 +541,7 @@ fn update_counts<O: OrdinalType>(
 //   * * * * * * * * * * * * * A B C D E F G H             G G G G G G G G
 //   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
 //
+#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn transpose_first_rows<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
@@ -562,6 +573,7 @@ fn transpose_first_rows<O: OrdinalType>(
     (pixels_left, pixels_right)
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
@@ -613,6 +625,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
         .collect()
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     ordinal_input: ReadViewGray<O>,
     percentile: f32,
@@ -659,6 +672,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
 
     // If solutions have been forwarded from previous tile, incorporates them.
     let mut pivot = if first_row_offsets {
+        let _span = tracing::debug_span!("incorporate_all_forwarded_solutions").entered();
         // Use forwarded solutions from previous tile
         cardinal_output
             .row_mut(0)
@@ -697,31 +711,41 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         )
     };
 
-    for row in 1..output_height - usize::from(last_row_offsets) {
-        // Updates 'counts' array from previous row.
-        update_counts(
-            ordinal_input.slice(s![row - 1.., ..]),
-            radius,
-            inset,
-            &mut pivot,
-        );
+    {
+        let _span = tracing::debug_span!("process_main_rows").entered();
+        for row in 1..output_height - usize::from(last_row_offsets) {
+            // Updates 'counts' array from previous row.
+            update_counts(
+                ordinal_input.slice(s![row - 1.., ..]),
+                radius,
+                inset,
+                &mut pivot,
+            );
 
-        // Using pivots and counts as a starting point, searches the compound
-        // histogram for solutions for this output column.
-        {
-            let mut cardinal_output = cardinal_output.row_mut(row);
-            for (col, pivot) in pivot.iter_mut().enumerate() {
-                let ordinal_output =
-                    search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
-                // Inverts the ordinal transform for this pixel and writes to output.
-                cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
-            }
-        };
+            // Using pivots and counts as a starting point, searches the compound
+            // histogram for solutions for this output column.
+            {
+                let mut cardinal_output = cardinal_output.row_mut(row);
+                for (col, pivot) in pivot.iter_mut().enumerate() {
+                    let ordinal_output = search_up_down(
+                        col + radius,
+                        row + radius,
+                        threshold,
+                        rank,
+                        omnigram,
+                        pivot,
+                    );
+                    // Inverts the ordinal transform for this pixel and writes to output.
+                    cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+                }
+            };
+        }
     }
 
     // If this is not the last tile in the column, finds the offset of the
     // solution for each output pixel in the last row.
     if last_row_offsets {
+        let _span = tracing::debug_span!("process_last_row_offsets").entered();
         let row = output_height - 1;
         // Updates 'counts' array from previous row.
         update_counts(
@@ -756,6 +780,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     }
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     input_block: ReadViewGray<C>,
     radius: usize,
@@ -777,6 +802,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
         if output_block.ncols().is_multiple_of(tile_width_alignment) {
             (input_block.reborrow(), output_block.reborrow(), None)
         } else {
+            let _span = tracing::debug_span!("pad_inputs_outputs").entered();
             let pad = tile_width_alignment - (output_block.ncols() % tile_width_alignment);
             input_block_padded = Gray::zeros((input_block.nrows(), input_block.ncols() + pad));
             input_block_padded
@@ -800,83 +826,86 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
 
     // Steps down the column of tiles, processing them sequentially.
     // println!("Rust input block = {:?}", input_block.dim());
-    let mut row: isize = 0;
-    while row < output_block_height as isize {
-        let out_tile_height = min(
-            out_tile_size_y,
-            output_block_height.wrapping_add_signed(row),
-        );
-        let in_tile_height = out_tile_height + 2 * radius;
-        let input_tile = input_block.slice(s![
-            row.max(0) as usize
-                ..in_tile_height
-                    .wrapping_add_signed(row)
-                    .min(input_block.nrows()),
-            ..
-        ]);
-        // println!("Rust input_tile = {:?}", input_tile.dim());
-        let output_tile = output_block.slice_mut(s![
-            row.max(0) as usize
-                ..out_tile_height
-                    .wrapping_add_signed(row)
-                    .min(output_block.nrows()),
-            ..
-        ]);
-        debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
-        debug_assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
-        let mut input_ordinal_cropped =
-            input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
+    {
+        let _span = tracing::debug_span!("process_tiles").entered();
+        let mut row: isize = 0;
+        while row < output_block_height as isize {
+            let out_tile_height = min(
+                out_tile_size_y,
+                output_block_height.wrapping_add_signed(row),
+            );
+            let in_tile_height = out_tile_height + 2 * radius;
+            let input_tile = input_block.slice(s![
+                row.max(0) as usize
+                    ..in_tile_height
+                        .wrapping_add_signed(row)
+                        .min(input_block.nrows()),
+                ..
+            ]);
+            // println!("Rust input_tile = {:?}", input_tile.dim());
+            let output_tile = output_block.slice_mut(s![
+                row.max(0) as usize
+                    ..out_tile_height
+                        .wrapping_add_signed(row)
+                        .min(output_block.nrows()),
+                ..
+            ]);
+            debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
+            debug_assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
+            let mut input_ordinal_cropped =
+                input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
 
-        // The sorted_coords array can be thought of as an "omnigram"; any
-        // element of the binary histogram of any region of the ordinal image
-        // can be instantly extracted from it. Note that the span is padded by
-        // kHistPad on either end to allow slight overshoot by the vector
-        // inner loop which scans the array with a large stride. We allocate an
-        // extra 16 elements (32 bytes) to allow for SIMD alignment.
-        let tile_size = input_tile.ncols() * input_tile.nrows();
-        let mut sorted_coords = vec![PackedCoord(0); tile_size + 2 * HIST_PAD + 16];
+            // The sorted_coords array can be thought of as an "omnigram"; any
+            // element of the binary histogram of any region of the ordinal image
+            // can be instantly extracted from it. Note that the span is padded by
+            // kHistPad on either end to allow slight overshoot by the vector
+            // inner loop which scans the array with a large stride. We allocate an
+            // extra 16 elements (32 bytes) to allow for SIMD alignment.
+            let tile_size = input_tile.ncols() * input_tile.nrows();
+            let mut sorted_coords = vec![PackedCoord(0); tile_size + 2 * HIST_PAD + 16];
 
-        // For the base pointer of the omnigram, we want to inset by kHistPad, but
-        // also align to a multiple of 32 bytes for optimal SIMD performance.
-        let mut omnigram = &mut sorted_coords[HIST_PAD..];
-        let base = omnigram.as_ptr().align_offset(32);
-        omnigram = &mut omnigram[base..][..tile_size];
+            // For the base pointer of the omnigram, we want to inset by kHistPad, but
+            // also align to a multiple of 32 bytes for optimal SIMD performance.
+            let mut omnigram = &mut sorted_coords[HIST_PAD..];
+            let base = omnigram.as_ptr().align_offset(32);
+            omnigram = &mut omnigram[base..][..tile_size];
 
-        ordinal_transform_simple(
-            input_tile,
-            input_ordinal_cropped.view_mut(),
-            &mut ordinal_to_cardinal_lut,
-            omnigram,
-        );
+            ordinal_transform_simple(
+                input_tile,
+                input_ordinal_cropped.view_mut(),
+                &mut ordinal_to_cardinal_lut,
+                omnigram,
+            );
 
-        fast_isotropic_median_filter_ordinal::<O, C>(
-            input_ordinal_cropped.view(),
-            percentile,
-            support,
-            inset,
-            &ordinal_to_cardinal_lut,
-            omnigram,
-            FEED_FORWARD && row > 0,
-            FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height,
-            &mut pixel_offsets,
-            output_tile,
-        );
-        // If not last tile in row, sets up next tile to overlap one row to
-        // process encoded solutions.
-        if FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height {
-            row -= 1;
+            fast_isotropic_median_filter_ordinal::<O, C>(
+                input_ordinal_cropped.view(),
+                percentile,
+                support,
+                inset,
+                &ordinal_to_cardinal_lut,
+                omnigram,
+                FEED_FORWARD && row > 0,
+                FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height,
+                &mut pixel_offsets,
+                output_tile,
+            );
+            // If not last tile in row, sets up next tile to overlap one row to
+            // process encoded solutions.
+            if FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height {
+                row -= 1;
+            }
+
+            row = row.wrapping_add_unsigned(out_tile_size_y);
         }
-
-        row = row.wrapping_add_unsigned(out_tile_size_y);
     }
 
     if let Some(mut output_block_orig) = output_block_orig {
+        let _span = tracing::debug_span!("unpad_outputs").entered();
         output_block_orig.assign(&output_block.slice(s![.., ..output_block_orig.ncols()]));
     }
 }
 
-// Done up to here
-
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + Sync + Debug>(
     input: ReadViewGray<C>,
     percentile: f32,
@@ -901,17 +930,20 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
     let mut support = square_support;
 
     // Initializes the 'inset' array to a circular shape.
-    let threshold = threshold_for_radius(radius);
-    for (rad, inset) in inset_data.iter_mut().enumerate().take(radius + 1) {
-        let chord = (threshold - rad.pow(2)).isqrt();
-        #[expect(clippy::cast_possible_truncation)]
-        {
-            *inset = (radius - chord) as u8;
+    {
+        let _span = tracing::debug_span!("compute_inset_circle").entered();
+        let threshold = threshold_for_radius(radius);
+        for (rad, inset) in inset_data.iter_mut().enumerate().take(radius + 1) {
+            let chord = (threshold - rad.pow(2)).isqrt();
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                *inset = (radius - chord) as u8;
+            }
+            support -= 4 * usize::from(*inset);
         }
-        support -= 4 * usize::from(*inset);
+        // The kernel shouldn't be a perfect square!
+        debug_assert!(inset_data[radius] > 0);
     }
-    // The kernel shouldn't be a perfect square!
-    debug_assert!(inset_data[radius] > 0);
     // For threading, avoids copying array.
     let inset = &inset_data;
 
@@ -938,11 +970,16 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
         out_tile_size_y * tiles_per_block - if FEED_FORWARD { tiles_per_block - 1 } else { 0 };
 
     // Loops through columns of tiles.
+    let parent_span = tracing::Span::current();
+
     output
         .axis_chunks_iter_mut(Axis(1), out_tile_size_x)
-        .into_par_iter()
+        // .into_par_iter()
         .enumerate()
         .for_each(move |(i, mut output_column)| {
+            // let row_span = &tracing::debug_span!("process_output_column");
+            // let _row_span_entered = row_span.enter();
+
             let col = i * out_tile_size_x;
             let input_column = input.slice(s![.., col..(col + in_tile_size_x).min(input_width)]);
 
@@ -982,6 +1019,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
         });
 }
 
+#[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
 fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync + Debug>(
     input: ReadViewGray<C>,
     percentile: f32,
@@ -998,6 +1036,7 @@ fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync + Debug>(
 
 #[must_use]
 #[expect(clippy::missing_panics_doc, private_bounds)] // the panics here are unreachable
+#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 pub fn median_filter<O: OrdinalType>(
     img: &ImageBuffer<Luma<O>, Vec<O>>,
     radius: u32,

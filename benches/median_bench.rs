@@ -1,8 +1,15 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use median_filter::{ffi, median_filter};
 use std::hint::black_box;
+use tracing_profile::IttApiLayer;
 
 fn bench_median(c: &mut Criterion) {
+    use tracing_subscriber::prelude::*;
+
+    let _subscriber = tracing_subscriber::registry()
+        .with(IttApiLayer::new())
+        .set_default();
+
     // Load fixed example image from repository
     let img = &black_box(
         image::open("examples/rincon.png")
