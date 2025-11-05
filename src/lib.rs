@@ -52,7 +52,6 @@ use std::ops::{AddAssign, SubAssign};
 // columns at once. Finally, the ordinal transform is reversed to produce the
 // final output for that tile.
 
-const HIST_PAD: usize = 128;
 const MAXIMUM_FILTER_RADIUS: usize = 100;
 
 // Empirical threshold for switching between quantized 8-bit and full 16-bit
@@ -94,10 +93,10 @@ struct Pivot<O: OrdinalType> {
 
 impl<O: OrdinalType> Pivot<O> {
     #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
-    fn find_rank(
+    fn find_rank<C>(
         &mut self,
         direction: SearchDirection,
-        omnigram: &[PackedCoord],
+        omnigram: &[OmnigramItem<C>],
         col: usize,
         row: usize,
         threshold: usize,
@@ -111,7 +110,7 @@ impl<O: OrdinalType> Pivot<O> {
                 for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
                     for cur in chunk.iter().rev() {
                         pivot_val -= 1;
-                        if cur.value_in_range(col, row, threshold) {
+                        if cur.coord.value_in_range(col, row, threshold) {
                             count_val -= 1;
                             if count_val < rank {
                                 return pivot_val;
@@ -128,7 +127,7 @@ impl<O: OrdinalType> Pivot<O> {
             SearchDirection::Upward => {
                 for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
                     for cur in chunk {
-                        if cur.value_in_range(col, row, threshold) {
+                        if cur.coord.value_in_range(col, row, threshold) {
                             count_val += 1;
                             if count_val >= rank {
                                 return pivot_val;
@@ -149,13 +148,13 @@ impl<O: OrdinalType> Pivot<O> {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn search_up_down(
+    fn search_up_down<C>(
         &mut self,
         col: usize,
         row: usize,
         threshold: usize,
         rank: u16,
-        omnigram: &[PackedCoord],
+        omnigram: &[OmnigramItem<C>],
     ) -> u16 {
         self.find_rank(
             if self.count < rank {
@@ -197,18 +196,18 @@ trait OrdinalType:
     // Solves for the top left pixel in the ordinal image, placing the exact
     // cardinal solution in cardinal_output(0, 0), and the quantized pivot and count
     // values in *pivot and *count, respectively.
-    fn solve_first_pixel(
+    fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
-        omnigram: &[PackedCoord],
+        omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>);
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
-    fn incorporate_forwarded_solutions(
-        omnigram: &[PackedCoord],
+    fn incorporate_forwarded_solutions<C>(
+        omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
         col: usize,
@@ -246,11 +245,11 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel(
+    fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         _support: usize,
-        omnigram: &[PackedCoord],
+        omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>) {
@@ -296,8 +295,8 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solutions(
-        omnigram: &[PackedCoord],
+    fn incorporate_forwarded_solutions<C>(
+        omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
         col: usize,
@@ -319,7 +318,13 @@ impl OrdinalType for u8 {
         let target_y = radius.wrapping_add_signed(offset_y);
         let target_xy = PackedCoord::new(target_x, target_y);
 
-        for (i, &coords_xy) in omnigram.iter().enumerate().skip(piv.into()) {
+        for (
+            i,
+            &OmnigramItem {
+                coord: coords_xy, ..
+            },
+        ) in omnigram.iter().enumerate().skip(piv.into())
+        {
             if coords_xy == target_xy {
                 return (i as u16, solution);
             }
@@ -349,11 +354,11 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel(
+    fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         support: usize,
-        _omnigram: &[PackedCoord],
+        _omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>) {
@@ -388,8 +393,8 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solutions(
-        omnigram: &[PackedCoord],
+    fn incorporate_forwarded_solutions<C>(
+        omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
         col: usize,
@@ -409,7 +414,7 @@ impl OrdinalType for u16 {
             let end_piv = (piv + 63) & !63;
             *ct += omnigram[usize::from(piv)..usize::from(end_piv)]
                 .iter()
-                .filter(|&&cur| cur.value_in_range(col + radius, radius, threshold))
+                .filter(|&cur| cur.coord.value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         } else {
@@ -418,7 +423,7 @@ impl OrdinalType for u16 {
             *ct -= omnigram[usize::from(end_piv)..usize::from(piv)]
                 .iter()
                 .rev()
-                .filter(|&&cur| cur.value_in_range(col + radius, radius, threshold))
+                .filter(|&cur| cur.coord.value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         };
@@ -451,35 +456,37 @@ impl PackedCoord {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct OmnigramItem<C> {
+    pixel: C,
+    coord: PackedCoord,
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     cardinal_input: ReadViewGray<C>,
     mut ordinal_output: WriteViewGray<O>,
-    sorted_values: &mut [C],
-    sorted_coords: &mut [PackedCoord],
-) {
+) -> Vec<OmnigramItem<C>> {
     debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
-    let size = ordinal_output.len();
-    debug_assert!(sorted_values.len() >= size);
-    debug_assert_eq!(sorted_coords.len(), size);
 
     let mut tuples = cardinal_input
         .indexed_iter()
-        .map(|((row, col), &pixel)| (pixel, PackedCoord::new(col, row)))
+        .map(|((row, col), &pixel)| OmnigramItem {
+            pixel,
+            coord: PackedCoord::new(col, row),
+        })
         .collect::<Vec<_>>();
 
     tuples.sort_unstable();
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
-    for ((pixel, coord), sorted_value, sorted_coord, i) in
-        itertools::multizip((tuples, sorted_values, sorted_coords, 0..=u16::MAX))
-    {
-        let [col, row] = coord.xy();
-        *sorted_value = pixel;
-        *sorted_coord = coord;
+    for (item, i) in tuples.iter().zip(0..=u16::MAX) {
+        let [col, row] = item.coord.xy();
         ordinal_output[[row, col]] = O::cast_from_u16(i);
     }
+
+    tuples
 }
 
 // The threshold is used to determine inclusion in the circular window.
@@ -578,9 +585,8 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
     support: usize,
-    omnigram: &[PackedCoord],
+    omnigram: &[OmnigramItem<C>],
     inset: &[u8],
-    ordinal_to_cardinal_lut: &[C],
     cardinal_output: &mut [C],
 ) -> Vec<Pivot<O>> {
     let output_width = cardinal_output.len();
@@ -591,7 +597,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     let (ordinal_output, mut cur_pivot) =
         O::solve_first_pixel(ordinal_input, rank, support, omnigram, inset, radius);
 
-    cardinal_output[0] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+    cardinal_output[0] = omnigram[usize::from(ordinal_output)].pixel;
 
     let threshold = threshold_for_radius(radius);
 
@@ -612,7 +618,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
             let ordinal_output =
                 cur_pivot.search_up_down(col + radius, radius, threshold, rank, omnigram);
 
-            cardinal_output[col] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
+            cardinal_output[col] = omnigram[ordinal_output.cast_to_usize()].pixel;
 
             cur_pivot
         }))
@@ -625,8 +631,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
     percentile: f32,
     support: usize,
     inset: &[u8],
-    ordinal_to_cardinal_lut: &[C],
-    omnigram: &[PackedCoord],
+    omnigram: &[OmnigramItem<C>],
     first_row_offsets: bool,
     last_row_offsets: bool,
     offsets: &mut [PixelOffset],
@@ -686,7 +691,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
                     omnigram, radius, threshold, col, offset_x, offset_y, piv, &mut ct,
                 );
-                *cardinal_dst = ordinal_to_cardinal_lut[ordinal_solution.cast_to_usize()];
+                *cardinal_dst = omnigram[ordinal_solution.cast_to_usize()].pixel;
                 Pivot {
                     value: pivot_value,
                     count: ct,
@@ -700,7 +705,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             support,
             omnigram,
             inset,
-            ordinal_to_cardinal_lut,
             cardinal_output.row_mut(0).into_slice().unwrap(),
         )
     };
@@ -724,7 +728,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                     let ordinal_output =
                         pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
                     // Inverts the ordinal transform for this pixel and writes to output.
-                    cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
+                    cardinal_output[col] = omnigram[usize::from(ordinal_output)].pixel;
                 }
             };
         }
@@ -750,7 +754,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         {
             let ordv = pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
             // Inverts the ordinal transform for this pixel and writes to output.
-            let [x, y] = omnigram[usize::from(ordv)].xy();
+            let [x, y] = omnigram[usize::from(ordv)].coord.xy();
 
             let offset_x = x.cast_signed().wrapping_sub_unsigned(col + radius);
             let offset_y = y
@@ -809,7 +813,6 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
     let mut input_ordinal = Gray::<O>::zeros((in_tile_size_y, in_tile_size_x));
 
     // Lookup table for inverse ordinal transform.
-    let mut ordinal_to_cardinal_lut = vec![C::zero(); input_ordinal.len()];
     let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block.ncols()];
 
     // Steps down the column of tiles, processing them sequentially.
@@ -843,35 +846,14 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
             let mut input_ordinal_cropped =
                 input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
 
-            // The sorted_coords array can be thought of as an "omnigram"; any
-            // element of the binary histogram of any region of the ordinal image
-            // can be instantly extracted from it. Note that the span is padded by
-            // kHistPad on either end to allow slight overshoot by the vector
-            // inner loop which scans the array with a large stride. We allocate an
-            // extra 16 elements (32 bytes) to allow for SIMD alignment.
-            let tile_size = input_tile.ncols() * input_tile.nrows();
-            let mut sorted_coords = vec![PackedCoord(0); tile_size + 2 * HIST_PAD + 16];
-
-            // For the base pointer of the omnigram, we want to inset by kHistPad, but
-            // also align to a multiple of 32 bytes for optimal SIMD performance.
-            let mut omnigram = &mut sorted_coords[HIST_PAD..];
-            let base = omnigram.as_ptr().align_offset(32);
-            omnigram = &mut omnigram[base..][..tile_size];
-
-            ordinal_transform_simple(
-                input_tile,
-                input_ordinal_cropped.view_mut(),
-                &mut ordinal_to_cardinal_lut,
-                omnigram,
-            );
+            let omnigram = ordinal_transform_simple(input_tile, input_ordinal_cropped.view_mut());
 
             fast_isotropic_median_filter_ordinal::<O, C>(
                 input_ordinal_cropped.view(),
                 percentile,
                 support,
                 inset,
-                &ordinal_to_cardinal_lut,
-                omnigram,
+                &omnigram,
                 FEED_FORWARD && row > 0,
                 FEED_FORWARD && out_tile_size_y.wrapping_add_signed(row) < output_block_height,
                 &mut pixel_offsets,
