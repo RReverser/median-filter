@@ -475,10 +475,7 @@ fn find_rank<O: OrdinalType>(
         }
     }
 
-    #[expect(unreachable_code)]
-    {
-        unreachable!()
-    }
+    unreachable!()
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
