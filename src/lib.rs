@@ -438,18 +438,17 @@ fn find_rank<O: OrdinalType>(
 
     match direction {
         SearchDirection::Downward => {
-            while count_val >= rank {
-                for neg_ind in 1..=PIVOT_STEP {
-                    let i = pivot_val - neg_ind;
-                    if value_in_range(omnigram[usize::from(i)], col, row, threshold) {
+            for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
+                for cur in chunk.iter().rev() {
+                    pivot_val -= 1;
+                    if value_in_range(*cur, col, row, threshold) {
                         count_val -= 1;
                         if count_val < rank {
-                            return i;
+                            return pivot_val;
                         }
                     }
                 }
 
-                pivot_val -= PIVOT_STEP;
                 *pivot_ptr = Pivot {
                     value: O::cast_from_u16(pivot_val),
                     count: count_val,
@@ -457,18 +456,17 @@ fn find_rank<O: OrdinalType>(
             }
         }
         SearchDirection::Upward => {
-            while count_val < rank {
-                for ind in 0..PIVOT_STEP {
-                    let i = pivot_val.cast_to_u16() + ind;
-                    if value_in_range(omnigram[usize::from(i)], col, row, threshold) {
+            for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
+                for cur in chunk {
+                    if value_in_range(*cur, col, row, threshold) {
                         count_val += 1;
                         if count_val >= rank {
-                            return i;
+                            return pivot_val;
                         }
                     }
+                    pivot_val += 1;
                 }
 
-                pivot_val += PIVOT_STEP;
                 *pivot_ptr = Pivot {
                     value: O::cast_from_u16(pivot_val),
                     count: count_val,
@@ -477,7 +475,10 @@ fn find_rank<O: OrdinalType>(
         }
     }
 
-    panic!("End of FindRank() unexpectedly reached!");
+    #[expect(unreachable_code)]
+    {
+        unreachable!()
+    }
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
