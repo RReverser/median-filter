@@ -199,7 +199,6 @@ trait OrdinalType:
     fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        support: usize,
         omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
@@ -248,7 +247,6 @@ impl OrdinalType for u8 {
     fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        _support: usize,
         omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
@@ -357,7 +355,6 @@ impl OrdinalType for u16 {
     fn solve_first_pixel<C>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        support: usize,
         _omnigram: &[OmnigramItem<C>],
         inset: &[u8],
         radius: usize,
@@ -369,7 +366,6 @@ impl OrdinalType for u16 {
                 (inset_v..=(2 * radius - inset_v)).map(move |x| ordinal_input[[y, x]])
             })
             .collect::<Vec<_>>();
-        debug_assert_eq!(top_left_pixels.len(), support);
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
         // result for this output pixel.
@@ -584,7 +580,6 @@ fn transpose_first_rows<O: OrdinalType>(
 fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
-    support: usize,
     omnigram: &[OmnigramItem<C>],
     inset: &[u8],
     cardinal_output: &mut [C],
@@ -595,7 +590,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     let radius = (ordinal_input.ncols() - output_width) / 2;
 
     let (ordinal_output, mut cur_pivot) =
-        O::solve_first_pixel(ordinal_input, rank, support, omnigram, inset, radius);
+        O::solve_first_pixel(ordinal_input, rank, omnigram, inset, radius);
 
     cardinal_output[0] = omnigram[usize::from(ordinal_output)].pixel;
 
@@ -702,7 +697,6 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         solve_first_row(
             ordinal_input,
             rank,
-            support,
             omnigram,
             inset,
             cardinal_output.row_mut(0).into_slice().unwrap(),
