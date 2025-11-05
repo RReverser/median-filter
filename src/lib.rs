@@ -243,7 +243,7 @@ impl OrdinalType for u8 {
             if coords_xy == target_xy {
                 return (i as u16, solution);
             }
-            *ct -= u16::from(value_in_range(coords_xy, col + radius, radius, threshold));
+            *ct -= u16::from(coords_xy.value_in_range(col + radius, radius, threshold));
         }
 
         unreachable!()
@@ -329,7 +329,7 @@ impl OrdinalType for u16 {
             let end_piv = (piv + 63) & !63;
             *ct += omnigram[usize::from(piv)..usize::from(end_piv)]
                 .iter()
-                .filter(|&&cur| value_in_range(cur, col + radius, radius, threshold))
+                .filter(|&&cur| cur.value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         } else {
@@ -338,7 +338,7 @@ impl OrdinalType for u16 {
             *ct -= omnigram[usize::from(end_piv)..usize::from(piv)]
                 .iter()
                 .rev()
-                .filter(|&&cur| value_in_range(cur, col + radius, radius, threshold))
+                .filter(|&&cur| cur.value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         };
@@ -360,6 +360,14 @@ impl PackedCoord {
 
     fn xy(self) -> [usize; 2] {
         self.0.to_ne_bytes().map(usize::from)
+    }
+
+    #[expect(clippy::cast_possible_wrap)]
+    fn value_in_range(self, col: usize, row: usize, threshold: usize) -> bool {
+        let [x, y] = self.xy();
+        ((x as isize - col as isize).pow(2) as usize)
+            + ((y as isize - row as isize).pow(2) as usize)
+            <= threshold
     }
 }
 
@@ -411,13 +419,6 @@ fn threshold_for_radius(radius: usize) -> usize {
     }
 }
 
-#[expect(clippy::cast_possible_wrap)]
-fn value_in_range(v: PackedCoord, col: usize, row: usize, threshold: usize) -> bool {
-    let [x, y] = v.xy();
-    ((x as isize - col as isize).pow(2) as usize) + ((y as isize - row as isize).pow(2) as usize)
-        <= threshold
-}
-
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>, pivot: O) -> u16 {
     i.into_iter().filter(move |&p| *p < pivot).count() as u16
@@ -441,7 +442,7 @@ fn find_rank<O: OrdinalType>(
             for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
                 for cur in chunk.iter().rev() {
                     pivot_val -= 1;
-                    if value_in_range(*cur, col, row, threshold) {
+                    if cur.value_in_range(col, row, threshold) {
                         count_val -= 1;
                         if count_val < rank {
                             return pivot_val;
@@ -458,7 +459,7 @@ fn find_rank<O: OrdinalType>(
         SearchDirection::Upward => {
             for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
                 for cur in chunk {
-                    if value_in_range(*cur, col, row, threshold) {
+                    if cur.value_in_range(col, row, threshold) {
                         count_val += 1;
                         if count_val >= rank {
                             return pivot_val;
