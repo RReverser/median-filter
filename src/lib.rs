@@ -92,6 +92,86 @@ struct Pivot<O: OrdinalType> {
     count: u16,
 }
 
+impl<O: OrdinalType> Pivot<O> {
+    #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
+    fn find_rank(
+        &mut self,
+        direction: SearchDirection,
+        omnigram: &[PackedCoord],
+        col: usize,
+        row: usize,
+        threshold: usize,
+        rank: u16,
+    ) -> u16 {
+        let mut count_val = self.count;
+        let mut pivot_val = self.value.cast_to_u16();
+
+        match direction {
+            SearchDirection::Downward => {
+                for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
+                    for cur in chunk.iter().rev() {
+                        pivot_val -= 1;
+                        if cur.value_in_range(col, row, threshold) {
+                            count_val -= 1;
+                            if count_val < rank {
+                                return pivot_val;
+                            }
+                        }
+                    }
+
+                    *self = Pivot {
+                        value: O::cast_from_u16(pivot_val),
+                        count: count_val,
+                    };
+                }
+            }
+            SearchDirection::Upward => {
+                for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
+                    for cur in chunk {
+                        if cur.value_in_range(col, row, threshold) {
+                            count_val += 1;
+                            if count_val >= rank {
+                                return pivot_val;
+                            }
+                        }
+                        pivot_val += 1;
+                    }
+
+                    *self = Pivot {
+                        value: O::cast_from_u16(pivot_val),
+                        count: count_val,
+                    };
+                }
+            }
+        }
+
+        unreachable!()
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    fn search_up_down(
+        &mut self,
+        col: usize,
+        row: usize,
+        threshold: usize,
+        rank: u16,
+        omnigram: &[PackedCoord],
+    ) -> u16 {
+        self.find_rank(
+            if self.count < rank {
+                SearchDirection::Upward
+            } else {
+                SearchDirection::Downward
+            },
+            omnigram,
+            col,
+            row,
+            threshold,
+            rank,
+        )
+    }
+}
+
 trait OrdinalType:
     'static
     + PrimInt
@@ -210,7 +290,7 @@ impl OrdinalType for u8 {
         //         .unwrap()
         // });
 
-        let ordinal_output = search_up_down(radius, radius, threshold, rank, omnigram, &mut pivot);
+        let ordinal_output = pivot.search_up_down(radius, radius, threshold, rank, omnigram);
 
         (ordinal_output, pivot)
     }
@@ -424,85 +504,6 @@ fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>,
     i.into_iter().filter(move |&p| *p < pivot).count() as u16
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
-fn find_rank<O: OrdinalType>(
-    direction: SearchDirection,
-    omnigram: &[PackedCoord],
-    col: usize,
-    row: usize,
-    threshold: usize,
-    rank: u16,
-    pivot_ptr: &mut Pivot<O>,
-) -> u16 {
-    let mut count_val = pivot_ptr.count;
-    let mut pivot_val = pivot_ptr.value.cast_to_u16();
-
-    match direction {
-        SearchDirection::Downward => {
-            for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
-                for cur in chunk.iter().rev() {
-                    pivot_val -= 1;
-                    if cur.value_in_range(col, row, threshold) {
-                        count_val -= 1;
-                        if count_val < rank {
-                            return pivot_val;
-                        }
-                    }
-                }
-
-                *pivot_ptr = Pivot {
-                    value: O::cast_from_u16(pivot_val),
-                    count: count_val,
-                };
-            }
-        }
-        SearchDirection::Upward => {
-            for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
-                for cur in chunk {
-                    if cur.value_in_range(col, row, threshold) {
-                        count_val += 1;
-                        if count_val >= rank {
-                            return pivot_val;
-                        }
-                    }
-                    pivot_val += 1;
-                }
-
-                *pivot_ptr = Pivot {
-                    value: O::cast_from_u16(pivot_val),
-                    count: count_val,
-                };
-            }
-        }
-    }
-
-    unreachable!()
-}
-
-#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-fn search_up_down<O: OrdinalType>(
-    col: usize,
-    row: usize,
-    threshold: usize,
-    rank: u16,
-    omnigram: &[PackedCoord],
-    pivot_ptr: &mut Pivot<O>,
-) -> u16 {
-    find_rank(
-        if pivot_ptr.count < rank {
-            SearchDirection::Upward
-        } else {
-            SearchDirection::Downward
-        },
-        omnigram,
-        col,
-        row,
-        threshold,
-        rank,
-        pivot_ptr,
-    )
-}
-
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
 fn update_counts<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
@@ -608,14 +609,8 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
             cur_pivot.count +=
                 count_below_pivot(pixels_right.slice(s![col, 0..=2 * radius]), cur_pivot.value);
 
-            let ordinal_output = search_up_down(
-                col + radius,
-                radius,
-                threshold,
-                rank,
-                omnigram,
-                &mut cur_pivot,
-            );
+            let ordinal_output =
+                cur_pivot.search_up_down(col + radius, radius, threshold, rank, omnigram);
 
             cardinal_output[col] = ordinal_to_cardinal_lut[ordinal_output.cast_to_usize()];
 
@@ -726,14 +721,8 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             {
                 let mut cardinal_output = cardinal_output.row_mut(row);
                 for (col, pivot) in pivot.iter_mut().enumerate() {
-                    let ordinal_output = search_up_down(
-                        col + radius,
-                        row + radius,
-                        threshold,
-                        rank,
-                        omnigram,
-                        pivot,
-                    );
+                    let ordinal_output =
+                        pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
                     // Inverts the ordinal transform for this pixel and writes to output.
                     cardinal_output[col] = ordinal_to_cardinal_lut[usize::from(ordinal_output)];
                 }
@@ -759,7 +748,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
             .take(output_width)
             .zip(&mut pivot)
         {
-            let ordv = search_up_down(col + radius, row + radius, threshold, rank, omnigram, pivot);
+            let ordv = pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
             // Inverts the ordinal transform for this pixel and writes to output.
             let [x, y] = omnigram[usize::from(ordv)].xy();
 
