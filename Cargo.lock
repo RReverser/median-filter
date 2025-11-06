@@ -1888,6 +1888,7 @@ version = "0.10.11"
 dependencies = [
  "cfg-if",
  "ittapi",
+ "ittapi-sys",
  "linear-map",
  "nix",
  "thiserror 2.0.17",

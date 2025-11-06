@@ -108,15 +108,13 @@ impl<O: OrdinalType> Pivot<O> {
         let mut pivot_val = self.value.cast_to_u16();
 
         fn cmp(
-            mut x: [i16; PIVOT_STEP as usize],
-            mut y: [i16; PIVOT_STEP as usize],
+            coords: [PackedCoord; PIVOT_STEP as usize],
             col: usize,
             row: usize,
             threshold: usize,
         ) -> [i16; PIVOT_STEP as usize] {
             std::array::from_fn(|i| {
-                let x = x[i];
-                let y = y[i];
+                let [x, y] = coords[i].xy().map(i16::from);
 
                 let dx = x.wrapping_sub(col as i16);
                 let dy = y.wrapping_sub(row as i16);
@@ -129,16 +127,13 @@ impl<O: OrdinalType> Pivot<O> {
         match direction {
             SearchDirection::Downward => {
                 for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
-                    let mut x = [0i16; PIVOT_STEP as usize];
-                    let mut y = [0i16; PIVOT_STEP as usize];
+                    let mut coords = [PackedCoord::new(0, 0); PIVOT_STEP as usize];
 
-                    for (xp, yp, cur) in multizip((&mut x, &mut y, chunk.iter().rev())) {
-                        let [x, y] = cur.coord().xy();
-                        *xp = x.into();
-                        *yp = y.into();
+                    for (p, cur) in multizip((&mut coords, chunk.iter().rev())) {
+                        *p = cur.coord();
                     }
 
-                    for cmp in cmp(x, y, col, row, threshold) {
+                    for cmp in cmp(coords, col, row, threshold) {
                         pivot_val -= 1;
                         if cmp != 0 {
                             count_val -= 1;
@@ -156,16 +151,13 @@ impl<O: OrdinalType> Pivot<O> {
             }
             SearchDirection::Upward => {
                 for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
-                    let mut x = [0i16; PIVOT_STEP as usize];
-                    let mut y = [0i16; PIVOT_STEP as usize];
+                    let mut coords = [PackedCoord::new(0, 0); PIVOT_STEP as usize];
 
-                    for (xp, yp, cur) in multizip((&mut x, &mut y, chunk.iter())) {
-                        let [x, y] = cur.coord().xy();
-                        *xp = x.into();
-                        *yp = y.into();
+                    for (p, cur) in multizip((&mut coords, chunk.iter())) {
+                        *p = cur.coord();
                     }
 
-                    for cmp in cmp(x, y, col, row, threshold) {
+                    for cmp in cmp(coords, col, row, threshold) {
                         if cmp != 0 {
                             count_val += 1;
                             if count_val >= rank {
