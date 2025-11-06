@@ -597,7 +597,7 @@ fn transpose_first_rows<O: OrdinalType>(
     radius: usize,
     inset: &[u8],
 ) -> (Gray<O>, Gray<O>) {
-    let kernel_width_ceil = (2 * radius).next_multiple_of(16);
+    let kernel_width_ceil = (2 * radius + 16) & !15;
 
     let output_width = ordinal_input.ncols() - 2 * radius;
 
