@@ -35,6 +35,7 @@ use num_traits::PrimInt;
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
+use std::marker::PhantomData;
 use std::ops::{AddAssign, SubAssign};
 
 // The fast isotropic median filter is built on several techniques working
@@ -93,7 +94,7 @@ struct Pivot<O: OrdinalType> {
 
 impl<O: OrdinalType> Pivot<O> {
     #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
-    fn find_rank<C>(
+    fn find_rank<C: OrdinalType>(
         &mut self,
         direction: SearchDirection,
         omnigram: &[OmnigramItem<C>],
@@ -110,7 +111,7 @@ impl<O: OrdinalType> Pivot<O> {
                 for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
                     for cur in chunk.iter().rev() {
                         pivot_val -= 1;
-                        if cur.coord.value_in_range(col, row, threshold) {
+                        if cur.coord().value_in_range(col, row, threshold) {
                             count_val -= 1;
                             if count_val < rank {
                                 return pivot_val;
@@ -127,7 +128,7 @@ impl<O: OrdinalType> Pivot<O> {
             SearchDirection::Upward => {
                 for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
                     for cur in chunk {
-                        if cur.coord.value_in_range(col, row, threshold) {
+                        if cur.coord().value_in_range(col, row, threshold) {
                             count_val += 1;
                             if count_val >= rank {
                                 return pivot_val;
@@ -148,7 +149,7 @@ impl<O: OrdinalType> Pivot<O> {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn search_up_down<C>(
+    fn search_up_down<C: OrdinalType>(
         &mut self,
         col: usize,
         row: usize,
@@ -196,7 +197,7 @@ trait OrdinalType:
     // Solves for the top left pixel in the ordinal image, placing the exact
     // cardinal solution in cardinal_output(0, 0), and the quantized pivot and count
     // values in *pivot and *count, respectively.
-    fn solve_first_pixel<C>(
+    fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         omnigram: &[OmnigramItem<C>],
@@ -205,7 +206,7 @@ trait OrdinalType:
     ) -> (u16, Pivot<Self>);
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
-    fn incorporate_forwarded_solutions<C>(
+    fn incorporate_forwarded_solutions<C: OrdinalType>(
         omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
@@ -244,7 +245,7 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel<C>(
+    fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         omnigram: &[OmnigramItem<C>],
@@ -293,7 +294,7 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solutions<C>(
+    fn incorporate_forwarded_solutions<C: OrdinalType>(
         omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
@@ -316,17 +317,11 @@ impl OrdinalType for u8 {
         let target_y = radius.wrapping_add_signed(offset_y);
         let target_xy = PackedCoord::new(target_x, target_y);
 
-        for (
-            i,
-            &OmnigramItem {
-                coord: coords_xy, ..
-            },
-        ) in omnigram.iter().enumerate().skip(piv.into())
-        {
-            if coords_xy == target_xy {
+        for (i, &item) in omnigram.iter().enumerate().skip(piv.into()) {
+            if item.coord() == target_xy {
                 return (i as u16, solution);
             }
-            *ct -= u16::from(coords_xy.value_in_range(col + radius, radius, threshold));
+            *ct -= u16::from(item.coord().value_in_range(col + radius, radius, threshold));
         }
 
         unreachable!()
@@ -352,7 +347,7 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel<C>(
+    fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
         _omnigram: &[OmnigramItem<C>],
@@ -389,7 +384,7 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solutions<C>(
+    fn incorporate_forwarded_solutions<C: OrdinalType>(
         omnigram: &[OmnigramItem<C>],
         radius: usize,
         threshold: usize,
@@ -410,7 +405,7 @@ impl OrdinalType for u16 {
             let end_piv = (piv + 63) & !63;
             *ct += omnigram[usize::from(piv)..usize::from(end_piv)]
                 .iter()
-                .filter(|&cur| cur.coord.value_in_range(col + radius, radius, threshold))
+                .filter(|&cur| cur.coord().value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         } else {
@@ -419,7 +414,7 @@ impl OrdinalType for u16 {
             *ct -= omnigram[usize::from(end_piv)..usize::from(piv)]
                 .iter()
                 .rev()
-                .filter(|&cur| cur.coord.value_in_range(col + radius, radius, threshold))
+                .filter(|&cur| cur.coord().value_in_range(col + radius, radius, threshold))
                 .count() as u16;
             end_piv
         };
@@ -452,14 +447,37 @@ impl PackedCoord {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 struct OmnigramItem<C> {
-    pixel: C,
-    coord: PackedCoord,
+    data: u32,
+    // pixel: u16,
+    // coord: PackedCoord,
+    _marker: PhantomData<C>,
+}
+
+impl<C: OrdinalType> OmnigramItem<C> {
+    #[expect(clippy::cast_possible_truncation)]
+    fn new(pixel: C, coord: PackedCoord) -> Self {
+        let pixel_u32 = u32::from(pixel.cast_to_u16());
+        let coord_u32 = u32::from(coord.0);
+        Self {
+            data: (pixel_u32 << 16) | coord_u32,
+            _marker: PhantomData,
+        }
+    }
+
+    fn pixel(&self) -> C {
+        let pixel_u16 = (self.data >> 16) as u16;
+        C::cast_from_u16(pixel_u16)
+    }
+
+    fn coord(&self) -> PackedCoord {
+        PackedCoord((self.data & 0xFFFF) as u16)
+    }
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
+fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
     cardinal_input: ReadViewGray<C>,
     mut ordinal_output: WriteViewGray<O>,
 ) -> Vec<OmnigramItem<C>> {
@@ -467,10 +485,7 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
 
     let mut tuples = cardinal_input
         .indexed_iter()
-        .map(|((row, col), &pixel)| OmnigramItem {
-            pixel,
-            coord: PackedCoord::new(col, row),
-        })
+        .map(|((row, col), &pixel)| OmnigramItem::new(pixel, PackedCoord::new(col, row)))
         .collect::<Vec<_>>();
 
     tuples.sort_unstable();
@@ -478,7 +493,7 @@ fn ordinal_transform_simple<C: PrimInt + Ord, O: OrdinalType>(
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
     for (item, i) in tuples.iter().zip(0..=u16::MAX) {
-        let [col, row] = item.coord.xy();
+        let [col, row] = item.coord().xy();
         ordinal_output[[row, col]] = O::cast_from_u16(i);
     }
 
@@ -577,7 +592,7 @@ fn transpose_first_rows<O: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
+fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
     omnigram: &[OmnigramItem<C>],
@@ -592,7 +607,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
     let (ordinal_output, mut cur_pivot) =
         O::solve_first_pixel(ordinal_input, rank, omnigram, inset, radius);
 
-    cardinal_output[0] = omnigram[usize::from(ordinal_output)].pixel;
+    cardinal_output[0] = omnigram[usize::from(ordinal_output)].pixel();
 
     let threshold = threshold_for_radius(radius);
 
@@ -613,7 +628,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
             let ordinal_output =
                 cur_pivot.search_up_down(col + radius, radius, threshold, rank, omnigram);
 
-            cardinal_output[col] = omnigram[ordinal_output.cast_to_usize()].pixel;
+            cardinal_output[col] = omnigram[ordinal_output.cast_to_usize()].pixel();
 
             cur_pivot
         }))
@@ -621,7 +636,7 @@ fn solve_first_row<O: OrdinalType, C: PrimInt + Debug>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
+fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     percentile: f32,
     support: usize,
@@ -686,7 +701,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                 let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
                     omnigram, radius, threshold, col, offset_x, offset_y, piv, &mut ct,
                 );
-                *cardinal_dst = omnigram[ordinal_solution.cast_to_usize()].pixel;
+                *cardinal_dst = omnigram[ordinal_solution.cast_to_usize()].pixel();
                 Pivot {
                     value: pivot_value,
                     count: ct,
@@ -722,7 +737,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
                     let ordinal_output =
                         pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
                     // Inverts the ordinal transform for this pixel and writes to output.
-                    cardinal_output[col] = omnigram[usize::from(ordinal_output)].pixel;
+                    cardinal_output[col] = omnigram[usize::from(ordinal_output)].pixel();
                 }
             };
         }
@@ -748,7 +763,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
         {
             let ordv = pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
             // Inverts the ordinal transform for this pixel and writes to output.
-            let [x, y] = omnigram[usize::from(ordv)].coord.xy();
+            let [x, y] = omnigram[usize::from(ordv)].coord().xy();
 
             let offset_x = x.cast_signed().wrapping_sub_unsigned(col + radius);
             let offset_y = y
@@ -767,7 +782,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: PrimInt + Debug>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
+fn process_block<O: OrdinalType, C: OrdinalType>(
     input_block: ReadViewGray<C>,
     radius: usize,
     percentile: f32,
@@ -870,7 +885,7 @@ fn process_block<O: OrdinalType, C: PrimInt + Ord + Debug>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + Sync + Debug>(
+fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
     input: ReadViewGray<C>,
     percentile: f32,
     mut output: WriteViewGray<C>,
@@ -982,7 +997,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: PrimInt + Send + 
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
-fn fast_isotropic_median_filter_simple<C: PrimInt + Send + Sync + Debug>(
+fn fast_isotropic_median_filter_simple<C: OrdinalType>(
     input: ReadViewGray<C>,
     percentile: f32,
     output: WriteViewGray<C>,
