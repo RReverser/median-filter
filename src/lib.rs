@@ -107,48 +107,40 @@ impl<O: OrdinalType> Pivot<O> {
         let mut count_val = self.count;
         let mut pivot_val = self.value.cast_to_u16();
 
-        #[repr(align(64))]
-        struct Aligned<T>([T; 64]);
+        fn cmp(
+            mut x: [i16; PIVOT_STEP as usize],
+            mut y: [i16; PIVOT_STEP as usize],
+            col: usize,
+            row: usize,
+            threshold: usize,
+        ) -> [i16; PIVOT_STEP as usize] {
+            std::array::from_fn(|i| {
+                let x = x[i];
+                let y = y[i];
+
+                let dx = x.wrapping_sub(col as i16);
+                let dy = y.wrapping_sub(row as i16);
+                let dist_sq = dx.wrapping_pow(2).wrapping_add(dy.wrapping_pow(2));
+
+                -((dist_sq <= threshold as i16) as i16)
+            })
+        }
 
         match direction {
             SearchDirection::Downward => {
                 for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
-                    let mut x = Aligned([0; _]);
-                    let mut y = Aligned([0; _]);
+                    let mut x = [0i16; PIVOT_STEP as usize];
+                    let mut y = [0i16; PIVOT_STEP as usize];
 
-                    for (x, y, cur) in multizip((&mut x.0, &mut y.0, chunk.iter().rev())) {
-                        [*x, *y] = cur.coord().xy();
+                    for (xp, yp, cur) in multizip((&mut x, &mut y, chunk.iter().rev())) {
+                        let [x, y] = cur.coord().xy();
+                        *xp = x.into();
+                        *yp = y.into();
                     }
 
-                    for x in &mut x.0 {
-                        *x = x.wrapping_sub(col as u8);
-                    }
-
-                    for y in &mut y.0 {
-                        *y = y.wrapping_sub(row as u8);
-                    }
-
-                    let mut x = Aligned(x.0.map(|v| i16::from(v as i8)));
-                    for x in &mut x.0 {
-                        *x = x.wrapping_pow(2);
-                    }
-
-                    let mut y = Aligned(y.0.map(|v| i16::from(v as i8)));
-                    for y in &mut y.0 {
-                        *y = y.wrapping_pow(2);
-                    }
-
-                    for (x, y) in x.0.iter_mut().zip(&y.0) {
-                        *x = x.wrapping_add(*y);
-                    }
-
-                    for x in &mut x.0 {
-                        *x = i16::from(*x <= threshold as i16);
-                    }
-
-                    for &res in &x.0 {
+                    for cmp in cmp(x, y, col, row, threshold) {
                         pivot_val -= 1;
-                        if res != 0 {
+                        if cmp != 0 {
                             count_val -= 1;
                             if count_val < rank {
                                 return pivot_val;
@@ -164,41 +156,17 @@ impl<O: OrdinalType> Pivot<O> {
             }
             SearchDirection::Upward => {
                 for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
-                    let mut x = Aligned([0; _]);
-                    let mut y = Aligned([0; _]);
+                    let mut x = [0i16; PIVOT_STEP as usize];
+                    let mut y = [0i16; PIVOT_STEP as usize];
 
-                    for (x, y, cur) in multizip((&mut x.0, &mut y.0, chunk)) {
-                        [*x, *y] = cur.coord().xy();
+                    for (xp, yp, cur) in multizip((&mut x, &mut y, chunk.iter())) {
+                        let [x, y] = cur.coord().xy();
+                        *xp = x.into();
+                        *yp = y.into();
                     }
 
-                    for x in &mut x.0 {
-                        *x = x.wrapping_sub(col as u8);
-                    }
-
-                    for y in &mut y.0 {
-                        *y = y.wrapping_sub(row as u8);
-                    }
-
-                    let mut x = Aligned(x.0.map(|v| i16::from(v as i8)));
-                    for x in &mut x.0 {
-                        *x = x.wrapping_pow(2);
-                    }
-
-                    let mut y = Aligned(y.0.map(|v| i16::from(v as i8)));
-                    for y in &mut y.0 {
-                        *y = y.wrapping_pow(2);
-                    }
-
-                    for (x, y) in x.0.iter_mut().zip(&y.0) {
-                        *x = x.wrapping_add(*y);
-                    }
-
-                    for x in &mut x.0 {
-                        *x = i16::from(*x <= threshold as i16);
-                    }
-
-                    for &res in &x.0 {
-                        if res != 0 {
+                    for cmp in cmp(x, y, col, row, threshold) {
+                        if cmp != 0 {
                             count_val += 1;
                             if count_val >= rank {
                                 return pivot_val;
@@ -206,6 +174,7 @@ impl<O: OrdinalType> Pivot<O> {
                         }
                         pivot_val += 1;
                     }
+
                     *self = Pivot {
                         value: O::cast_from_u16(pivot_val),
                         count: count_val,
