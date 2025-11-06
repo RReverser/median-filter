@@ -142,9 +142,13 @@ impl<O: OrdinalType> Pivot<O> {
                         *x = x.wrapping_add(*y);
                     }
 
+                    for x in &mut x.0 {
+                        *x = i16::from(*x <= threshold as i16);
+                    }
+
                     for &res in &x.0 {
                         pivot_val -= 1;
-                        if res <= threshold as i16 {
+                        if res != 0 {
                             count_val -= 1;
                             if count_val < rank {
                                 return pivot_val;
@@ -189,8 +193,12 @@ impl<O: OrdinalType> Pivot<O> {
                         *x = x.wrapping_add(*y);
                     }
 
+                    for x in &mut x.0 {
+                        *x = i16::from(*x <= threshold as i16);
+                    }
+
                     for &res in &x.0 {
-                        if res <= threshold as i16 {
+                        if res != 0 {
                             count_val += 1;
                             if count_val >= rank {
                                 return pivot_val;
