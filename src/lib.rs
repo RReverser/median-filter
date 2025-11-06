@@ -98,7 +98,7 @@ impl<O: OrdinalType> Pivot<O> {
     fn find_rank<C: OrdinalType>(
         &mut self,
         direction: SearchDirection,
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         col: usize,
         row: usize,
         threshold: usize,
@@ -185,7 +185,7 @@ impl<O: OrdinalType> Pivot<O> {
         row: usize,
         threshold: usize,
         rank: u16,
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
     ) -> u16 {
         self.find_rank(
             if self.count < rank {
@@ -230,14 +230,14 @@ trait OrdinalType:
     fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>);
 
     // If solutions have been forwarded from previous tile, incorporates them per column.
     fn incorporate_forwarded_solutions<C: OrdinalType>(
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         radius: usize,
         threshold: usize,
         col: usize,
@@ -278,7 +278,7 @@ impl OrdinalType for u8 {
     fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>) {
@@ -325,7 +325,7 @@ impl OrdinalType for u8 {
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solutions<C: OrdinalType>(
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         radius: usize,
         threshold: usize,
         col: usize,
@@ -380,7 +380,7 @@ impl OrdinalType for u16 {
     fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
-        _omnigram: &[OmnigramItem<C>],
+        _omnigram: &Omnigram<C>,
         inset: &[u8],
         radius: usize,
     ) -> (u16, Pivot<Self>) {
@@ -415,7 +415,7 @@ impl OrdinalType for u16 {
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solutions<C: OrdinalType>(
-        omnigram: &[OmnigramItem<C>],
+        omnigram: &Omnigram<C>,
         radius: usize,
         threshold: usize,
         col: usize,
@@ -484,6 +484,8 @@ struct OmnigramItem<C> {
     // coord: PackedCoord,
     _marker: PhantomData<C>,
 }
+
+type Omnigram<C> = [OmnigramItem<C>];
 
 impl<C: OrdinalType> OmnigramItem<C> {
     #[expect(clippy::cast_possible_truncation)]
@@ -625,7 +627,7 @@ fn transpose_first_rows<O: OrdinalType>(
 fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
-    omnigram: &[OmnigramItem<C>],
+    omnigram: &Omnigram<C>,
     inset: &[u8],
     cardinal_output: &mut [C],
 ) -> Vec<Pivot<O>> {
@@ -671,7 +673,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
     percentile: f32,
     support: usize,
     inset: &[u8],
-    omnigram: &[OmnigramItem<C>],
+    omnigram: &Omnigram<C>,
     first_row_offsets: bool,
     last_row_offsets: bool,
     offsets: &mut [PixelOffset],
