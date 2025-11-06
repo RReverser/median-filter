@@ -432,7 +432,7 @@ impl OrdinalType for u16 {
         // Sets the pivot to an 64-element-aligned value.
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
-            let end_piv = (piv + 63) & !63;
+            let end_piv = piv.next_multiple_of(64);
             *ct += omnigram[usize::from(piv)..usize::from(end_piv)]
                 .iter()
                 .filter(|&cur| cur.coord().value_in_range(col + radius, radius, threshold))
@@ -595,7 +595,7 @@ fn transpose_first_rows<O: OrdinalType>(
     radius: usize,
     inset: &[u8],
 ) -> (Gray<O>, Gray<O>) {
-    let kernel_width_ceil = (2 * radius + 16) & !15;
+    let kernel_width_ceil = (2 * radius).next_multiple_of(16);
 
     let output_width = ordinal_input.ncols() - 2 * radius;
 
@@ -965,8 +965,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
     let in_tile_size_x = out_tile_size_x + 2 * radius;
 
     // Tile widths, padded to ensure alignment.
-    let out_tile_width =
-        (out_tile_size_x + (tile_width_alignment - 1)) & !(tile_width_alignment - 1);
+    let out_tile_width = out_tile_size_x.next_multiple_of(tile_width_alignment);
     let in_tile_width = out_tile_width + 2 * radius;
 
     // Loops through vertical blocks of tiles, rather than entire columns. (The
