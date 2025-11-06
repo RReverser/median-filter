@@ -27,6 +27,7 @@
 pub mod ffi;
 
 use image::{GenericImageView, ImageBuffer, Luma};
+use itertools::multizip;
 use ndarray::parallel::prelude::*;
 use ndarray::{
     Array2 as Gray, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
@@ -106,12 +107,44 @@ impl<O: OrdinalType> Pivot<O> {
         let mut count_val = self.count;
         let mut pivot_val = self.value.cast_to_u16();
 
+        #[repr(align(64))]
+        struct Aligned<T>([T; 64]);
+
         match direction {
             SearchDirection::Downward => {
                 for chunk in omnigram[..usize::from(pivot_val)].rchunks(PIVOT_STEP.into()) {
-                    for cur in chunk.iter().rev() {
+                    let mut x = Aligned([0; _]);
+                    let mut y = Aligned([0; _]);
+
+                    for (x, y, cur) in multizip((&mut x.0, &mut y.0, chunk.iter().rev())) {
+                        [*x, *y] = cur.coord().xy();
+                    }
+
+                    for x in &mut x.0 {
+                        *x = x.wrapping_sub(col as u8);
+                    }
+
+                    for y in &mut y.0 {
+                        *y = y.wrapping_sub(row as u8);
+                    }
+
+                    let mut x = Aligned(x.0.map(|v| i16::from(v as i8)));
+                    for x in &mut x.0 {
+                        *x = x.wrapping_pow(2);
+                    }
+
+                    let mut y = Aligned(y.0.map(|v| i16::from(v as i8)));
+                    for y in &mut y.0 {
+                        *y = y.wrapping_pow(2);
+                    }
+
+                    for (x, y) in x.0.iter_mut().zip(&y.0) {
+                        *x = x.wrapping_add(*y);
+                    }
+
+                    for &res in &x.0 {
                         pivot_val -= 1;
-                        if cur.coord().value_in_range(col, row, threshold) {
+                        if res <= threshold as i16 {
                             count_val -= 1;
                             if count_val < rank {
                                 return pivot_val;
@@ -127,8 +160,37 @@ impl<O: OrdinalType> Pivot<O> {
             }
             SearchDirection::Upward => {
                 for chunk in omnigram[usize::from(pivot_val)..].chunks(PIVOT_STEP.into()) {
-                    for cur in chunk {
-                        if cur.coord().value_in_range(col, row, threshold) {
+                    let mut x = Aligned([0; _]);
+                    let mut y = Aligned([0; _]);
+
+                    for (x, y, cur) in multizip((&mut x.0, &mut y.0, chunk)) {
+                        [*x, *y] = cur.coord().xy();
+                    }
+
+                    for x in &mut x.0 {
+                        *x = x.wrapping_sub(col as u8);
+                    }
+
+                    for y in &mut y.0 {
+                        *y = y.wrapping_sub(row as u8);
+                    }
+
+                    let mut x = Aligned(x.0.map(|v| i16::from(v as i8)));
+                    for x in &mut x.0 {
+                        *x = x.wrapping_pow(2);
+                    }
+
+                    let mut y = Aligned(y.0.map(|v| i16::from(v as i8)));
+                    for y in &mut y.0 {
+                        *y = y.wrapping_pow(2);
+                    }
+
+                    for (x, y) in x.0.iter_mut().zip(&y.0) {
+                        *x = x.wrapping_add(*y);
+                    }
+
+                    for &res in &x.0 {
+                        if res <= threshold as i16 {
                             count_val += 1;
                             if count_val >= rank {
                                 return pivot_val;
@@ -136,7 +198,6 @@ impl<O: OrdinalType> Pivot<O> {
                         }
                         pivot_val += 1;
                     }
-
                     *self = Pivot {
                         value: O::cast_from_u16(pivot_val),
                         count: count_val,
@@ -434,8 +495,8 @@ impl PackedCoord {
         Self(u16::from_ne_bytes([x, y]))
     }
 
-    fn xy(self) -> [usize; 2] {
-        self.0.to_ne_bytes().map(usize::from)
+    fn xy(self) -> [u8; 2] {
+        self.0.to_ne_bytes()
     }
 
     #[expect(clippy::cast_possible_wrap)]
@@ -466,12 +527,12 @@ impl<C: OrdinalType> OmnigramItem<C> {
         }
     }
 
-    fn pixel(&self) -> C {
+    fn pixel(self) -> C {
         let pixel_u16 = (self.data >> 16) as u16;
         C::cast_from_u16(pixel_u16)
     }
 
-    fn coord(&self) -> PackedCoord {
+    fn coord(self) -> PackedCoord {
         PackedCoord((self.data & 0xFFFF) as u16)
     }
 }
@@ -493,7 +554,7 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
     for (item, i) in tuples.iter().zip(0..=u16::MAX) {
-        let [col, row] = item.coord().xy();
+        let [col, row] = item.coord().xy().map(usize::from);
         ordinal_output[[row, col]] = O::cast_from_u16(i);
     }
 
@@ -572,7 +633,7 @@ fn transpose_first_rows<O: OrdinalType>(
     let mut pixels_left = Gray::<O>::zeros((output_width, kernel_width_ceil));
     let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
 
-    for (y, mut pixels_left, mut pixels_right) in itertools::multizip((
+    for (y, mut pixels_left, mut pixels_right) in multizip((
         0..=2 * radius,
         pixels_left.columns_mut(),
         pixels_right.columns_mut(),
@@ -765,16 +826,16 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
             // Inverts the ordinal transform for this pixel and writes to output.
             let [x, y] = omnigram[usize::from(ordv)].coord().xy();
 
-            let offset_x = x.cast_signed().wrapping_sub_unsigned(col + radius);
+            let offset_x = x.cast_signed().wrapping_sub_unsigned((col + radius) as u8);
             let offset_y = y
                 .cast_signed()
-                .wrapping_sub_unsigned(output_height - 1 + radius);
+                .wrapping_sub_unsigned((output_height - 1 + radius) as u8);
 
             #[expect(clippy::cast_possible_truncation)]
             {
                 *offset = PixelOffset {
-                    dx: offset_x as i8,
-                    dy: offset_y as i8,
+                    dx: offset_x,
+                    dy: offset_y,
                 };
             }
         }
