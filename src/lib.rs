@@ -531,7 +531,8 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
     let mut output =
         bytemuck::allocation::zeroed_slice_box(cardinal_input.len().div_ceil(PIVOT_STEP.into()));
 
-    let tuples: &mut [OmnigramItem<C>] = bytemuck::cast_slice_mut(&mut output);
+    let tuples: &mut [OmnigramItem<C>] =
+        &mut bytemuck::cast_slice_mut(&mut output)[..cardinal_input.len()];
 
     cardinal_input
         .indexed_iter()
