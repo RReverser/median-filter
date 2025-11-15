@@ -26,7 +26,7 @@ median-filter = { path = ".", features = ["test"] }
 imageproc = "0.25.0"
 proptest = { version = "1.8", features = ["attr-macro"] }
 criterion = "0.7.0"
-color-backtrace = {path="../color-backtrace/"}
+color-backtrace = "0.7.2"
 ctor = "0.6.0"
 tracing-profile = { version = "0.10.11", features = ["ittapi"] }
 tracing-subscriber = { version = "0.3.20", default-features = false }
@@ -42,6 +42,3 @@ codegen-units = 1
 
 [profile.test]
 opt-level = 2
-
-[patch.crates-io]
-tracing-profile = { path = "../tracing-profile" }

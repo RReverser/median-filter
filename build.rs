@@ -31,13 +31,22 @@ fn main() {
             .cpp(true)
             .std("c++17");
 
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if cfg!(target_arch = "x86_64") {
-            build.files([
-                "tests/cpp/fast_isotropic_median_filter_avx2.cc",
-                "tests/cpp/fast_isotropic_median_filter_avx512.cc",
-                "tests/cpp/ordinal_transform_avx2.cc",
-            ]);
-        } else if cfg!(target_arch = "aarch64") {
+            if std::is_x86_feature_detected!("avx512f") {
+                build.file("tests/cpp/fast_isotropic_median_filter_avx512.cc");
+            }
+
+            if std::is_x86_feature_detected!("avx2") {
+                build.files([
+                    "tests/cpp/fast_isotropic_median_filter_avx2.cc",
+                    "tests/cpp/ordinal_transform_avx2.cc",
+                ]);
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
             build.files([
                 "tests/cpp/fast_isotropic_median_filter_neon.cc",
                 "tests/cpp/ordinal_transform_neon.cc",
