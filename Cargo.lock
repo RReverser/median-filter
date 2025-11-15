@@ -763,6 +763,7 @@ dependencies = [
  "ord_by_key",
  "proptest",
  "rayon",
+ "soa-rs",
  "tracing",
  "tracing-subscriber",
  "voracious_radix_sort",
@@ -1520,6 +1521,22 @@ name = "smallvec"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+
+[[package]]
+name = "soa-rs"
+version = "0.8.1"
+dependencies = [
+ "soa-rs-derive",
+]
+
+[[package]]
+name = "soa-rs-derive"
+version = "0.8.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.109",
+]
 
 [[package]]
 name = "syn"

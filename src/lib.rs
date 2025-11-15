@@ -34,6 +34,7 @@ use ndarray::{
     Array2 as Gray, ArrayRef2, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
 use num_traits::PrimInt;
+use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
@@ -89,7 +90,7 @@ struct PixelOffset {
     dy: i8,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, Soars)]
 struct Pivot<O: OrdinalType> {
     value: O,
     count: u16,
@@ -115,17 +116,17 @@ pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
     0
 }
 
-impl<O: OrdinalType> Pivot<O> {
+impl<O: OrdinalType> PivotRefMut<'_, O> {
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     fn search_up_down<C: OrdinalType>(
-        &mut self,
+        self,
         col: usize,
         row: usize,
         threshold: usize,
         rank: u16,
         omnigram: &Omnigram<C>,
     ) -> u16 {
-        let mut count_val = self.count;
+        let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
         let direction = if count_val < rank {
             SearchDirection::Upward
@@ -147,10 +148,8 @@ impl<O: OrdinalType> Pivot<O> {
                     if cmp_count > count_val - rank {
                         // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
-                        *self = Pivot {
-                            value: O::cast_from_u16(pivot_val),
-                            count: count_val,
-                        };
+                        *self.value = O::cast_from_u16(pivot_val);
+                        *self.count = count_val;
 
                         return pivot_val
                             - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
@@ -169,10 +168,8 @@ impl<O: OrdinalType> Pivot<O> {
                     if cmp_count >= rank - count_val {
                         // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
-                        *self = Pivot {
-                            value: O::cast_from_u16(pivot_val),
-                            count: count_val,
-                        };
+                        *self.value = O::cast_from_u16(pivot_val);
+                        *self.count = count_val;
 
                         return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
                     }
@@ -306,7 +303,11 @@ impl OrdinalType for u8 {
         //         .unwrap()
         // });
 
-        let ordinal_output = pivot.search_up_down(radius, radius, threshold, rank, omnigram);
+        let ordinal_output = PivotRefMut {
+            value: &mut pivot.value,
+            count: &mut pivot.count,
+        }
+        .search_up_down(radius, radius, threshold, rank, omnigram);
 
         (ordinal_output, pivot)
     }
@@ -596,10 +597,13 @@ fn update_counts<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
     inset: &[u8],
-    pivot: &mut [Pivot<O>],
+    pivot: &mut Soa<Pivot<O>>,
 ) {
+    let pivot_len = pivot.len();
+    let pivot = pivot.slices_mut();
+
     for (ordinal_input_window, col) in ordinal_input
-        .axis_windows(Axis(1), pivot.len())
+        .axis_windows(Axis(1), pivot_len)
         .into_iter()
         .zip(0..=(2 * radius))
     {
@@ -610,10 +614,10 @@ fn update_counts<O: OrdinalType>(
 
         let [start, end] = [&start, &end].map(|row| row.as_slice().unwrap());
 
-        for (pivot, &start, &end) in izip!(&mut *pivot, start, end) {
-            pivot.count = pivot
-                .count
-                .wrapping_add_signed(i16::from(end < pivot.value) - i16::from(start < pivot.value));
+        // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
+        // Iterating over native slices works 15-18% better.
+        for (count, value, start, end) in izip!(&mut *pivot.count, &mut *pivot.value, start, end) {
+            *count = count.wrapping_add_signed(i16::from(end < value) - i16::from(start < value));
         }
     }
 }
@@ -674,7 +678,7 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     omnigram: &Omnigram<C>,
     inset: &[u8],
     cardinal_output: &mut [C],
-) -> Vec<Pivot<O>> {
+) -> Soa<Pivot<O>> {
     let output_width = cardinal_output.len();
     debug_assert!(output_width.is_multiple_of(O::BLOCK_SIZE));
 
@@ -703,8 +707,11 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
             cur_pivot.count +=
                 count_below_pivot(pixels_right.slice(s![col, 0..=2 * radius]), cur_pivot.value);
 
-            let ordinal_output =
-                cur_pivot.search_up_down(col + radius, radius, threshold, rank, omnigram);
+            let ordinal_output = PivotRefMut {
+                value: &mut cur_pivot.value,
+                count: &mut cur_pivot.count,
+            }
+            .search_up_down(col + radius, radius, threshold, rank, omnigram);
 
             cardinal_output[col] = omnigram_flat[ordinal_output.cast_to_usize()].pixel;
 
@@ -785,7 +792,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
                     count: ct,
                 }
             })
-            .collect::<Vec<_>>()
+            .collect::<Soa<_>>()
     } else {
         solve_first_row(
             ordinal_input,
