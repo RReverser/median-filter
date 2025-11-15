@@ -13,6 +13,8 @@ ndarray = { version = "0.17.1", features = ["rayon"] }
 itertools = "0.14.0"
 tracing = { version = "0.1.41", features = ["release_max_level_debug"] }
 wide = { version = "0.8.1", default-features = false }
+voracious_radix_sort = "1.2.0"
+ord_by_key = "0.1.3"
 
 [features]
 test = ["dep:cc", "dep:cmake"]

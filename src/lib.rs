@@ -38,6 +38,7 @@ use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
+use voracious_radix_sort::{RadixKey, Radixable};
 use wide::{i16x16, u8x32, u32x8};
 
 // The fast isotropic median filter is built on several techniques working
@@ -198,6 +199,8 @@ trait OrdinalType:
     + image::Primitive
     + Sync
     + Send
+    + RadixKey
+    + voracious_radix_sort::Dispatcher<OmnigramItem<Self>, Self>
 {
     const BLOCK_SIZE: usize;
 
@@ -462,11 +465,19 @@ impl PackedCoord {
     }
 }
 
-#[derive(Debug, Clone, Copy, Zeroable)]
+#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C, align(4))]
 struct OmnigramItem<C> {
     pixel: C,
     coord: PackedCoord,
+}
+
+impl<C: OrdinalType> Radixable<C> for OmnigramItem<C> {
+    type Key = C;
+
+    fn key(&self) -> Self::Key {
+        self.pixel
+    }
 }
 
 unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
@@ -546,7 +557,7 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
     // Note: stable sort here is important. Alternatively, we could use unstable
     // sort while comparing the whole OmnigramItem, so that the coord is the
     // tiebreaker, but that's actually significantly (~20%) slower.
-    tuples.sort_by_key(|item| item.pixel);
+    voracious_radix_sort::voracious_sort(tuples, 8);
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
