@@ -96,6 +96,7 @@ struct Pivot<O: OrdinalType> {
 
 impl<O: OrdinalType> Pivot<O> {
     #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
+    #[inline(never)]
     fn find_rank<C: OrdinalType>(
         &mut self,
         direction: SearchDirection,
@@ -115,39 +116,65 @@ impl<O: OrdinalType> Pivot<O> {
         match direction {
             SearchDirection::Downward => {
                 for chunk in lo.iter().rev() {
-                    for cmp in chunk.cmp(col, row, threshold).into_iter().rev() {
-                        pivot_val -= 1;
-                        count_val = count_val.wrapping_add_signed(cmp);
-                        if count_val < rank {
-                            return pivot_val;
+                    let cmp = chunk.cmp(col, row, threshold);
+
+                    let cmp_count = cmp.iter().sum::<i16>();
+
+                    if (-cmp_count).cast_unsigned() > count_val - rank {
+                        // The solution is in this chunk, store the aligned pivot and iterate through elements.
+
+                        *self = Pivot {
+                            value: O::cast_from_u16(pivot_val),
+                            count: count_val,
+                        };
+
+                        for cmp in cmp.into_iter().rev() {
+                            pivot_val -= 1;
+                            count_val = count_val.wrapping_add_signed(cmp);
+                            if count_val < rank {
+                                break;
+                            }
                         }
+
+                        break;
                     }
 
-                    *self = Pivot {
-                        value: O::cast_from_u16(pivot_val),
-                        count: count_val,
-                    };
+                    pivot_val -= PIVOT_STEP;
+                    count_val = count_val.wrapping_add_signed(cmp_count);
                 }
             }
             SearchDirection::Upward => {
                 for chunk in hi {
-                    for cmp in chunk.cmp(col, row, threshold) {
-                        count_val = count_val.wrapping_sub_signed(cmp);
-                        if count_val >= rank {
-                            return pivot_val;
+                    let cmp = chunk.cmp(col, row, threshold);
+
+                    let cmp_count = cmp.iter().sum::<i16>();
+
+                    if (-cmp_count).cast_unsigned() >= rank - count_val {
+                        // The solution is in this chunk, store the aligned pivot and iterate through elements.
+
+                        *self = Pivot {
+                            value: O::cast_from_u16(pivot_val),
+                            count: count_val,
+                        };
+
+                        for cmp in cmp {
+                            count_val = count_val.wrapping_sub_signed(cmp);
+                            if count_val >= rank {
+                                break;
+                            }
+                            pivot_val += 1;
                         }
-                        pivot_val += 1;
+
+                        break;
                     }
 
-                    *self = Pivot {
-                        value: O::cast_from_u16(pivot_val),
-                        count: count_val,
-                    };
+                    pivot_val += PIVOT_STEP;
+                    count_val = count_val.wrapping_sub_signed(cmp_count);
                 }
             }
         }
 
-        unreachable!()
+        pivot_val
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
