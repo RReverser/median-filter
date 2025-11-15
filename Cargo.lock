@@ -1545,6 +1545,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 [[package]]
 name = "soa-rs"
 version = "0.8.1"
+source = "git+https://github.com/RReverser/soa-rs?branch=generics#33f9b68e7578b593da7cec9eb28033dcea294534"
 dependencies = [
  "soa-rs-derive",
 ]
@@ -1552,6 +1553,7 @@ dependencies = [
 [[package]]
 name = "soa-rs-derive"
 version = "0.8.0"
+source = "git+https://github.com/RReverser/soa-rs?branch=generics#33f9b68e7578b593da7cec9eb28033dcea294534"
 dependencies = [
  "proc-macro2",
  "quote",
