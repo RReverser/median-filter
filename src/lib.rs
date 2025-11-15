@@ -28,7 +28,7 @@ pub mod ffi;
 
 use bytemuck::{Pod, TransparentWrapper, TransparentWrapperAlloc, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
-use itertools::multizip;
+use itertools::izip;
 use ndarray::parallel::prelude::*;
 use ndarray::{
     Array2 as Gray, ArrayRef2, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
@@ -642,11 +642,11 @@ fn transpose_first_rows<O: OrdinalType>(
     let mut pixels_left = Gray::<O>::zeros((output_width, kernel_width_ceil));
     let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
 
-    for (y, mut pixels_left, mut pixels_right) in multizip((
+    for (y, mut pixels_left, mut pixels_right) in izip!(
         0..=2 * radius,
         pixels_left.columns_mut(),
         pixels_right.columns_mut(),
-    )) {
+    ) {
         let dr = y.abs_diff(radius);
         let inset_v = usize::from(inset[dr]);
         let row_view = ordinal_input.row(y);
