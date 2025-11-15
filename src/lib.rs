@@ -400,7 +400,7 @@ impl OrdinalType for u16 {
                 value: pivot_val,
                 // Counts the number of pixels in the top left circular ROI that are below
                 // the 'rank'th value.
-                count: count_below_pivot(&*smaller, pivot_val),
+                count: smaller.iter().filter(move |&&p| p < pivot_val).count() as u16,
             },
         )
     }
@@ -581,11 +581,6 @@ fn threshold_for_radius(radius: usize) -> usize {
     } else {
         (radius as f32 + 0.5).powi(2) as usize
     }
-}
-
-#[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>, pivot: O) -> u16 {
-    i.into_iter().filter(move |&p| *p < pivot).count() as u16
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
