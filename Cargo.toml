@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bitvec = { version = "1.0", default-features = false }
 bytemuck = { version = "1.24.0", features = ["extern_crate_std", "latest_stable_rust"] }
 image = { version = "0.25.8", default-features = false, features = ["png", "rayon"] }
 rayon = "1.11.0"

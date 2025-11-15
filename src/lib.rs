@@ -26,7 +26,6 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
-use bitvec::BitArr;
 use bytemuck::{Pod, TransparentWrapper, TransparentWrapperAlloc, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::multizip;
@@ -96,22 +95,24 @@ struct Pivot<O: OrdinalType> {
     count: u16,
 }
 
+// TODO: use https://crates.io/crates/has_fast_pdep to skip on AMD.
 #[cfg(target_feature = "bmi2")]
-fn nth_bit_pos_pdep(mask: u64, n: u32) -> u32 {
-    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros()
+fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
+    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros() as u16
 }
 
+// TODO: replace with better polyfill, look at https://github.com/zwegner/zp7.
 #[cfg(not(target_feature = "bmi2"))]
-fn nth_bit_pos_pdep(mut mask: u64, n: u32) -> u32 {
+pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
     let mut count = n;
-    for i in 0..64 {
-        count -= mask & 1;
+    let mut i = 0;
+    loop {
+        count -= ((mask >> i) & 1) as u16;
         if count == 0 {
             return i;
         }
-        mask >>= 1;
+        i += 1;
     }
-    64 // Not found
 }
 
 impl<O: OrdinalType> Pivot<O> {
@@ -136,7 +137,7 @@ impl<O: OrdinalType> Pivot<O> {
         match direction {
             SearchDirection::Downward => {
                 for chunk in lo.iter().rev() {
-                    let mut cmp = chunk.cmp(col, row, threshold);
+                    let cmp = chunk.cmp(col, row, threshold);
 
                     let cmp_count = cmp.count_ones() as u16;
 
@@ -148,13 +149,8 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        cmp.data[0] = cmp.data[0].reverse_bits();
-
-                        count_val -= rank - 1;
-
-                        pivot_val -= nth_bit_pos_pdep(cmp.data[0], (count_val).into()) as u16 + 1;
-
-                        return pivot_val;
+                        return pivot_val
+                            - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
                     }
 
                     pivot_val -= PIVOT_STEP;
@@ -175,10 +171,7 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        pivot_val +=
-                            nth_bit_pos_pdep(cmp.data[0], (rank - count_val).into()) as u16;
-
-                        return pivot_val;
+                        return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
                     }
 
                     pivot_val += PIVOT_STEP;
@@ -363,16 +356,14 @@ impl OrdinalType for u8 {
         debug_assert!(piv.is_multiple_of(PIVOT_STEP));
 
         for block in &omnigram.0[usize::from(piv / PIVOT_STEP)..] {
-            for (item, in_range) in block
-                .0
-                .iter()
-                .zip(block.cmp(col + radius, radius, threshold))
-            {
+            let cmp = block.cmp(col + radius, radius, threshold);
+
+            for (i, item) in block.0.iter().enumerate() {
                 if item.coord() == target_xy {
                     return (piv, solution);
                 }
                 piv += 1;
-                *ct -= u16::from(in_range);
+                *ct -= ((cmp >> i) & 1) as u16;
             }
         }
 
@@ -454,16 +445,18 @@ impl OrdinalType for u16 {
         // Sets the pivot to an 64-element-aligned value.
         let in_range =
             omnigram.0[usize::from(piv / PIVOT_STEP)].cmp(col + radius, radius, threshold);
-        let (lo, hi) = in_range.split_at(usize::from(piv % PIVOT_STEP));
+        let hi_mask = u64::MAX << piv % PIVOT_STEP;
 
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to subtract the sum for SIMD-efficient counting.
+            let hi = in_range & hi_mask;
             *ct += hi.count_ones() as u16;
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to add the sum for SIMD-efficient counting.
+            let lo = in_range & !hi_mask;
             *ct -= lo.count_ones() as u16;
             piv & !63
         };
@@ -504,12 +497,7 @@ struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
 
 impl<C: OrdinalType> OmnigramItemBlock<C> {
-    fn cmp(
-        self,
-        col: usize,
-        row: usize,
-        threshold: usize,
-    ) -> BitArr!(for PIVOT_STEP as usize, in u64) {
+    fn cmp(self, col: usize, row: usize, threshold: usize) -> u64 {
         let arr = self.0.map(|item| item.coord());
 
         let arr = arr.map(|coord| {
@@ -532,11 +520,10 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
         let arr: [u8x32; 2] = bytemuck::must_cast(arr);
         let arr = arr.map(|vec| vec.to_bitmask());
 
-        let mut arr: u64 = bytemuck::must_cast(arr);
+        let arr: u64 = bytemuck::must_cast(arr);
         // SIMD has greater-than but not less-than, so we do greater-then in
         // the vector above and bulk-invert all bits here.
-        arr = !arr;
-        [arr].into()
+        !arr
     }
 }
 
