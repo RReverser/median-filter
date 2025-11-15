@@ -11,7 +11,7 @@ anyhow = "1.0"
 num-traits = "0.2.19"
 ndarray = { version = "0.17.1", features = ["rayon"] }
 itertools = "0.14.0"
-tracing = { version = "0.1.41", features = ["release_max_level_warn"] }
+tracing = { version = "0.1.41", features = ["release_max_level_debug"] }
 wide = { version = "0.8.1", default-features = false }
 
 [features]
