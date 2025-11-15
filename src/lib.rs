@@ -422,11 +422,13 @@ impl OrdinalType for u16 {
 
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
-            *ct += -hi.iter().sum::<i16>() as u16;
+            // Note: `in_range` is `-1` when in range, so we need to subtract the sum for SIMD-efficient counting.
+            *ct = ct.wrapping_sub_signed(hi.iter().sum::<i16>());
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64
-            *ct -= -lo.iter().rev().sum::<i16>() as u16;
+            // Note: `in_range` is `-1` when in range, so we need to add the sum for SIMD-efficient counting.
+            *ct = ct.wrapping_add_signed(lo.iter().sum::<i16>());
             piv & !63
         };
 
