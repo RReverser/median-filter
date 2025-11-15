@@ -670,7 +670,7 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     cardinal_output: &mut [C],
 ) -> Vec<Pivot<O>> {
     let output_width = cardinal_output.len();
-    debug_assert_eq!(output_width % O::BLOCK_SIZE, 0);
+    debug_assert!(output_width.is_multiple_of(O::BLOCK_SIZE));
 
     let radius = (ordinal_input.ncols() - output_width) / 2;
 
@@ -725,12 +725,9 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
 
     // Consistency checks.
     debug_assert_eq!(input_width - output_width, input_height - output_height);
-    debug_assert!(input_width > output_width);
-    debug_assert!(input_height > output_height);
-    debug_assert_eq!((input_width - output_width) % 2, 0);
-    debug_assert_eq!((input_height - output_height) % 2, 0);
-    debug_assert!(percentile >= 0.0);
-    debug_assert!(percentile <= 1.0);
+    debug_assert!((input_width - output_width).is_multiple_of(2));
+    debug_assert!((input_height - output_height).is_multiple_of(2));
+    debug_assert!((0.0..=1.0).contains(&percentile));
     debug_assert!(output_width <= MAX_OUTPUT_TILE_COLS);
 
     // Note: `rank` is 1-based. E.g. for a 3x3 kernel it will be in [1 .. 9].
@@ -792,6 +789,9 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
             cardinal_output.row_mut(0).into_slice().unwrap(),
         )
     };
+
+    debug_assert_eq!(pivot.len(), output_width);
+    debug_assert!(pivot.len().is_multiple_of(O::BLOCK_SIZE));
 
     {
         let _span = tracing::debug_span!("process_main_rows").entered();
@@ -974,11 +974,9 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
 
     // Consistency checks.
     debug_assert_eq!(input_width - output_width, input_height - output_height);
-    debug_assert!(input_width > output_width);
-    debug_assert_eq!((input_width - output_width) % 2, 0);
+    debug_assert!((input_width - output_width).is_multiple_of(2));
     debug_assert!(radius <= MAXIMUM_FILTER_RADIUS);
-    debug_assert!(percentile >= 0.0);
-    debug_assert!(percentile <= 1.0);
+    debug_assert!((0.0..=1.0).contains(&percentile));
 
     let mut inset_data = [0u8; MAXIMUM_FILTER_RADIUS + 1];
     let mut support = square_support;
