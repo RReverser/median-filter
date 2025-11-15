@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bitvec = "1.0"
+bitvec = { version = "1.0", default-features = false }
 bytemuck = { version = "1.24.0", features = ["extern_crate_std", "latest_stable_rust"] }
 image = { version = "0.25.8", default-features = false, features = ["png", "rayon"] }
 rayon = "1.11.0"
@@ -13,6 +13,7 @@ num-traits = "0.2.19"
 ndarray = { version = "0.17.1", features = ["rayon"] }
 itertools = "0.14.0"
 tracing = { version = "0.1.41", features = ["release_max_level_warn"] }
+wide = { version = "0.8.1", default-features = false }
 
 [features]
 test = ["dep:cc", "dep:cmake"]

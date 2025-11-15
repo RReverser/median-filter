@@ -26,6 +26,7 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
+use bitvec::BitArr;
 use bytemuck::{Pod, TransparentWrapper, TransparentWrapperAlloc, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::multizip;
@@ -39,6 +40,7 @@ use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::ops::{AddAssign, SubAssign};
+use wide::i16x16;
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -118,9 +120,9 @@ impl<O: OrdinalType> Pivot<O> {
                 for chunk in lo.iter().rev() {
                     let cmp = chunk.cmp(col, row, threshold);
 
-                    let cmp_count = cmp.iter().sum::<i16>();
+                    let cmp_count = cmp.count_ones() as u16;
 
-                    if (-cmp_count).cast_unsigned() > count_val - rank {
+                    if cmp_count > count_val - rank {
                         // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
                         *self = Pivot {
@@ -128,10 +130,10 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        for cmp in cmp.into_iter().rev() {
-                            pivot_val -= 1;
-                            count_val = count_val.wrapping_add_signed(cmp);
+                        for cmp in cmp.iter_ones().rev() {
+                            count_val -= 1;
                             if count_val < rank {
+                                pivot_val -= 64 - cmp as u16;
                                 break;
                             }
                         }
@@ -140,16 +142,16 @@ impl<O: OrdinalType> Pivot<O> {
                     }
 
                     pivot_val -= PIVOT_STEP;
-                    count_val = count_val.wrapping_add_signed(cmp_count);
+                    count_val -= cmp_count;
                 }
             }
             SearchDirection::Upward => {
                 for chunk in hi {
                     let cmp = chunk.cmp(col, row, threshold);
 
-                    let cmp_count = cmp.iter().sum::<i16>();
+                    let cmp_count = cmp.count_ones() as u16;
 
-                    if (-cmp_count).cast_unsigned() >= rank - count_val {
+                    if cmp_count >= rank - count_val {
                         // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
                         *self = Pivot {
@@ -157,19 +159,19 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        for cmp in cmp {
-                            count_val = count_val.wrapping_sub_signed(cmp);
+                        for cmp in cmp.iter_ones() {
+                            count_val += 1;
                             if count_val >= rank {
+                                pivot_val += cmp as u16;
                                 break;
                             }
-                            pivot_val += 1;
                         }
 
                         break;
                     }
 
                     pivot_val += PIVOT_STEP;
-                    count_val = count_val.wrapping_sub_signed(cmp_count);
+                    count_val += cmp_count;
                 }
             }
         }
@@ -359,7 +361,7 @@ impl OrdinalType for u8 {
                     return (piv, solution);
                 }
                 piv += 1;
-                *ct = ct.wrapping_add_signed(in_range);
+                *ct -= u16::from(in_range);
             }
         }
 
@@ -446,12 +448,12 @@ impl OrdinalType for u16 {
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to subtract the sum for SIMD-efficient counting.
-            *ct = ct.wrapping_sub_signed(hi.iter().sum::<i16>());
+            *ct += hi.count_ones() as u16;
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to add the sum for SIMD-efficient counting.
-            *ct = ct.wrapping_add_signed(lo.iter().sum::<i16>());
+            *ct -= lo.count_ones() as u16;
             piv & !63
         };
 
@@ -491,8 +493,13 @@ struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
 
 impl<C: OrdinalType> OmnigramItemBlock<C> {
-    fn cmp(self, col: usize, row: usize, threshold: usize) -> [i16; PIVOT_STEP as usize] {
-        std::array::from_fn(|i| {
+    fn cmp(
+        self,
+        col: usize,
+        row: usize,
+        threshold: usize,
+    ) -> BitArr!(for PIVOT_STEP as usize, in u64) {
+        let arr: [i16; PIVOT_STEP as usize] = std::array::from_fn(|i| {
             let [x, y] = self.0[i].coord().xy().map(i16::from);
 
             let dx = x.wrapping_sub(col as i16);
@@ -504,7 +511,15 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
             // If we just did i16::from(bool), then extra instruction would
             // be generated to convert -1 / 0xFFFF to 1.
             -((dist_sq <= threshold as i16) as i16)
-        })
+        });
+
+        // As far as I can tell, there's no autovectorization support for
+        // movemasks, so we'll have to do some manual SIMD here.
+
+        let arr: [i16x16; 4] = bytemuck::must_cast(arr);
+        let arr = arr.map(|vec| vec.to_bitmask() as u16);
+        let arr: [u64; 1] = bytemuck::must_cast(arr);
+        arr.into()
     }
 }
 
@@ -514,7 +529,7 @@ struct Omnigram<C>([OmnigramItemBlock<C>]);
 
 impl<C: Pod> Omnigram<C> {
     fn flat(&self) -> &[OmnigramItem<C>] {
-        bytemuck::cast_slice(&self.0)
+        bytemuck::must_cast_slice(&self.0)
     }
 }
 
@@ -550,7 +565,7 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
         bytemuck::allocation::zeroed_slice_box(cardinal_input.len().div_ceil(PIVOT_STEP.into()));
 
     let tuples: &mut [OmnigramItem<C>] =
-        &mut bytemuck::cast_slice_mut(&mut output)[..cardinal_input.len()];
+        &mut bytemuck::must_cast_slice_mut(&mut output)[..cardinal_input.len()];
 
     cardinal_input
         .indexed_iter()
