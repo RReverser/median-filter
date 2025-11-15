@@ -695,13 +695,20 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     // Walks across the row, updating pivot and count for each output pixel.
     std::iter::once(cur_pivot)
         .chain((1..output_width).map(|col| {
-            cur_pivot.count -= count_below_pivot(
-                pixels_left.slice(s![col - 1, 0..=2 * radius]),
-                cur_pivot.value,
-            );
+            let pixels_left = pixels_left.row(col - 1);
+            let pixels_right = pixels_right.row(col);
 
-            cur_pivot.count +=
-                count_below_pivot(pixels_right.slice(s![col, 0..=2 * radius]), cur_pivot.value);
+            let [pixels_left, pixels_right] =
+                [&pixels_left, &pixels_right].map(|row| row.as_slice().unwrap());
+
+            let count_diff =
+                std::iter::zip(pixels_left.iter().copied(), pixels_right.iter().copied())
+                    .map(|(left, right)| {
+                        i16::from(right < cur_pivot.value) - i16::from(left < cur_pivot.value)
+                    })
+                    .sum::<i16>();
+
+            cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
             let ordinal_output = PivotRefMut {
                 value: &mut cur_pivot.value,
