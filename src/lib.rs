@@ -116,19 +116,22 @@ pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
 }
 
 impl<O: OrdinalType> Pivot<O> {
-    #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
-    #[inline(never)]
-    fn find_rank<C: OrdinalType>(
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    fn search_up_down<C: OrdinalType>(
         &mut self,
-        direction: SearchDirection,
-        omnigram: &Omnigram<C>,
         col: usize,
         row: usize,
         threshold: usize,
         rank: u16,
+        omnigram: &Omnigram<C>,
     ) -> u16 {
         let mut count_val = self.count;
         let mut pivot_val = self.value.cast_to_u16();
+        let direction = if count_val < rank {
+            SearchDirection::Upward
+        } else {
+            SearchDirection::Downward
+        };
 
         debug_assert!(pivot_val.is_multiple_of(PIVOT_STEP));
 
@@ -181,29 +184,6 @@ impl<O: OrdinalType> Pivot<O> {
         }
 
         pivot_val
-    }
-
-    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn search_up_down<C: OrdinalType>(
-        &mut self,
-        col: usize,
-        row: usize,
-        threshold: usize,
-        rank: u16,
-        omnigram: &Omnigram<C>,
-    ) -> u16 {
-        self.find_rank(
-            if self.count < rank {
-                SearchDirection::Upward
-            } else {
-                SearchDirection::Downward
-            },
-            omnigram,
-            col,
-            row,
-            threshold,
-            rank,
-        )
     }
 }
 
