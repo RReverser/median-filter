@@ -518,12 +518,11 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
 
-        arr.reverse();
         let arr: [i16x16; 4] = bytemuck::cast(arr);
         let arr = arr.map(|vec| vec.to_bitmask() as i16);
 
         let mut arr: u64 = bytemuck::must_cast(arr);
-        arr = !arr.reverse_bits();
+        arr = !arr;
         [arr].into()
     }
 }
