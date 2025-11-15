@@ -117,11 +117,9 @@ impl<O: OrdinalType> Pivot<O> {
                 for chunk in lo.iter().rev() {
                     for cmp in chunk.cmp(col, row, threshold).into_iter().rev() {
                         pivot_val -= 1;
-                        if cmp != 0 {
-                            count_val -= 1;
-                            if count_val < rank {
-                                return pivot_val;
-                            }
+                        count_val = count_val.wrapping_add_signed(cmp);
+                        if count_val < rank {
+                            return pivot_val;
                         }
                     }
 
@@ -134,11 +132,9 @@ impl<O: OrdinalType> Pivot<O> {
             SearchDirection::Upward => {
                 for chunk in hi {
                     for cmp in chunk.cmp(col, row, threshold) {
-                        if cmp != 0 {
-                            count_val += 1;
-                            if count_val >= rank {
-                                return pivot_val;
-                            }
+                        count_val = count_val.wrapping_sub_signed(cmp);
+                        if count_val >= rank {
+                            return pivot_val;
                         }
                         pivot_val += 1;
                     }
