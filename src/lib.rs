@@ -359,7 +359,7 @@ impl OrdinalType for u8 {
                     return (piv, solution);
                 }
                 piv += 1;
-                *ct = ct.wrapping_sub_signed(in_range & 1);
+                *ct = ct.wrapping_add_signed(in_range);
             }
         }
 
