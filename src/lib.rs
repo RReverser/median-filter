@@ -588,8 +588,9 @@ fn update_counts<O: OrdinalType>(
         let end = ordinal_input.row(2 * radius + 1 - inset_val);
 
         for (ind, pivot) in pivot.iter_mut().enumerate() {
-            pivot.count -= u16::from(start[col + ind] < pivot.value);
-            pivot.count += u16::from(end[col + ind] < pivot.value);
+            pivot.count = pivot.count.wrapping_add_signed(
+                i16::from(end[col + ind] < pivot.value) - i16::from(start[col + ind] < pivot.value),
+            );
         }
     }
 }
