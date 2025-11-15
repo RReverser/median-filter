@@ -40,7 +40,7 @@ use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::ops::{AddAssign, SubAssign};
-use wide::i16x16;
+use wide::u8x32;
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -501,7 +501,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     ) -> BitArr!(for PIVOT_STEP as usize, in u64) {
         let arr = self.0.map(|item| item.coord());
 
-        let mut arr = arr.map(|coord| {
+        let arr = arr.map(|coord| {
             let [x, y] = coord.xy().map(i16::from);
 
             let dx = x.wrapping_sub(col as i16);
@@ -512,16 +512,18 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
             // comparison which produces -1 for true and 0 for false.
             // If we just did i16::from(bool), then extra instruction would
             // be generated to convert -1 / 0xFFFF to 1.
-            -((dist_sq > threshold as i16) as i16)
+            -i8::from(dist_sq > threshold as i16)
         });
 
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
 
-        let arr: [i16x16; 4] = bytemuck::cast(arr);
-        let arr = arr.map(|vec| vec.to_bitmask() as i16);
+        let arr: [u8x32; 2] = bytemuck::must_cast(arr);
+        let arr = arr.map(|vec| vec.to_bitmask());
 
         let mut arr: u64 = bytemuck::must_cast(arr);
+        // SIMD has greater-than but not less-than, so we do greater-then in
+        // the vector above and bulk-invert all bits here.
         arr = !arr;
         [arr].into()
     }
