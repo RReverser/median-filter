@@ -37,6 +37,8 @@ fn random_img<T: Primitive + Debug>(max_size: u32) -> impl Strategy<Value = Prin
 
 #[ctor::ctor]
 fn init() {
+    tracing_subscriber::fmt::init();
+
     BacktracePrinter::default()
         .add_frame_filter(Box::new(|frames| {
             // only preserve my own frames
