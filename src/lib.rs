@@ -97,6 +97,7 @@ struct Pivot<O: OrdinalType> {
 
 // TODO: use https://crates.io/crates/has_fast_pdep to skip on AMD.
 #[cfg(target_feature = "bmi2")]
+#[inline(always)]
 fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
     unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros() as u16
 }
@@ -449,10 +450,12 @@ impl OrdinalType for u16 {
 struct PackedCoord(u16);
 
 impl PackedCoord {
+    #[inline(always)]
     fn new(x: usize, y: usize) -> Self {
-        let x = u8::try_from(x).expect("x out of range");
-        let y = u8::try_from(y).expect("y out of range");
-        Self(u16::from_ne_bytes([x, y]))
+        Self(u16::from_ne_bytes([x, y].map(|v| {
+            debug_assert!(u8::try_from(v).is_ok(), "coordinate out of range");
+            v as u8
+        })))
     }
 
     fn xy(self) -> [u8; 2] {
