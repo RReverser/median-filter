@@ -499,8 +499,10 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
         row: usize,
         threshold: usize,
     ) -> BitArr!(for PIVOT_STEP as usize, in u64) {
-        let arr: [i16; PIVOT_STEP as usize] = std::array::from_fn(|i| {
-            let [x, y] = self.0[i].coord().xy().map(i16::from);
+        let arr = self.0.map(|item| item.coord());
+
+        let mut arr = arr.map(|coord| {
+            let [x, y] = coord.xy().map(i16::from);
 
             let dx = x.wrapping_sub(col as i16);
             let dy = y.wrapping_sub(row as i16);
@@ -510,16 +512,19 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
             // comparison which produces -1 for true and 0 for false.
             // If we just did i16::from(bool), then extra instruction would
             // be generated to convert -1 / 0xFFFF to 1.
-            -((dist_sq <= threshold as i16) as i16)
+            -((dist_sq > threshold as i16) as i16)
         });
 
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
 
-        let arr: [i16x16; 4] = bytemuck::must_cast(arr);
-        let arr = arr.map(|vec| vec.to_bitmask() as u16);
-        let arr: [u64; 1] = bytemuck::must_cast(arr);
-        arr.into()
+        arr.reverse();
+        let arr: [i16x16; 4] = bytemuck::cast(arr);
+        let arr = arr.map(|vec| vec.to_bitmask() as i16);
+
+        let mut arr: u64 = bytemuck::must_cast(arr);
+        arr = !arr.reverse_bits();
+        [arr].into()
     }
 }
 
