@@ -37,9 +37,8 @@ use num_traits::PrimInt;
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
-use std::marker::PhantomData;
 use std::ops::{AddAssign, SubAssign};
-use wide::{i16x16, i32x8, i64x8, u8x32, u32x8, u64x8};
+use wide::{i16x16, u8x32, u32x8};
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -339,7 +338,7 @@ impl OrdinalType for u8 {
             let cmp = block.cmp(col + radius, radius, threshold);
 
             for (i, item) in block.0.iter().enumerate() {
-                if item.coord() == target_xy {
+                if item.coord == target_xy {
                     return (piv, solution);
                 }
                 piv += 1;
@@ -445,7 +444,7 @@ impl OrdinalType for u16 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Zeroable)]
 #[repr(transparent)]
 struct PackedCoord(u16);
 
@@ -463,25 +462,25 @@ impl PackedCoord {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy, Zeroable, Pod)]
-#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Zeroable)]
+#[repr(C, align(4))]
 struct OmnigramItem<C> {
-    data: u32,
-    // pixel: u16,
-    // coord: PackedCoord,
-    _marker: PhantomData<C>,
+    pixel: C,
+    coord: PackedCoord,
 }
+
+unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
 
 #[derive(Clone, Copy, Zeroable)]
 #[repr(C, align(256))]
 struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 
-unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
+unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
 
 impl<C: OrdinalType> OmnigramItemBlock<C> {
     #[inline(always)]
     fn cmp(self, col: usize, row: usize, threshold: usize) -> u64 {
-        let arr = self.0.map(|item| item.coord().xy().map(i16::from));
+        let arr = self.0.map(|item| item.coord.xy().map(i16::from));
         let arr: [i16x16; (PIVOT_STEP as usize * 2) / 16] = bytemuck::must_cast(arr);
 
         let center = u32x8::splat((row as u32) << 16 | (col as u32));
@@ -516,30 +515,9 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 #[repr(transparent)]
 struct Omnigram<C>([OmnigramItemBlock<C>]);
 
-impl<C: Pod> Omnigram<C> {
+impl<C: OrdinalType> Omnigram<C> {
     fn flat(&self) -> &[OmnigramItem<C>] {
         bytemuck::must_cast_slice(&self.0)
-    }
-}
-
-impl<C: OrdinalType> OmnigramItem<C> {
-    #[expect(clippy::cast_possible_truncation)]
-    fn new(pixel: C, coord: PackedCoord) -> Self {
-        let pixel_u32 = u32::from(pixel.cast_to_u16());
-        let coord_u32 = u32::from(coord.0);
-        Self {
-            data: (pixel_u32 << 16) | coord_u32,
-            _marker: PhantomData,
-        }
-    }
-
-    fn pixel(self) -> C {
-        let pixel_u16 = (self.data >> 16) as u16;
-        C::cast_from_u16(pixel_u16)
-    }
-
-    fn coord(self) -> PackedCoord {
-        PackedCoord((self.data & 0xFFFF) as u16)
     }
 }
 
@@ -558,19 +536,22 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
 
     cardinal_input
         .indexed_iter()
-        .map(|((row, col), &pixel)| OmnigramItem::new(pixel, PackedCoord::new(col, row)))
+        .map(|((row, col), &pixel)| OmnigramItem {
+            pixel,
+            coord: PackedCoord::new(col, row),
+        })
         .zip(&mut *tuples)
         .for_each(|(src, dst)| *dst = src);
 
     // Note: stable sort here is important. Alternatively, we could use unstable
     // sort while comparing the whole OmnigramItem, so that the coord is the
     // tiebreaker, but that's actually significantly (~20%) slower.
-    tuples.sort_by_key(|item| item.pixel());
+    tuples.sort_by_key(|item| item.pixel);
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
     for (item, i) in tuples.iter().zip(0..=u16::MAX) {
-        let [col, row] = item.coord().xy().map(usize::from);
+        let [col, row] = item.coord.xy().map(usize::from);
         ordinal_output[[row, col]] = O::cast_from_u16(i);
     }
 
@@ -687,7 +668,7 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
 
     let omnigram_flat = omnigram.flat();
 
-    cardinal_output[0] = omnigram_flat[usize::from(ordinal_output)].pixel();
+    cardinal_output[0] = omnigram_flat[usize::from(ordinal_output)].pixel;
 
     let threshold = threshold_for_radius(radius);
 
@@ -708,7 +689,7 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
             let ordinal_output =
                 cur_pivot.search_up_down(col + radius, radius, threshold, rank, omnigram);
 
-            cardinal_output[col] = omnigram_flat[ordinal_output.cast_to_usize()].pixel();
+            cardinal_output[col] = omnigram_flat[ordinal_output.cast_to_usize()].pixel;
 
             cur_pivot
         }))
@@ -784,7 +765,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
                 let (ordinal_solution, pivot_value) = O::incorporate_forwarded_solutions(
                     omnigram, radius, threshold, col, offset_x, offset_y, piv, &mut ct,
                 );
-                *cardinal_dst = omnigram_flat[ordinal_solution.cast_to_usize()].pixel();
+                *cardinal_dst = omnigram_flat[ordinal_solution.cast_to_usize()].pixel;
                 Pivot {
                     value: pivot_value,
                     count: ct,
@@ -820,7 +801,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
                     let ordinal_output =
                         pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
                     // Inverts the ordinal transform for this pixel and writes to output.
-                    cardinal_output[col] = omnigram_flat[usize::from(ordinal_output)].pixel();
+                    cardinal_output[col] = omnigram_flat[usize::from(ordinal_output)].pixel;
                 }
             };
         }
@@ -846,7 +827,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
         {
             let ordv = pivot.search_up_down(col + radius, row + radius, threshold, rank, omnigram);
             // Inverts the ordinal transform for this pixel and writes to output.
-            let [x, y] = omnigram_flat[usize::from(ordv)].coord().xy();
+            let [x, y] = omnigram_flat[usize::from(ordv)].coord.xy();
 
             let offset_x = x.cast_signed().wrapping_sub_unsigned((col + radius) as u8);
             let offset_y = y
