@@ -39,7 +39,7 @@ use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::ops::{AddAssign, SubAssign};
-use wide::u8x32;
+use wide::{i16x16, i32x8, i64x8, u8x32, u32x8, u64x8};
 
 // The fast isotropic median filter is built on several techniques working
 // together. First, tiles of the input 16-bit image are reversibly transformed
@@ -481,32 +481,34 @@ unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
 impl<C: OrdinalType> OmnigramItemBlock<C> {
     #[inline(never)]
     fn cmp(self, col: usize, row: usize, threshold: usize) -> u64 {
-        let arr = self.0.map(|item| item.coord());
+        let arr = self.0.map(|item| item.coord().xy().map(i16::from));
+        let arr: [i16x16; (PIVOT_STEP as usize * 2) / 16] = bytemuck::must_cast(arr);
 
-        let arr = arr.map(|coord| {
-            let [x, y] = coord.xy().map(i16::from);
+        let center = u32x8::splat((row as u32) << 16 | (col as u32));
+        let center: i16x16 = bytemuck::must_cast(center);
 
-            let dx = x.wrapping_sub(col as i16);
-            let dy = y.wrapping_sub(row as i16);
-            let dist_sq = dx.wrapping_pow(2).wrapping_add(dy.wrapping_pow(2));
+        let diffs = arr.map(|vec| vec - center);
+        let dist_sqs = diffs.map(|vec| vec.dot(vec));
+        let dist_sqs: [i32; PIVOT_STEP as usize] = bytemuck::must_cast(dist_sqs);
 
+        let cmp = dist_sqs.map(|dist_sq| {
             // This weird-looking pattern is to trigger autovectorized simd
             // comparison which produces -1 for true and 0 for false.
             // If we just did i16::from(bool), then extra instruction would
             // be generated to convert -1 / 0xFFFF to 1.
-            -i8::from(dist_sq > threshold as i16)
+            -i8::from(dist_sq > threshold as i32)
         });
 
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
 
-        let arr: [u8x32; 2] = bytemuck::must_cast(arr);
-        let arr = arr.map(|vec| vec.to_bitmask());
+        let cmp: [u8x32; PIVOT_STEP as usize / 32] = bytemuck::must_cast(cmp);
+        let bitmask = cmp.map(|cmp| cmp.to_bitmask());
+        let bitmask: u64 = bytemuck::must_cast(bitmask);
 
-        let arr: u64 = bytemuck::must_cast(arr);
         // SIMD has greater-than but not less-than, so we do greater-then in
         // the vector above and bulk-invert all bits here.
-        !arr
+        !bitmask
     }
 }
 
