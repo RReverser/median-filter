@@ -1,6 +1,10 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use median_filter::{ffi, median_filter};
+use mimalloc::MiMalloc;
 use std::hint::black_box;
+
+#[global_allocator]
+static ALLOC: MiMalloc = MiMalloc;
 
 fn bench_median(c: &mut Criterion) {
     // Load fixed example image from repository
