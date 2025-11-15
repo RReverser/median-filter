@@ -598,12 +598,15 @@ fn update_counts<O: OrdinalType>(
     inset: &[u8],
     pivot: &mut [Pivot<O>],
 ) {
-    for col in 0..=(2 * radius) {
+    for (ordinal_input_window, col) in ordinal_input
+        .axis_windows(Axis(1), pivot.len())
+        .into_iter()
+        .zip(0..=(2 * radius))
+    {
         let inset_val = usize::from(inset[col.abs_diff(radius)]);
 
-        let ordinal_input = ordinal_input.slice_axis_move(Axis(1), (col..).into());
-        let start = ordinal_input.row(inset_val);
-        let end = ordinal_input.row(2 * radius + 1 - inset_val);
+        let start = ordinal_input_window.row(inset_val);
+        let end = ordinal_input_window.row(2 * radius + 1 - inset_val);
 
         let [start, end] = [&start, &end].map(|row| row.as_slice().unwrap());
 
