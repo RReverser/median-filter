@@ -110,29 +110,12 @@ impl<O: OrdinalType> Pivot<O> {
 
         debug_assert!(pivot_val.is_multiple_of(PIVOT_STEP));
 
-        fn cmp<C: OrdinalType>(
-            block: &OmnigramItemBlock<C>,
-            col: usize,
-            row: usize,
-            threshold: usize,
-        ) -> [i16; PIVOT_STEP as usize] {
-            std::array::from_fn(|i| {
-                let [x, y] = block.0[i].coord().xy().map(i16::from);
-
-                let dx = x.wrapping_sub(col as i16);
-                let dy = y.wrapping_sub(row as i16);
-                let dist_sq = dx.wrapping_pow(2).wrapping_add(dy.wrapping_pow(2));
-
-                -((dist_sq <= threshold as i16) as i16)
-            })
-        }
-
         let (lo, hi) = omnigram.0.split_at(usize::from(pivot_val / PIVOT_STEP));
 
         match direction {
             SearchDirection::Downward => {
                 for chunk in lo.iter().rev() {
-                    for cmp in cmp(chunk, col, row, threshold).into_iter().rev() {
+                    for cmp in chunk.cmp(col, row, threshold).into_iter().rev() {
                         pivot_val -= 1;
                         if cmp != 0 {
                             count_val -= 1;
@@ -150,7 +133,7 @@ impl<O: OrdinalType> Pivot<O> {
             }
             SearchDirection::Upward => {
                 for chunk in hi {
-                    for cmp in cmp(chunk, col, row, threshold) {
+                    for cmp in chunk.cmp(col, row, threshold) {
                         if cmp != 0 {
                             count_val += 1;
                             if count_val >= rank {
@@ -329,7 +312,7 @@ impl OrdinalType for u8 {
         ct: &mut u16,
     ) -> (/* solution */ u16, /* pivot */ Self) {
         let solution = piv;
-        let piv = piv.cast_to_u16();
+        let mut piv = piv.cast_to_u16();
 
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
@@ -343,11 +326,18 @@ impl OrdinalType for u8 {
 
         debug_assert!(piv.is_multiple_of(PIVOT_STEP));
 
-        for (i, &item) in omnigram.flat().iter().enumerate().skip(piv.into()) {
-            if item.coord() == target_xy {
-                return (i as u16, solution);
+        for block in &omnigram.0[usize::from(piv / PIVOT_STEP)..] {
+            for (item, in_range) in block
+                .0
+                .iter()
+                .zip(block.cmp(col + radius, radius, threshold))
+            {
+                if item.coord() == target_xy {
+                    return (piv, solution);
+                }
+                piv += 1;
+                *ct = ct.wrapping_sub_signed(in_range & 1);
             }
-            *ct -= u16::from(item.coord().value_in_range(col + radius, radius, threshold));
         }
 
         unreachable!()
@@ -426,24 +416,17 @@ impl OrdinalType for u16 {
         let solution = piv;
 
         // Sets the pivot to an 64-element-aligned value.
-        let (lo, hi) = omnigram.0[usize::from(piv / PIVOT_STEP)]
-            .0
-            .split_at(usize::from(piv % PIVOT_STEP));
+        let in_range =
+            omnigram.0[usize::from(piv / PIVOT_STEP)].cmp(col + radius, radius, threshold);
+        let (lo, hi) = in_range.split_at(usize::from(piv % PIVOT_STEP));
 
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
-            *ct += hi
-                .iter()
-                .filter(|&cur| cur.coord().value_in_range(col + radius, radius, threshold))
-                .count() as u16;
+            *ct += hi.iter().filter(|&&in_range| in_range != 0).count() as u16;
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64
-            *ct -= lo
-                .iter()
-                .rev()
-                .filter(|&cur| cur.coord().value_in_range(col + radius, radius, threshold))
-                .count() as u16;
+            *ct -= lo.iter().rev().filter(|&&in_range| in_range != 0).count() as u16;
             piv & !63
         };
 
@@ -465,14 +448,6 @@ impl PackedCoord {
     fn xy(self) -> [u8; 2] {
         self.0.to_ne_bytes()
     }
-
-    #[expect(clippy::cast_possible_wrap)]
-    fn value_in_range(self, col: usize, row: usize, threshold: usize) -> bool {
-        let [x, y] = self.xy();
-        ((x as isize - col as isize).pow(2) as usize)
-            + ((y as isize - row as isize).pow(2) as usize)
-            <= threshold
-    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy, Zeroable, Pod)]
@@ -489,6 +464,24 @@ struct OmnigramItem<C> {
 struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 
 unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
+
+impl<C: OrdinalType> OmnigramItemBlock<C> {
+    fn cmp(self, col: usize, row: usize, threshold: usize) -> [i16; PIVOT_STEP as usize] {
+        std::array::from_fn(|i| {
+            let [x, y] = self.0[i].coord().xy().map(i16::from);
+
+            let dx = x.wrapping_sub(col as i16);
+            let dy = y.wrapping_sub(row as i16);
+            let dist_sq = dx.wrapping_pow(2).wrapping_add(dy.wrapping_pow(2));
+
+            // This weird-looking pattern is to trigger autovectorized simd
+            // comparison which produces -1 for true and 0 for false.
+            // If we just did i16::from(bool), then extra instruction would
+            // be generated to convert -1 / 0xFFFF to 1.
+            -((dist_sq <= threshold as i16) as i16)
+        })
+    }
+}
 
 #[derive(TransparentWrapper)]
 #[repr(transparent)]
