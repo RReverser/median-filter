@@ -562,7 +562,10 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
         .zip(&mut *tuples)
         .for_each(|(src, dst)| *dst = src);
 
-    tuples.sort_unstable();
+    // Note: stable sort here is important. Alternatively, we could use unstable
+    // sort while comparing the whole OmnigramItem, so that the coord is the
+    // tiebreaker, but that's actually significantly (~20%) slower.
+    tuples.sort_by_key(|item| item.pixel());
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
