@@ -422,11 +422,11 @@ impl OrdinalType for u16 {
 
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
-            *ct += hi.iter().filter(|&&in_range| in_range != 0).count() as u16;
+            *ct += -hi.iter().sum::<i16>() as u16;
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64
-            *ct -= lo.iter().rev().filter(|&&in_range| in_range != 0).count() as u16;
+            *ct -= -lo.iter().rev().sum::<i16>() as u16;
             piv & !63
         };
 
