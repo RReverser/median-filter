@@ -327,7 +327,7 @@ impl OrdinalType for u8 {
         ct: &mut u16,
     ) -> (/* solution */ u16, /* pivot */ Self) {
         let solution = piv;
-        let mut piv = piv.cast_to_u16();
+        let piv = piv.cast_to_u16();
 
         // The pivot is approximate. We need to search the omnigram
         // to find a match for the exact offset, which will tell us the exact
@@ -342,14 +342,10 @@ impl OrdinalType for u8 {
         debug_assert!(piv.is_multiple_of(PIVOT_STEP));
 
         for block in &omnigram.0[usize::from(piv / PIVOT_STEP)..] {
-            let cmp = block.cmp(col + radius, radius, threshold);
-
-            for (i, item) in block.0.iter().enumerate() {
-                if item.coord == target_xy {
-                    return (piv, solution);
-                }
-                piv += 1;
-                *ct -= ((cmp >> i) & 1) as u16;
+            if let Some(i) = block.0.iter().position(|item| item.coord == target_xy) {
+                let cmp = block.cmp(col + radius, radius, threshold);
+                *ct -= (cmp & !(u64::MAX << i)).count_ones() as u16;
+                return (piv + i as u16, solution);
             }
         }
 
