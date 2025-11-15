@@ -31,7 +31,7 @@ use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::multizip;
 use ndarray::parallel::prelude::*;
 use ndarray::{
-    Array2 as Gray, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
+    Array2 as Gray, ArrayRef2, ArrayView2 as ReadViewGray, ArrayViewMut2 as WriteViewGray, Axis, s,
 };
 use num_traits::PrimInt;
 use std::any::type_name;
@@ -832,13 +832,13 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
 fn process_block<O: OrdinalType, C: OrdinalType>(
-    input_block: ReadViewGray<C>,
+    input_block: &ArrayRef2<C>,
     radius: usize,
     percentile: f32,
     support: usize,
     inset: &[u8],
     out_tile_size_y: usize,
-    output_block: WriteViewGray<C>,
+    output_block: &mut ArrayRef2<C>,
 ) {
     // Multiple of 32 bytes for SIMD friendliness.
     let tile_width_alignment = 32 / size_of::<O>();
@@ -848,9 +848,9 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
     // If the blocks are not aligned, we need to operate on padded copies.
     let mut input_block_padded;
     let mut output_block_padded;
-    let (input_block, mut output_block, output_block_orig) =
+    let (input_block, output_block, output_block_orig) =
         if output_block.ncols().is_multiple_of(tile_width_alignment) {
-            (input_block.reborrow(), output_block.reborrow(), None)
+            (input_block, output_block, None)
         } else {
             let _span = tracing::debug_span!("pad_inputs_outputs").entered();
             let pad = tile_width_alignment - (output_block.ncols() % tile_width_alignment);
@@ -860,8 +860,8 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
                 .assign(&input_block);
             output_block_padded = Gray::zeros((output_block.nrows(), output_block.ncols() + pad));
             (
-                input_block_padded.view(),
-                output_block_padded.view_mut(),
+                &*input_block_padded,
+                &mut *output_block_padded,
                 Some(output_block),
             )
         };
@@ -927,7 +927,7 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
         }
     }
 
-    if let Some(mut output_block_orig) = output_block_orig {
+    if let Some(output_block_orig) = output_block_orig {
         let _span = tracing::debug_span!("unpad_outputs").entered();
         output_block_orig.assign(&output_block.slice(s![.., ..output_block_orig.ncols()]));
     }
@@ -1023,7 +1023,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
                 .axis_chunks_iter_mut(Axis(0), rows_per_block)
                 .into_par_iter()
                 .enumerate()
-                .for_each(move |(j, output_block)| {
+                .for_each(move |(j, mut output_block)| {
                     let block_top = j * rows_per_block;
                     let input_block = input_column.slice_move(s![
                         block_top
@@ -1032,13 +1032,13 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
                     ]);
 
                     process_block::<O, C>(
-                        input_block,
+                        &input_block,
                         radius,
                         percentile,
                         support,
                         inset,
                         out_tile_size_y,
-                        output_block,
+                        &mut *output_block,
                     );
                 });
         });
