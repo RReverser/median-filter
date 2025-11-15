@@ -96,6 +96,24 @@ struct Pivot<O: OrdinalType> {
     count: u16,
 }
 
+#[cfg(target_feature = "bmi2")]
+fn nth_bit_pos_pdep(mask: u64, n: u32) -> u32 {
+    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros()
+}
+
+#[cfg(not(target_feature = "bmi2"))]
+fn nth_bit_pos_pdep(mut mask: u64, n: u32) -> u32 {
+    let mut count = n;
+    for i in 0..64 {
+        count -= mask & 1;
+        if count == 0 {
+            return i;
+        }
+        mask >>= 1;
+    }
+    64 // Not found
+}
+
 impl<O: OrdinalType> Pivot<O> {
     #[tracing::instrument(level = "debug", skip_all, fields(?direction, O = type_name::<O>()))]
     #[inline(never)]
@@ -118,7 +136,7 @@ impl<O: OrdinalType> Pivot<O> {
         match direction {
             SearchDirection::Downward => {
                 for chunk in lo.iter().rev() {
-                    let cmp = chunk.cmp(col, row, threshold);
+                    let mut cmp = chunk.cmp(col, row, threshold);
 
                     let cmp_count = cmp.count_ones() as u16;
 
@@ -130,15 +148,13 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        for cmp in cmp.iter_ones().rev() {
-                            count_val -= 1;
-                            if count_val < rank {
-                                pivot_val -= 64 - cmp as u16;
-                                break;
-                            }
-                        }
+                        cmp.data[0] = cmp.data[0].reverse_bits();
 
-                        break;
+                        count_val -= rank - 1;
+
+                        pivot_val -= nth_bit_pos_pdep(cmp.data[0], (count_val).into()) as u16 + 1;
+
+                        return pivot_val;
                     }
 
                     pivot_val -= PIVOT_STEP;
@@ -159,15 +175,10 @@ impl<O: OrdinalType> Pivot<O> {
                             count: count_val,
                         };
 
-                        for cmp in cmp.iter_ones() {
-                            count_val += 1;
-                            if count_val >= rank {
-                                pivot_val += cmp as u16;
-                                break;
-                            }
-                        }
+                        pivot_val +=
+                            nth_bit_pos_pdep(cmp.data[0], (rank - count_val).into()) as u16;
 
-                        break;
+                        return pivot_val;
                     }
 
                     pivot_val += PIVOT_STEP;
