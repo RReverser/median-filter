@@ -479,6 +479,7 @@ struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 unsafe impl<C: Pod> Pod for OmnigramItemBlock<C> {}
 
 impl<C: OrdinalType> OmnigramItemBlock<C> {
+    #[inline(never)]
     fn cmp(self, col: usize, row: usize, threshold: usize) -> u64 {
         let arr = self.0.map(|item| item.coord());
 
