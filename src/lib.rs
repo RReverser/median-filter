@@ -118,6 +118,7 @@ pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
 
 impl<O: OrdinalType> PivotRefMut<'_, O> {
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    #[inline(never)]
     fn search_up_down<C: OrdinalType>(
         self,
         col: usize,
@@ -260,6 +261,7 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    #[inline(never)]
     fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
@@ -313,6 +315,7 @@ impl OrdinalType for u8 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    #[inline(never)]
     fn incorporate_forwarded_solutions<C: OrdinalType>(
         omnigram: &Omnigram<C>,
         radius: usize,
@@ -373,6 +376,7 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    #[inline(never)]
     fn solve_first_pixel<C: OrdinalType>(
         ordinal_input: ReadViewGray<Self>,
         rank: u16,
@@ -410,6 +414,7 @@ impl OrdinalType for u16 {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    #[inline(never)]
     fn incorporate_forwarded_solutions<C: OrdinalType>(
         omnigram: &Omnigram<C>,
         radius: usize,
@@ -490,7 +495,7 @@ struct OmnigramItemBlock<C>([OmnigramItem<C>; PIVOT_STEP as usize]);
 unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
 
 impl<C: OrdinalType> OmnigramItemBlock<C> {
-    #[inline(always)]
+    #[inline(never)]
     fn cmp(self, col: usize, row: usize, threshold: usize) -> u64 {
         let arr = self.0.map(|item| item.coord.xy().map(i16::from));
         let arr: [i16x16; (PIVOT_STEP as usize * 2) / 16] = bytemuck::must_cast(arr);
@@ -534,6 +539,7 @@ impl<C: OrdinalType> Omnigram<C> {
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+#[inline(never)]
 fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
     cardinal_input: ReadViewGray<C>,
     mut ordinal_output: WriteViewGray<O>,
@@ -588,11 +594,13 @@ fn threshold_for_radius(radius: usize) -> usize {
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+#[inline(never)]
 fn count_below_pivot<'a, O: 'a + PartialOrd>(i: impl IntoIterator<Item = &'a O>, pivot: O) -> u16 {
     i.into_iter().filter(move |&p| *p < pivot).count() as u16
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+#[inline(never)]
 fn update_counts<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
@@ -640,6 +648,7 @@ fn update_counts<O: OrdinalType>(
 //   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
 //
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+#[inline(never)]
 fn transpose_first_rows<O: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     radius: usize,
@@ -672,6 +681,7 @@ fn transpose_first_rows<O: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+#[inline(never)]
 fn solve_first_row<O: OrdinalType, C: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     rank: u16,
@@ -721,6 +731,7 @@ fn solve_first_row<O: OrdinalType, C: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+#[inline(never)]
 fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
     ordinal_input: ReadViewGray<O>,
     percentile: f32,
@@ -870,6 +881,7 @@ fn fast_isotropic_median_filter_ordinal<O: OrdinalType, C: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+#[inline(never)]
 fn process_block<O: OrdinalType, C: OrdinalType>(
     input_block: &ArrayRef2<C>,
     radius: usize,
@@ -973,6 +985,7 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+#[inline(never)]
 fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
     input: ReadViewGray<C>,
     percentile: f32,
@@ -1082,6 +1095,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
+#[inline(never)]
 fn fast_isotropic_median_filter_simple<C: OrdinalType>(
     input: ReadViewGray<C>,
     percentile: f32,
@@ -1099,6 +1113,7 @@ fn fast_isotropic_median_filter_simple<C: OrdinalType>(
 #[must_use]
 #[expect(clippy::missing_panics_doc, private_bounds)] // the panics here are unreachable
 #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+#[inline(never)]
 pub fn median_filter<O: OrdinalType>(
     img: &ImageBuffer<Luma<O>, Vec<O>>,
     radius: u32,
