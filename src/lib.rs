@@ -105,14 +105,13 @@ fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
 #[cfg(not(target_feature = "bmi2"))]
 pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
     let mut count = n;
-    let mut i = 0;
-    loop {
+    for i in 0..64 {
         count -= ((mask >> i) & 1) as u16;
         if count == 0 {
             return i;
         }
-        i += 1;
     }
+    0
 }
 
 impl<O: OrdinalType> Pivot<O> {
