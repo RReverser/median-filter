@@ -1,21 +1,14 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use median_filter::{ffi, median_filter};
 use std::hint::black_box;
-use tracing_profile::IttApiLayer;
 
 fn bench_median(c: &mut Criterion) {
-    use tracing_subscriber::prelude::*;
-
-    let _subscriber = tracing_subscriber::registry()
-        .with(IttApiLayer::new())
-        .set_default();
-
     // Load fixed example image from repository
-    let img = &black_box(
-        image::open("examples/rincon.png")
-            .expect("failed to open examples/rincon.png")
-            .into_luma8(),
-    );
+    let img =
+        black_box(image::open("examples/rincon.png").expect("failed to open examples/rincon.png"));
+
+    let img_u8 = &img.to_luma8();
+    let img_u16 = &img.into_luma16();
 
     let radii = [25u32, 50u32, 100u32];
 
@@ -23,15 +16,23 @@ fn bench_median(c: &mut Criterion) {
     group.sample_size(40);
     for r in &radii {
         group.bench_with_input(BenchmarkId::new("imageproc", r), r, move |b, &r| {
-            b.iter(move || imageproc::filter::median_filter(img, r, r));
+            b.iter(move || imageproc::filter::median_filter(img_u8, r, r));
+        });
+
+        group.bench_with_input(BenchmarkId::new("cpp_u16", r), r, move |b, &r| {
+            b.iter(move || ffi::median_filter_u16(img_u16, r));
         });
 
         group.bench_with_input(BenchmarkId::new("cpp", r), r, move |b, &r| {
-            b.iter(move || ffi::median_filter_u8(img, r));
+            b.iter(move || ffi::median_filter_u8(img_u8, r));
+        });
+
+        group.bench_with_input(BenchmarkId::new("rust_u16", r), r, move |b, &r| {
+            b.iter(move || median_filter(img_u16, r));
         });
 
         group.bench_with_input(BenchmarkId::new("rust", r), r, move |b, &r| {
-            b.iter(move || median_filter(img, r));
+            b.iter(move || median_filter(img_u8, r));
         });
     }
     group.finish();

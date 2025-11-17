@@ -28,7 +28,6 @@ proptest = { version = "1.8", features = ["attr-macro"] }
 criterion = "0.7.0"
 color-backtrace = "0.7.2"
 ctor = "0.6.0"
-tracing-profile = { version = "0.10.11", features = ["ittapi"] }
 tracing-subscriber = { version = "0.3.20", default-features = false }
 
 [[bench]]

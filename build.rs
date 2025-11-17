@@ -21,6 +21,7 @@ fn main() {
         let mut build = cc::Build::new();
 
         build
+            .prefer_clang_cl_over_msvc(true)
             .include(dst.join("include"))
             .include("tests/cpp")
             .files([
@@ -29,6 +30,7 @@ fn main() {
                 "tests/cpp/ordinal_transform.cc",
             ])
             .cpp(true)
+            .warnings(false)
             .std("c++17");
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
