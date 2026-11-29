@@ -429,8 +429,11 @@ impl OrdinalType for u16 {
         let end_piv = if piv < 0x8000 {
             // Upward: align piv to next multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to subtract the sum for SIMD-efficient counting.
-            let hi = in_range & hi_mask;
-            *ct += hi.count_ones() as u16;
+            // Already aligned: nothing to scan (the mask would otherwise cover the whole block).
+            if piv % PIVOT_STEP != 0 {
+                let hi = in_range & hi_mask;
+                *ct += hi.count_ones() as u16;
+            }
             piv.next_multiple_of(64)
         } else {
             // Downward: align piv to previous multiple of 64

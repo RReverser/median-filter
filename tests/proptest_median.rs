@@ -47,6 +47,21 @@ fn init() {
         .install(default_output_stream());
 }
 
+// Forwarded solution with a 64-aligned ordinal used to over-count a whole block.
+#[test]
+fn regression_aligned_forwarded_pivot_u16() {
+    let rows: Vec<&str> = include_str!("aligned_pivot_74x97_r33.txt").lines().collect();
+    let (width, height) = (rows[0].len() as u32, rows.len() as u32);
+    let pixels = rows
+        .iter()
+        .flat_map(|row| row.bytes().map(|b| u16::from(b - b'0')))
+        .collect();
+    let img = PrintableImg(ImageBuffer::<Luma<u16>, _>::from_vec(width, height, pixels).unwrap());
+    let cpp = ffi::median_filter_u16(&img.0, 33);
+    let rust = median_filter(&img.0, 33);
+    assert_eq!(PrintableImg(rust), PrintableImg(cpp));
+}
+
 #[property_test]
 fn test_u8(
     #[strategy = random_img(100)] img: PrintableImg<u8>,
