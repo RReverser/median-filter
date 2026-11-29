@@ -642,7 +642,9 @@ fn transpose_first_rows<O: OrdinalType>(
 
     let output_width = ordinal_input.ncols() - 2 * radius;
 
-    let mut pixels_left = Gray::<O>::zeros((output_width, kernel_width_ceil));
+    // The last output column only ever reads the left pixels of its predecessor.
+    let left_width = output_width - 1;
+    let mut pixels_left = Gray::<O>::zeros((left_width, kernel_width_ceil));
     let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
 
     for (y, mut pixels_left, mut pixels_right) in izip!(
@@ -653,7 +655,7 @@ fn transpose_first_rows<O: OrdinalType>(
         let dr = y.abs_diff(radius);
         let inset_v = usize::from(inset[dr]);
         let row_view = ordinal_input.row(y);
-        let pl = row_view.slice_move(s![inset_v..inset_v + output_width]);
+        let pl = row_view.slice_move(s![inset_v..inset_v + left_width]);
         let pr = row_view.slice_move(s![2 * radius - inset_v..2 * radius - inset_v + output_width]);
 
         // Steps through blocks and shears/transposes into buffers.
