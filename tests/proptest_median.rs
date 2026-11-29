@@ -62,6 +62,10 @@ fn regression_aligned_forwarded_pivot_u16() {
     assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
+// Note: Rust is a port of `fast_isotropic_median_filter_simple.cc`, but the
+// reference here is the full C++ implementation. The two only differ in how
+// ordinals are quantized: the full one switches `u8` images to 16-bit ordinals
+// above radius 36 (Rust: 32), which affects speed but not the output.
 #[property_test]
 fn test_u8(
     #[strategy = random_img(100)] img: PrintableImg<u8>,
