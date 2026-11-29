@@ -35,7 +35,7 @@ fn random_img<T: Primitive + Debug>(max_size: u32) -> impl Strategy<Value = Prin
     })
 }
 
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn init() {
     tracing_subscriber::fmt::init();
 

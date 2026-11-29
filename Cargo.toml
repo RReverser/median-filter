@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bytemuck = { version = "1.24.0", features = ["extern_crate_std", "latest_stable_rust"] }
-image = { version = "0.25.8", default-features = false, features = ["png", "rayon"] }
-rayon = "1.11.0"
+bytemuck = { version = "1.25.2", features = ["extern_crate_std", "latest_stable_rust"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "rayon"] }
+rayon = "1.12.0"
 anyhow = "1.0"
 num-traits = "0.2.19"
-ndarray = { version = "0.17.1", features = ["rayon"] }
-itertools = "0.14.0"
-tracing = { version = "0.1.41", features = ["release_max_level_warn"] }
+ndarray = { version = "0.17.2", features = ["rayon"] }
+itertools = "0.15.0"
+tracing = { version = "0.1.44", features = ["release_max_level_warn"] }
 wide = { version = "0.8.1", default-features = false }
 voracious_radix_sort = "1.2.0"
 ord_by_key = "0.1.3"
@@ -22,16 +22,16 @@ test = ["dep:cc", "dep:cmake"]
 
 [build-dependencies]
 cc = { version = "1.2.45", optional = true }
-cmake = { version = "0.1.54", optional = true }
+cmake = { version = "0.1.58", optional = true }
 
 [dev-dependencies]
 median-filter = { path = ".", features = ["test"] }
-imageproc = { version = "0.25.0", default-features = false, features = ["rayon"] }
-proptest = { version = "1.9.0", features = ["attr-macro"] }
-criterion = "0.7.0"
-color-backtrace = "0.7.2"
-ctor = "0.6.1"
-tracing-subscriber = "0.3.20"
+imageproc = { version = "0.27.0", default-features = false, features = ["rayon"] }
+proptest = { version = "1.12", features = ["attr-macro"] }
+criterion = "0.8.2"
+color-backtrace = "0.7.4"
+ctor = "1.0.14"
+tracing-subscriber = "0.3.23"
 mimalloc = "0.1.48"
 
 [[bench]]

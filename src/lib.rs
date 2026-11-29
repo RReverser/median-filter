@@ -929,11 +929,12 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
                 ..
             ]);
             // println!("Rust input_tile = {:?}", input_tile.dim());
+            let output_block_height = output_block.nrows();
             let output_tile = output_block.slice_mut(s![
                 row.max(0) as usize
                     ..out_tile_height
                         .wrapping_add_signed(row)
-                        .min(output_block.nrows()),
+                        .min(output_block_height),
                 ..
             ]);
             debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
@@ -966,7 +967,8 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
 
     if let Some(output_block_orig) = output_block_orig {
         let _span = tracing::debug_span!("unpad_outputs").entered();
-        output_block_orig.assign(&output_block.slice(s![.., ..output_block_orig.ncols()]));
+        let ncols = output_block_orig.ncols();
+        output_block_orig.assign(&output_block.slice(s![.., ..ncols]));
     }
 }
 
