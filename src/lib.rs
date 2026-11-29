@@ -554,9 +554,8 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
         .zip(&mut *tuples)
         .for_each(|(src, dst)| *dst = src);
 
-    // Note: stable sort here is important. Alternatively, we could use unstable
-    // sort while comparing the whole OmnigramItem, so that the coord is the
-    // tiebreaker, but that's actually significantly (~20%) slower.
+    // Ties between equal pixels may be ordered arbitrarily: any consistent
+    // total order yields the same median value.
     voracious_radix_sort::voracious_sort(tuples, 8);
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
