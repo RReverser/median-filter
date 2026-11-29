@@ -921,25 +921,14 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
         while row < output_block_height as isize {
             let out_tile_height = min(
                 out_tile_size_y,
-                output_block_height.wrapping_add_signed(row),
+                output_block_height.wrapping_add_signed(-row),
             );
             let in_tile_height = out_tile_height + 2 * radius;
-            let input_tile = input_block.slice(s![
-                row.max(0) as usize
-                    ..in_tile_height
-                        .wrapping_add_signed(row)
-                        .min(input_block.nrows()),
-                ..
-            ]);
+            let row_start = row as usize;
+            let input_tile = input_block.slice(s![row_start..row_start + in_tile_height, ..]);
             // println!("Rust input_tile = {:?}", input_tile.dim());
-            let output_block_height = output_block.nrows();
-            let output_tile = output_block.slice_mut(s![
-                row.max(0) as usize
-                    ..out_tile_height
-                        .wrapping_add_signed(row)
-                        .min(output_block_height),
-                ..
-            ]);
+            let output_tile =
+                output_block.slice_mut(s![row_start..row_start + out_tile_height, ..]);
             debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
             debug_assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
             let mut input_ordinal_cropped =
