@@ -48,7 +48,7 @@ use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::Debug;
 use std::iter::{once, zip};
-use std::ops::{IndexMut, Range, RangeInclusive};
+use std::ops::{Add, IndexMut, Range, RangeInclusive, Sub};
 use wide::{i8x64, i16x16, i32x8, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -214,7 +214,7 @@ impl CircularKernel {
     fn region_at_output(&self, output: Vec2<usize>) -> CircularRegion<'_> {
         CircularRegion {
             kernel: self,
-            center: TileCoord::new(output.map(|axis| axis + self.radius)),
+            center: TileCoord((output + Vec2([self.radius; 2])).to_bytes()),
         }
     }
 
@@ -335,63 +335,50 @@ impl<T> Vec2<T> {
     }
 }
 
-impl Vec2<u8> {
-    /// Adds `other` axis by axis, wrapping around on overflow.
-    #[inline]
-    const fn wrapping_add(self, other: Self) -> Self {
-        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
-        Self([x.wrapping_add(other_x), y.wrapping_add(other_y)])
-    }
+impl<T: Add<Output = T>> Add for Vec2<T> {
+    type Output = Self;
 
-    /// Subtracts `other` axis by axis, wrapping around on overflow.
-    ///
-    /// Adding the result back to `other` with `wrapping_add` gives `self`,
-    /// whichever of the two is larger.
     #[inline]
-    const fn wrapping_sub(self, other: Self) -> Self {
+    fn add(self, other: Self) -> Self {
         let (Self([x, y]), Self([other_x, other_y])) = (self, other);
-        Self([x.wrapping_sub(other_x), y.wrapping_sub(other_y)])
+        Self([x + other_x, y + other_y])
+    }
+}
+
+impl<T: Sub<Output = T>> Sub for Vec2<T> {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, other: Self) -> Self {
+        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
+        Self([x - other_x, y - other_y])
+    }
+}
+
+impl Vec2<usize> {
+    /// Narrows both numbers to bytes, which input tile limits keep
+    /// tile-local positions within.
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn to_bytes(self) -> Vec2<u8> {
+        self.map(|axis| {
+            debug_assert!(u8::try_from(axis).is_ok(), "coordinate out of range");
+            axis as u8
+        })
     }
 }
 
 /// The position of a pixel within its input tile.
-///
-/// Input tile limits keep both axes within a byte.
 #[derive(Clone, Copy, PartialEq, Zeroable)]
 #[repr(transparent)]
 struct TileCoord(Vec2<u8>);
 
-impl TileCoord {
-    #[inline]
-    #[expect(clippy::cast_possible_truncation)]
-    fn new(xy: Vec2<usize>) -> Self {
-        Self(xy.map(|axis| {
-            debug_assert!(u8::try_from(axis).is_ok(), "coordinate out of range");
-            axis as u8
-        }))
-    }
-
-    /// Returns the offset from this coordinate to `target`.
-    const fn offset_to(self, target: Self) -> PixelOffset {
-        PixelOffset(target.0.wrapping_sub(self.0))
-    }
-}
-
-/// The way from one pixel of a tile to another, as forwarded between
-/// vertically adjacent tiles.
+/// The position of a pixel within a window, counted from the top left corner
+/// of the window's bounding square.
 ///
-/// Stored modulo 256 on each axis, which is enough to get from any
-/// coordinate in a tile to any other.
+/// This is how solutions are forwarded between vertically adjacent tiles.
 #[derive(Clone, Copy)]
 struct PixelOffset(Vec2<u8>);
-
-impl PixelOffset {
-    /// Returns the coordinate this offset leads to from `center`.
-    #[inline]
-    const fn apply_to(self, center: TileCoord) -> TileCoord {
-        TileCoord(center.0.wrapping_add(self.0))
-    }
-}
 
 /// A circular kernel translated to one tile-local output position.
 #[derive(Clone, Copy)]
@@ -408,13 +395,28 @@ impl<'a> CircularRegion<'a> {
     where
         'a: 'i,
     {
-        let Vec2([center_col, center_row]) = self.center.0.map(usize::from);
-        let radius = self.kernel.radius;
-        let bounds = image.sub(
-            center_row - radius..center_row + radius + 1,
-            center_col - radius..center_col + radius + 1,
-        );
+        let Vec2([left, top]) = self.corner();
+        let width = self.kernel.diameter() + 1;
+        let bounds = image.sub(top..top + width, left..left + width);
         zip(bounds.rows(), self.kernel.row_spans()).map(|(row, span)| &row[span.extent])
+    }
+
+    /// Returns the top left corner of the region's bounding square.
+    #[inline]
+    fn corner(self) -> Vec2<usize> {
+        self.center.0.map(usize::from) - Vec2([self.kernel.radius; 2])
+    }
+
+    /// Returns where in this window the pixel at `coord` is.
+    #[inline]
+    fn offset_of(self, coord: TileCoord) -> PixelOffset {
+        PixelOffset((coord.0.map(usize::from) - self.corner()).to_bytes())
+    }
+
+    /// Returns the pixel at `offset` in this window.
+    #[inline]
+    fn coord_at(self, offset: PixelOffset) -> TileCoord {
+        TileCoord((self.corner() + offset.0.map(usize::from)).to_bytes())
     }
 }
 
@@ -650,7 +652,7 @@ impl<C: OrdinalType> Omnigram<C> {
             zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
             let mut place = |x: usize, pixel: C, position: usize, ordinal: &mut O| {
-                let coord = TileCoord::new(Vec2([x, y]));
+                let coord = TileCoord(Vec2([x, y]).to_bytes());
                 tuples[position] = OmnigramItem { pixel, coord };
                 #[expect(clippy::cast_possible_truncation)]
                 {
@@ -1333,7 +1335,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     ) {
         let resumed = izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, offset)| {
             let region = self.kernel.region_at_output(Vec2([col, 0]));
-            let target = offset.apply_to(region.center);
+            let target = region.coord_at(offset);
             let Vec2([target_x, target_y]) = target.0.map(usize::from);
 
             let SolvedColumn {
@@ -1445,7 +1447,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
             let solutions = self.solve_row(ordinal_input, row, &mut pivot);
             offsets.extend(solutions.map(|SolvedPixel { region, ordinal }| {
-                region.center.offset_to(self.omnigram.coord(ordinal))
+                region.offset_of(self.omnigram.coord(ordinal))
             }));
         }
     }
