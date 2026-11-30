@@ -268,10 +268,16 @@ impl OrdinalType for u8 {
     ) -> (u16, Pivot<Self>) {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
-        for y in 0..=2 * radius {
+        for (y, row) in ordinal_input
+            .rows()
+            .into_iter()
+            .take(2 * radius + 1)
+            .enumerate()
+        {
             let inset_v = usize::from(inset[radius.abs_diff(y)]);
-            for x in inset_v..=2 * radius - inset_v {
-                hist[usize::from(ordinal_input[[y, x]])] += 1;
+
+            for &value in row.slice_move(s![inset_v..=2 * radius - inset_v]) {
+                hist[usize::from(value)] += 1;
             }
         }
 
@@ -924,7 +930,7 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
             debug_assert_eq!(input_tile.ncols(), output_tile.ncols() + 2 * radius);
             debug_assert_eq!(input_tile.nrows(), output_tile.nrows() + 2 * radius);
             let mut input_ordinal_cropped =
-                input_ordinal.slice_mut(s![0..input_tile.nrows(), 0..input_tile.ncols()]);
+                input_ordinal.slice_mut(s![..input_tile.nrows(), ..input_tile.ncols()]);
 
             let omnigram = ordinal_transform_simple(input_tile, input_ordinal_cropped.view_mut());
 
@@ -1049,7 +1055,7 @@ fn fast_isotropic_median_filter_simple_impl<O: OrdinalType, C: OrdinalType>(
                     let input_block = input_column.slice_move(s![
                         block_top
                             ..(block_top + rows_per_block + 2 * radius).min(input_column.nrows()),
-                        0..in_tile_width.min(input_column.ncols())
+                        ..in_tile_width.min(input_column.ncols())
                     ]);
 
                     process_block::<O, C>(
