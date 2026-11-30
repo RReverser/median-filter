@@ -211,10 +211,10 @@ impl CircularKernel {
 
     /// Creates the circular window centered on an output pixel in the tile.
     #[inline]
-    fn region_at_output(&self, col: usize, row: usize) -> CircularRegion<'_> {
+    fn region_at_output(&self, output: Vec2<usize>) -> CircularRegion<'_> {
         CircularRegion {
             kernel: self,
-            center: PackedCoord::new(col + self.radius, row + self.radius),
+            center: TileCoord::new(output.map(|axis| axis + self.radius)),
         }
     }
 
@@ -322,54 +322,74 @@ fn next_positions<const N: usize>(
     places
 }
 
-/// Stores a tile-local x/y coordinate in two bytes.
+/// A pair of numbers along the two image axes, as `[x, y]`.
+#[derive(Clone, Copy, PartialEq, Debug, Zeroable)]
+#[repr(transparent)]
+struct Vec2<T>([T; 2]);
+
+impl<T> Vec2<T> {
+    /// Applies `f` to both numbers.
+    #[inline]
+    fn map<U>(self, f: impl FnMut(T) -> U) -> Vec2<U> {
+        Vec2(self.0.map(f))
+    }
+}
+
+impl Vec2<u8> {
+    /// Adds `other` axis by axis, wrapping around on overflow.
+    #[inline]
+    const fn wrapping_add(self, other: Self) -> Self {
+        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
+        Self([x.wrapping_add(other_x), y.wrapping_add(other_y)])
+    }
+
+    /// Subtracts `other` axis by axis, wrapping around on overflow.
+    ///
+    /// Adding the result back to `other` with `wrapping_add` gives `self`,
+    /// whichever of the two is larger.
+    #[inline]
+    const fn wrapping_sub(self, other: Self) -> Self {
+        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
+        Self([x.wrapping_sub(other_x), y.wrapping_sub(other_y)])
+    }
+}
+
+/// The position of a pixel within its input tile.
+///
+/// Input tile limits keep both axes within a byte.
 #[derive(Clone, Copy, PartialEq, Zeroable)]
 #[repr(transparent)]
-struct PackedCoord(u16);
+struct TileCoord(Vec2<u8>);
 
-impl PackedCoord {
-    /// Packs byte-sized tile coordinates into one `u16`.
+impl TileCoord {
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
-    fn new(x: usize, y: usize) -> Self {
-        Self(u16::from_ne_bytes([x, y].map(|v| {
-            debug_assert!(u8::try_from(v).is_ok(), "coordinate out of range");
-            v as u8
-        })))
+    fn new(xy: Vec2<usize>) -> Self {
+        Self(xy.map(|axis| {
+            debug_assert!(u8::try_from(axis).is_ok(), "coordinate out of range");
+            axis as u8
+        }))
     }
 
-    /// Returns the packed coordinate as `[x, y]` bytes.
-    const fn xy(self) -> [u8; 2] {
-        self.0.to_ne_bytes()
-    }
-
-    /// Returns the signed offset from this coordinate to `target`.
+    /// Returns the offset from this coordinate to `target`.
     const fn offset_to(self, target: Self) -> PixelOffset {
-        let [center_x, center_y] = self.xy();
-        let [target_x, target_y] = target.xy();
-        PixelOffset {
-            dx: target_x.cast_signed().wrapping_sub_unsigned(center_x),
-            dy: target_y.cast_signed().wrapping_sub_unsigned(center_y),
-        }
+        PixelOffset(target.0.wrapping_sub(self.0))
     }
 }
 
-/// Stores the source-pixel offset forwarded between vertically adjacent tiles.
-#[derive(Clone, Copy, Debug)]
-struct PixelOffset {
-    dx: i8,
-    dy: i8,
-}
+/// The way from one pixel of a tile to another, as forwarded between
+/// vertically adjacent tiles.
+///
+/// Stored modulo 256 on each axis, which is enough to get from any
+/// coordinate in a tile to any other.
+#[derive(Clone, Copy)]
+struct PixelOffset(Vec2<u8>);
 
 impl PixelOffset {
-    /// Applies this offset to a tile-local center coordinate.
+    /// Returns the coordinate this offset leads to from `center`.
     #[inline]
-    fn apply_to(self, center: PackedCoord) -> PackedCoord {
-        let [center_x, center_y] = center.xy().map(usize::from);
-        PackedCoord::new(
-            center_x.wrapping_add_signed(isize::from(self.dx)),
-            center_y.wrapping_add_signed(isize::from(self.dy)),
-        )
+    const fn apply_to(self, center: TileCoord) -> TileCoord {
+        TileCoord(center.0.wrapping_add(self.0))
     }
 }
 
@@ -379,7 +399,7 @@ struct CircularRegion<'a> {
     /// Kernel geometry defining the region's shape.
     kernel: &'a CircularKernel,
     /// Tile-local center of the output window.
-    center: PackedCoord,
+    center: TileCoord,
 }
 
 impl<'a> CircularRegion<'a> {
@@ -388,7 +408,7 @@ impl<'a> CircularRegion<'a> {
     where
         'a: 'i,
     {
-        let [center_col, center_row] = self.center.xy().map(usize::from);
+        let Vec2([center_col, center_row]) = self.center.0.map(usize::from);
         let radius = self.kernel.radius;
         let bounds = image.sub(
             center_row - radius..center_row + radius + 1,
@@ -403,7 +423,7 @@ impl<'a> CircularRegion<'a> {
 #[repr(C, align(4))]
 struct OmnigramItem<C> {
     pixel: C,
-    coord: PackedCoord,
+    coord: TileCoord,
 }
 
 unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
@@ -432,10 +452,10 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
-        let arr = self.0.map(|item| item.coord.xy().map(i16::from));
+        let arr = self.0.map(|item| item.coord.0.map(i16::from).0);
         let arr: [i16x16; (OrdinalBlockLayout::BLOCK_LEN * 2) / 16] = bytemuck::must_cast(arr);
 
-        let [col, row] = region.center.xy().map(u32::from);
+        let Vec2([col, row]) = region.center.0.map(u32::from);
         let center = u32x8::splat((row << 16) | col);
         let center: i16x16 = bytemuck::must_cast(center);
 
@@ -464,7 +484,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 
     /// Returns the position of the item located at `target`, if any.
     #[expect(clippy::cast_possible_truncation)]
-    fn position(&self, target: PackedCoord) -> Option<u16> {
+    fn position(&self, target: TileCoord) -> Option<u16> {
         let matches = Self::bitmask(self.0.map(|item| item.coord == target));
         (matches != 0).then(|| matches.trailing_zeros() as u16)
     }
@@ -537,7 +557,7 @@ impl<C: OrdinalType> Omnigram<C> {
     }
 
     /// Returns the source coordinate associated with an exact ordinal.
-    fn coord(&self, ordinal: u16) -> PackedCoord {
+    fn coord(&self, ordinal: u16) -> TileCoord {
         self.flat()[usize::from(ordinal)].coord
     }
 
@@ -545,11 +565,7 @@ impl<C: OrdinalType> Omnigram<C> {
     ///
     /// `ordinal` is expected to be block-aligned. Returns where the item
     /// with that coordinate is, if it appears in the remaining blocks.
-    fn locate_coord_from(
-        &self,
-        ordinal: u16,
-        target: PackedCoord,
-    ) -> Option<OrdinalInBlock<'_, C>> {
+    fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_, C>> {
         let (_, blocks) = self.split_at_ordinal(ordinal);
         let block_starts = (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::BLOCK_LEN);
 
@@ -634,7 +650,7 @@ impl<C: OrdinalType> Omnigram<C> {
             zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
             let mut place = |x: usize, pixel: C, position: usize, ordinal: &mut O| {
-                let coord = PackedCoord::new(x, y);
+                let coord = TileCoord::new(Vec2([x, y]));
                 tuples[position] = OmnigramItem { pixel, coord };
                 #[expect(clippy::cast_possible_truncation)]
                 {
@@ -928,7 +944,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// its exact ordinal with an aligned pivot and matching count.
     fn incorporate_forwarded_solution<C: OrdinalType>(
         solution: Self,
-        target: PackedCoord,
+        target: TileCoord,
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -1020,7 +1036,7 @@ impl OrdinalType for u8 {
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solution<C: OrdinalType>(
         solution: Self,
-        target: PackedCoord,
+        target: TileCoord,
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -1134,7 +1150,7 @@ impl OrdinalType for u16 {
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn incorporate_forwarded_solution<C: OrdinalType>(
         solution: Self,
-        _target: PackedCoord,
+        _target: TileCoord,
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -1258,7 +1274,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             .split_first_mut()
             .expect("output tile is empty");
 
-        let first_region = self.kernel.region_at_output(0, 0);
+        let first_region = self.kernel.region_at_output(Vec2([0, 0]));
         let SolvedColumn {
             ordinal: ordinal_output,
             pivot: mut cur_pivot,
@@ -1291,7 +1307,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
-                let region = self.kernel.region_at_output(col, 0);
+                let region = self.kernel.region_at_output(Vec2([col, 0]));
                 let ordinal_output =
                     cur_pivot
                         .as_mut()
@@ -1316,9 +1332,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         pivots: &mut Pivots<'_, O>,
     ) {
         let resumed = izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, offset)| {
-            let region = self.kernel.region_at_output(col, 0);
+            let region = self.kernel.region_at_output(Vec2([col, 0]));
             let target = offset.apply_to(region.center);
-            let [target_x, target_y] = target.xy().map(usize::from);
+            let Vec2([target_x, target_y]) = target.0.map(usize::from);
 
             let SolvedColumn {
                 ordinal: ordinal_output,
@@ -1448,7 +1464,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         pivot.update_counts(ordinal_input, self.kernel);
 
         zip(0.., pivot.iter_mut()).map(move |(col, pivot)| {
-            let region = self.kernel.region_at_output(col, row);
+            let region = self.kernel.region_at_output(Vec2([col, row]));
             SolvedPixel {
                 region,
                 ordinal: pivot.search_up_down(region, self.rank, self.omnigram),
