@@ -105,7 +105,8 @@ impl<'a, T: Copy> View<'a, T> {
     /// Returns row `y` of the rectangle.
     fn row(self, y: usize) -> &'a [T] {
         debug_assert!(y < self.rows);
-        &self.data[y * self.stride..][..self.cols]
+        let start = y * self.stride;
+        &self.data[start..start + self.cols]
     }
 
     /// Iterates over the rectangle's rows from top to bottom.
@@ -744,6 +745,9 @@ impl<O: OrdinalType> Pivots<'_, O> {
             extent,
         } in kernel.row_spans()
         {
+            // Sliced to the pivots' exact length in a step of its own: with
+            // the length spelled out last, the checks and vector setup for
+            // the loop below are done once rather than for every span.
             let leaving = &ordinal_input.row(*extent.start())[col..][..pivot_len];
             let entering = &ordinal_input.row(*extent.end() + 1)[col..][..pivot_len];
 
@@ -1189,9 +1193,10 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             let (left_start, right_start) = span.extent.into_inner();
 
             // Each step drops the previous window's left pixel in this row
-            // and takes in its own right pixel.
-            let left = &row[left_start..][..steps];
-            let right = &row[right_start + 1..][..steps];
+            // and takes in its own right pixel. The transposed rows below
+            // cut both off after the last step.
+            let left = &row[left_start..];
+            let right = &row[right_start + 1..];
 
             // Shears/transposes the row into the buffer.
             for (&left, &right, dst) in
@@ -1625,7 +1630,7 @@ impl MedianFilter {
             img.chunks_exact(w),
             input_padded.chunks_exact_mut(input_cols).skip(radius),
         ) {
-            dst[radius..][..w].copy_from_slice(src);
+            dst[radius..radius + w].copy_from_slice(src);
         }
 
         self.apply_array(View::new(&input_padded, input_cols), &mut out);
