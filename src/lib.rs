@@ -39,7 +39,6 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
-use arrayvec::ArrayVec;
 use bytemuck::{Pod, TransparentWrapper, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
@@ -145,7 +144,7 @@ struct CircularKernel {
     support: usize,
     /// Horizontal offsets that trim each row of the bounding square, top to
     /// bottom, to the circular support.
-    insets: ArrayVec<u8, { Self::MAXIMUM_WINDOW }>,
+    insets: [u8; Self::MAXIMUM_WINDOW],
 }
 
 impl CircularKernel {
@@ -171,22 +170,23 @@ impl CircularKernel {
         let threshold = Self::threshold_for_radius(radius);
         let window_width = 2 * radius + 1;
 
-        // Trims each row of the bounding square to a circular shape.
-        let insets: ArrayVec<_, _> = (0..window_width)
-            .map(|row| {
-                let half_chord = (threshold - row.abs_diff(radius).pow(2)).isqrt();
-                #[expect(clippy::cast_possible_truncation)]
-                {
-                    (radius - half_chord) as u8
-                }
-            })
-            .collect();
+        // Trims each row of the bounding square to a circular shape, adding
+        // up what the rows lose on one side.
+        let mut insets = [0; Self::MAXIMUM_WINDOW];
+        let mut trimmed = 0;
+        for (row, inset) in insets[..window_width].iter_mut().enumerate() {
+            let half_chord = (threshold - row.abs_diff(radius).pow(2)).isqrt();
+            trimmed += radius - half_chord;
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                *inset = (radius - half_chord) as u8;
+            }
+        }
 
         // The kernel shouldn't be a perfect square!
-        debug_assert!(insets.first().is_some_and(|&inset| inset > 0));
+        debug_assert!(insets[0] > 0);
 
         // The bounding square, less what each row loses on both sides.
-        let trimmed: usize = insets.iter().map(|&inset| usize::from(inset)).sum();
         let support = window_width.pow(2) - 2 * trimmed;
 
         Self {
@@ -201,7 +201,8 @@ impl CircularKernel {
     #[inline]
     fn row_spans(&self) -> impl Iterator<Item = KernelSpan> + '_ {
         let diameter = self.diameter();
-        self.insets.iter().enumerate().map(move |(offset, &inset)| {
+        let insets = &self.insets[..=diameter];
+        insets.iter().enumerate().map(move |(offset, &inset)| {
             let inset = usize::from(inset);
             KernelSpan {
                 offset,
