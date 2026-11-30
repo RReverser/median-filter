@@ -263,14 +263,13 @@ impl<'a> CircularRegion<'a> {
         })
     }
 
-    /// Iterates over the pixels of `image` covered by the region.
-    fn pixels<'i, T: Copy>(self, image: ReadViewGray<'i, T>) -> impl Iterator<Item = T> + 'i
+    /// Iterates over the runs of `image` pixels covered by each row of the region.
+    fn rows<'i, T>(self, image: ReadViewGray<'i, T>) -> impl Iterator<Item = &'i [T]> + 'i
     where
         'a: 'i,
     {
         self.row_spans()
-            .flat_map(move |(y, span)| image.slice_move(s![y, span]))
-            .copied()
+            .map(move |(y, span)| image.slice_move(s![y, span]).to_slice().unwrap())
     }
 }
 
@@ -684,7 +683,7 @@ impl OrdinalType for u8 {
     ) -> (u16, Pivot<Self>) {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
-        for value in region.pixels(ordinal_input) {
+        for &value in region.rows(ordinal_input).flatten() {
             hist[usize::from(value)] += 1;
         }
 
@@ -779,7 +778,7 @@ impl OrdinalType for u16 {
         region: CircularRegion<'_>,
     ) -> (Self, Pivot<Self>) {
         // Gathers pixels from the top left circular ROI.
-        let mut top_left_pixels = region.pixels(ordinal_input).collect::<Vec<_>>();
+        let mut top_left_pixels = region.rows(ordinal_input).collect::<Vec<_>>().concat();
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
         // result for this output pixel.
