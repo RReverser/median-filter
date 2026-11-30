@@ -594,14 +594,12 @@ impl<C: OrdinalType> Omnigram<C> {
         let [first, rest @ ..] = seen;
         let ValueRange { lowest, highest } = rest.into_iter().fold(first, ValueRange::merge);
         let mut position = 0;
-        for (counts, start) in zip(
-            &mut counts[lowest..=highest],
-            &mut positions[lowest..=highest],
-        ) {
+        let counts = &mut counts[lowest..=highest];
+        for (counts, start) in zip(&*counts, &mut positions[lowest..=highest]) {
             *start = position;
             position += counts.iter().sum::<u32>();
-            *counts = [0; 4];
         }
+        bytemuck::fill_zeroes(counts);
 
         // Places the items, writing the ordinal image along the way.
         for (y, (pixels, ordinals)) in
