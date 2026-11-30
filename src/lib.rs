@@ -56,7 +56,6 @@ use std::iter::{once, zip};
 use std::ops::{AddAssign, Range, SubAssign};
 use std::slice::ChunksExact;
 use std::sync::Mutex;
-use voracious_radix_sort::{SortKey, famished_sort_by_key};
 use wide::{i16x16, u8x32, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -232,6 +231,103 @@ impl CircularKernel {
             (radius as f32 + 0.5).powi(2) as usize
         }
     }
+}
+
+/// What a counting sort of a tile by pixel bytes needs, from one read of it.
+struct RadixPlan {
+    /// For each byte of the pixel value, the position of the first item with
+    /// each value of that byte once sorted by it.
+    positions: [[u32; 256]; 2],
+    /// The byte to sort by first.
+    first_byte: usize,
+    /// The more significant byte to sort by next, if that is still needed.
+    second_byte: Option<usize>,
+}
+
+impl RadixPlan {
+    fn new<C: OrdinalType>(tile: View<C>) -> Self {
+        // Counts the values of every byte. Each of four neighbours counts
+        // into its own table, as neighbours are often equal and would
+        // otherwise wait on each other's counter.
+        let mut counts = [[[0u32; 256]; 4]; 2];
+        let mut low_repeats_high = true;
+        let mut count = |lane: usize, pixel: C| {
+            for (byte, counts) in counts[..C::RADIX_BYTES].iter_mut().enumerate() {
+                counts[lane][pixel.radix_byte(byte)] += 1;
+            }
+            low_repeats_high &= pixel.radix_byte(0) == pixel.radix_byte(C::RADIX_BYTES - 1);
+        };
+        for pixels in tile.rows() {
+            let (quads, rest) = pixels.as_chunks::<4>();
+            for quad in quads {
+                for (lane, &pixel) in quad.iter().enumerate() {
+                    count(lane, pixel);
+                }
+            }
+            for &pixel in rest {
+                count(0, pixel);
+            }
+        }
+
+        // Turns the counts into positions, and drops the bytes that cannot
+        // change the order: one that is the same in every pixel, and a low
+        // byte that only repeats the high one, as in 8-bit images widened to
+        // 16 bits.
+        let len = tile.rows * tile.cols;
+        let mut positions = [[0u32; 256]; 2];
+        let mut sorted_bytes = ArrayVec::<usize, 2>::new();
+        for (byte, (positions, counts)) in
+            zip(&mut positions, &counts[..C::RADIX_BYTES]).enumerate()
+        {
+            let mut position = 0;
+            let mut is_constant = false;
+            for (value, start) in positions.iter_mut().enumerate() {
+                let count: u32 = counts.iter().map(|lane| lane[value]).sum();
+                is_constant |= count as usize == len;
+                *start = position;
+                position += count;
+            }
+            let repeats_high = byte == 0 && C::RADIX_BYTES > 1 && low_repeats_high;
+            if !(is_constant || repeats_high) {
+                sorted_bytes.push(byte);
+            }
+        }
+
+        Self {
+            positions,
+            // Even if every pixel is equal, one pass has to place the items.
+            first_byte: sorted_bytes.first().copied().unwrap_or(0),
+            second_byte: sorted_bytes.get(1).copied(),
+        }
+    }
+}
+
+/// Takes the next free position of each item's bucket, for a few items that
+/// are placed in order.
+///
+/// `positions` holds the next position per bucket and `buckets` the bucket of
+/// each item. Each item is offset by the number of earlier items of the group
+/// in the same bucket, which keeps the counter reads independent of each
+/// other: neighbouring pixels often share a bucket, and reading a counter the
+/// previous item has just bumped would chain them.
+#[inline]
+fn next_positions<const N: usize>(positions: &mut [u32; 256], buckets: [usize; N]) -> [usize; N] {
+    let mut places = [0; N];
+    for (lane, place) in places.iter_mut().enumerate() {
+        let earlier = buckets[..lane]
+            .iter()
+            .filter(|&&other| other == buckets[lane])
+            .count();
+        *place = positions[buckets[lane]] as usize + earlier;
+    }
+    // In item order, so that the last item of a bucket leaves its counter.
+    for (bucket, place) in zip(buckets, places) {
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            positions[bucket] = place as u32 + 1;
+        }
+    }
+    places
 }
 
 /// Stores a tile-local x/y coordinate in two bytes.
@@ -455,40 +551,96 @@ impl<C: OrdinalType> Omnigram<C> {
     /// tile must keep its rank there, so overlapping tiles have to agree on
     /// the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn transform<O: OrdinalType>(cardinal_input: View<C>, ordinal_output: &mut [O]) -> Box<Self> {
+    fn transform<O: OrdinalType>(
+        cardinal_input: View<C>,
+        ordinal_output: &mut [O],
+        scratch: &mut Vec<OmnigramItem<C>>,
+    ) -> Box<Self> {
         let cols = cardinal_input.cols;
-        debug_assert_eq!(cardinal_input.rows * cols, ordinal_output.len());
+        let len = ordinal_output.len();
+        debug_assert_eq!(cardinal_input.rows * cols, len);
+        debug_assert!(len <= usize::from(u16::MAX) + 1);
 
         let mut output = bytemuck::allocation::zeroed_slice_box(
-            ordinal_output
-                .len()
-                .div_ceil(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into()),
+            len.div_ceil(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into()),
         );
 
-        let tuples: &mut [OmnigramItem<C>] =
-            &mut bytemuck::must_cast_slice_mut(&mut output)[..ordinal_output.len()];
+        let tuples: &mut [OmnigramItem<C>] = &mut bytemuck::must_cast_slice_mut(&mut output)[..len];
 
-        // Fills whole rows at a time so that the inner loop vectorises.
-        let item_rows = tuples.chunks_exact_mut(cols);
-        for (y, (pixels, items)) in zip(cardinal_input.rows(), item_rows).enumerate() {
-            for (x, (&pixel, item)) in zip(pixels, items).enumerate() {
-                *item = OmnigramItem {
-                    pixel,
-                    coord: PackedCoord::new(x, y),
-                };
+        // Sorts by counting, one byte of the pixel value at a time from the
+        // least significant. Every pass keeps equal bytes in the order it
+        // reads them, so equal pixels end up in raster order.
+        let RadixPlan {
+            mut positions,
+            first_byte,
+            second_byte,
+        } = RadixPlan::new(cardinal_input);
+
+        #[expect(clippy::cast_possible_truncation)]
+        let ordinal = |position: usize| O::cast_from_u16(position as u16);
+
+        // The first pass reads the image in raster order, so it can write
+        // the ordinal image sequentially. With a second pass to come, those
+        // ordinals are provisional and the items go to the scratch buffer.
+        if second_byte.is_some() {
+            scratch.clear();
+            scratch.resize(len, Zeroable::zeroed());
+        }
+        let first_pass_items = if second_byte.is_some() {
+            &mut scratch[..]
+        } else {
+            &mut *tuples
+        };
+        let first_positions = &mut positions[first_byte];
+        for (y, (pixels, ordinals)) in
+            zip(cardinal_input.rows(), ordinal_output.chunks_exact_mut(cols)).enumerate()
+        {
+            let mut place = |x: usize, pixel: C, position: usize, ordinal_output: &mut O| {
+                let coord = PackedCoord::new(x, y);
+                first_pass_items[position] = OmnigramItem { pixel, coord };
+                *ordinal_output = ordinal(position);
+            };
+            let (quads, rest) = pixels.as_chunks::<4>();
+            let (ordinal_quads, ordinal_rest) = ordinals.as_chunks_mut::<4>();
+            for (quad_index, (quad, ordinals)) in zip(quads, ordinal_quads).enumerate() {
+                let positions = next_positions(
+                    first_positions,
+                    quad.map(|pixel| pixel.radix_byte(first_byte)),
+                );
+                for (lane, (&pixel, position, ordinal)) in
+                    izip!(quad, positions, ordinals).enumerate()
+                {
+                    place(4 * quad_index + lane, pixel, position, ordinal);
+                }
+            }
+            for (x, (&pixel, ordinal)) in zip(4 * quads.len().., zip(rest, ordinal_rest)) {
+                let [position] = next_positions(first_positions, [pixel.radix_byte(first_byte)]);
+                place(x, pixel, position, ordinal);
             }
         }
 
-        // The sort must be stable to keep equal pixels in raster order.
-        famished_sort_by_key(tuples, |item| item.pixel);
-
-        debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
-
-        for (i, item) in tuples.iter().enumerate() {
-            let [col, row] = item.coord.xy().map(usize::from);
-            #[expect(clippy::cast_possible_truncation)]
-            let ordinal = i as u16;
-            ordinal_output[row * cols + col] = O::cast_from_u16(ordinal);
+        if let Some(second_byte) = second_byte {
+            let second_positions = &mut positions[second_byte];
+            let mut place = |item: OmnigramItem<C>, position: usize| {
+                let [col, row] = item.coord.xy().map(usize::from);
+                tuples[position] = item;
+                ordinal_output[row * cols + col] = ordinal(position);
+            };
+            let (quads, rest) = scratch.as_chunks::<4>();
+            for quad in quads {
+                let positions = next_positions(
+                    second_positions,
+                    quad.map(|item| item.pixel.radix_byte(second_byte)),
+                );
+                for (&item, position) in zip(quad, positions) {
+                    place(item, position);
+                }
+            }
+            for &item in rest {
+                let [position] =
+                    next_positions(second_positions, [item.pixel.radix_byte(second_byte)]);
+                place(item, position);
+            }
         }
 
         Self::wrap_box(output)
@@ -632,10 +784,16 @@ trait OrdinalType:
     + image::Primitive
     + Sync
     + Send
-    + SortKey
 {
     /// Required output-width multiple for this ordinal encoding.
     const BLOCK_SIZE: usize;
+
+    /// Number of bytes in a value of this type when it is sorted as a pixel.
+    const RADIX_BYTES: usize = size_of::<Self>();
+
+    /// Returns the byte of this pixel value with the given significance,
+    /// counting from the least significant.
+    fn radix_byte(self, significance: usize) -> usize;
 
     /// Required output-block-width multiple: 32 bytes for SIMD friendliness.
     const TILE_WIDTH_ALIGNMENT: usize = 32 / size_of::<Self>();
@@ -689,6 +847,10 @@ trait OrdinalType:
 impl OrdinalType for u8 {
     const BLOCK_SIZE: usize = 16;
     const ORDINAL_SHIFT: usize = 6;
+
+    fn radix_byte(self, _significance: usize) -> usize {
+        usize::from(self)
+    }
 
     /// Encodes a 16-bit ordinal at the 64-value quantization granularity.
     #[expect(clippy::cast_possible_truncation)]
@@ -794,6 +956,10 @@ impl OrdinalType for u8 {
 
 impl OrdinalType for u16 {
     const BLOCK_SIZE: usize = 8;
+
+    fn radix_byte(self, significance: usize) -> usize {
+        usize::from(self.to_le_bytes()[significance])
+    }
 
     /// Preserves an exact 16-bit ordinal.
     fn cast_from_u16(value: u16) -> Self {
@@ -1234,6 +1400,7 @@ impl MedianFilter {
         // Allocates buffers for this thread.
         let mut input_ordinal = bytemuck::zeroed_vec::<O>((tile_rows + diameter) * input_cols);
         let mut output_tile = bytemuck::zeroed_vec::<C>(tile_rows * output_cols);
+        let mut sort_scratch = Vec::new();
 
         // Solutions forwarded from each tile's last row to the next tile.
         let mut pixel_offsets = ForwardedOffsets::new();
@@ -1249,7 +1416,7 @@ impl MedianFilter {
             let input_ordinal = &mut input_ordinal[..in_tile_height * input_cols];
             let output_tile = &mut output_tile[..out_tile_height * output_cols];
 
-            let omnigram = Omnigram::transform(input_tile, input_ordinal);
+            let omnigram = Omnigram::transform(input_tile, input_ordinal, &mut sort_scratch);
 
             OrdinalFilter::new(&self.kernel, 0.5, &omnigram).apply::<O>(
                 View::new(input_ordinal, input_cols),

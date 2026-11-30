@@ -930,7 +930,6 @@ dependencies = [
  "soa-rs",
  "tracing",
  "tracing-subscriber",
- "voracious_radix_sort",
  "wide",
 ]
 
@@ -1917,12 +1916,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "voracious_radix_sort"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84f8f990c926f1677e2b6051bb193eb709a090dd9ef4c74bfbc1f2c27a71e640"
 
 [[package]]
 name = "wait-timeout"
