@@ -282,40 +282,6 @@ struct TileScratch<O, C: OrdinalType> {
     sort_positions: C::PerValue<u32>,
 }
 
-/// Takes the next free position of each item's value, for a few items that
-/// are placed in order.
-///
-/// A plain loop would read a value's position, bump it, and move on. But
-/// neighbouring pixels are often equal, and then each read has to wait for
-/// the previous item's write to the same entry. So this reads all positions
-/// first and only then writes them back, accounting for repeats within the
-/// group by hand.
-#[inline]
-fn next_positions<const N: usize>(
-    positions: &mut impl IndexMut<usize, Output = u32>,
-    values: [usize; N],
-) -> [usize; N] {
-    // Reads only: an item goes after the earlier items of the group that
-    // share its value, which `positions` does not know about yet.
-    let places = std::array::from_fn(|lane| {
-        let value = values[lane];
-        let earlier = values[..lane]
-            .iter()
-            .filter(|&&other| other == value)
-            .count();
-        positions[value] as usize + earlier
-    });
-    // Writes only, in item order, so that a repeated value ends up one past
-    // its last item.
-    for (value, place) in zip(values, places) {
-        #[expect(clippy::cast_possible_truncation)]
-        {
-            positions[value] = place as u32 + 1;
-        }
-    }
-    places
-}
-
 /// A pair of numbers along the two image axes, as `[x, y]`.
 #[derive(Clone, Copy, PartialEq, Debug, Zeroable)]
 #[repr(transparent)]
@@ -630,26 +596,17 @@ impl<C: OrdinalType> Omnigram<C> {
         for (y, (pixels, ordinals)) in
             zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
-            let mut place = |x: usize, pixel: C, position: usize, ordinal: &mut O| {
+            for (x, (&pixel, ordinal)) in zip(pixels, ordinals).enumerate() {
+                let next = &mut positions[pixel.pixel_value()];
+                let position = *next;
+                *next += 1;
+
                 let coord = TileCoord(Vec2([x, y]).to_bytes());
-                tuples[position] = OmnigramItem { pixel, coord };
+                tuples[position as usize] = OmnigramItem { pixel, coord };
                 #[expect(clippy::cast_possible_truncation)]
                 {
                     *ordinal = O::cast_from_u16(position as u16);
                 }
-            };
-            let (quads, rest) = pixels.as_chunks::<4>();
-            let (ordinal_quads, ordinal_rest) = ordinals.as_chunks_mut::<4>();
-            for (quad_index, (quad, ordinals)) in zip(quads, ordinal_quads).enumerate() {
-                let places = next_positions(positions, quad.map(C::pixel_value));
-                for (lane, (&pixel, position, ordinal)) in izip!(quad, places, ordinals).enumerate()
-                {
-                    place(4 * quad_index + lane, pixel, position, ordinal);
-                }
-            }
-            for (x, (&pixel, ordinal)) in zip(4 * quads.len().., zip(rest, ordinal_rest)) {
-                let [position] = next_positions(positions, [pixel.pixel_value()]);
-                place(x, pixel, position, ordinal);
             }
         }
 
