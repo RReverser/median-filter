@@ -425,14 +425,16 @@ impl<C: OrdinalType> Omnigram<C> {
         let tuples: &mut [OmnigramItem<C>] =
             &mut bytemuck::must_cast_slice_mut(&mut output)[..cardinal_input.len()];
 
-        cardinal_input
-            .indexed_iter()
-            .map(|((row, col), &pixel)| OmnigramItem {
-                pixel,
-                coord: PackedCoord::new(col, row),
-            })
-            .zip(&mut *tuples)
-            .for_each(|(src, dst)| *dst = src);
+        // Fills whole rows at a time so that the inner loop vectorises.
+        let item_rows = tuples.chunks_exact_mut(cardinal_input.ncols());
+        for (y, (pixels, items)) in zip(cardinal_input.rows(), item_rows).enumerate() {
+            for (x, (&pixel, item)) in zip(pixels.to_slice().unwrap(), items).enumerate() {
+                *item = OmnigramItem {
+                    pixel,
+                    coord: PackedCoord::new(x, y),
+                };
+            }
+        }
 
         // The sort must be stable to keep equal pixels in raster order.
         famished_sort_by_key(tuples, |item| item.pixel);
