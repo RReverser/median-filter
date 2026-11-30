@@ -144,15 +144,18 @@ struct CircularKernel {
     support: usize,
     /// Horizontal offsets that trim each row of the bounding square, top to
     /// bottom, to the circular support.
-    insets: ArrayVec<u8, { 2 * Self::MAXIMUM_RADIUS + 1 }>,
+    insets: ArrayVec<u8, { Self::MAXIMUM_WINDOW }>,
 }
 
 impl CircularKernel {
     /// Maximum radius supported by the inset array.
     const MAXIMUM_RADIUS: usize = 100;
 
+    /// Most rows or columns a window can span.
+    const MAXIMUM_WINDOW: usize = 2 * Self::MAXIMUM_RADIUS + 1;
+
     /// Most pixels a window can cover: its whole bounding square.
-    const MAXIMUM_SUPPORT: usize = (2 * Self::MAXIMUM_RADIUS + 1).pow(2);
+    const MAXIMUM_SUPPORT: usize = Self::MAXIMUM_WINDOW.pow(2);
 
     /// Returns the distance between the window's outermost coordinates.
     const fn diameter(&self) -> usize {
@@ -244,22 +247,10 @@ struct KernelSpan {
     extent: RangeInclusive<usize>,
 }
 
-/// Inclusive range of pixel values that a tile is known to stay within.
-#[derive(Clone, Copy)]
-struct ValueRange {
-    lowest: usize,
-    highest: usize,
-}
-
-impl ValueRange {
-    /// Returns the smallest range covering both.
-    #[inline]
-    fn merge(self, other: Self) -> Self {
-        Self {
-            lowest: min(self.lowest, other.lowest),
-            highest: max(self.highest, other.highest),
-        }
-    }
+/// Returns the smallest range covering both.
+#[inline]
+fn merge_ranges(a: &RangeInclusive<usize>, b: &RangeInclusive<usize>) -> RangeInclusive<usize> {
+    min(*a.start(), *b.start())..=max(*a.end(), *b.end())
 }
 
 /// Most pixels an input tile can have: each needs its own 16-bit ordinal.
@@ -599,7 +590,7 @@ impl<C: OrdinalType> Omnigram<C> {
         // The items fill whole blocks, the last of which is padded with zeros.
         let omnigram = &mut omnigram[..len.div_ceil(OrdinalBlockLayout::BLOCK_LEN)];
         let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram);
-        tuples[len..].fill(Zeroable::zeroed());
+        bytemuck::fill_zeroes(&mut tuples[len..]);
 
         // Sorts by counting: tallies every pixel value, turns the tallies
         // into the position of the first item with each value, then places
@@ -627,10 +618,12 @@ impl<C: OrdinalType> Omnigram<C> {
         // Only the values that may occur need positions, and their counts
         // zeroed again for the next tile.
         let [first, rest @ ..] = seen;
-        let ValueRange { lowest, highest } = rest.into_iter().fold(first, ValueRange::merge);
+        let seen = rest
+            .iter()
+            .fold(first, |seen, lane| merge_ranges(&seen, lane));
         let mut position = 0;
-        let counts = &mut counts[lowest..=highest];
-        for (counts, start) in zip(&*counts, &mut positions[lowest..=highest]) {
+        let counts = &mut counts[seen.clone()];
+        for (counts, start) in zip(&*counts, &mut positions[seen]) {
             *start = position;
             position += counts.iter().sum::<u32>();
         }
@@ -894,10 +887,10 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// The pixel values a tile is taken to use before any pixel is seen:
     /// none for a type that tracks them with `mark_seen`, all for a type
     /// with too few values for that to pay off.
-    const UNSEEN_VALUES: ValueRange;
+    const UNSEEN_VALUES: RangeInclusive<usize>;
 
     /// Widens `seen` to include this pixel value, if this type tracks them.
-    fn mark_seen(self, seen: &mut ValueRange);
+    fn mark_seen(self, seen: &mut RangeInclusive<usize>);
 
     /// Required output-block-width multiple: 32 bytes for SIMD friendliness.
     const TILE_WIDTH_ALIGNMENT: usize = 32 / size_of::<Self>();
@@ -959,13 +952,10 @@ impl OrdinalType for u8 {
 
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
-    const UNSEEN_VALUES: ValueRange = ValueRange {
-        lowest: 0,
-        highest: Self::PIXEL_VALUES - 1,
-    };
+    const UNSEEN_VALUES: RangeInclusive<usize> = 0..=Self::PIXEL_VALUES - 1;
 
     #[inline]
-    fn mark_seen(self, _seen: &mut ValueRange) {}
+    fn mark_seen(self, _seen: &mut RangeInclusive<usize>) {}
 
     /// Encodes a 16-bit ordinal at the 64-value quantization granularity.
     #[expect(clippy::cast_possible_truncation)]
@@ -1005,27 +995,23 @@ impl OrdinalType for u8 {
 
         // Scans the histogram to find the index of the 'rank'th value.
         let mut upto = 0;
-        let mut pivot = zip(0.., hist)
-            .find_map(|(value, count)| {
-                upto += count;
-                // Count of values below `value`.
-                let count = upto - count;
+        let pivot = zip(0.., hist)
+            .find_map(|(value, in_bin)| {
+                let count = upto;
+                upto += in_bin;
                 (upto >= rank).then_some(Pivot { value, count })
             })
             .unwrap_or_default();
 
-        // Finds the exact solution in the omnigram and writes to output.
-        // TODO: This is slight overkill. We know the solution is in the
-        // next 64 values of the omnigram, so we could find it without the full
-        // SearchUpDown logic. Also, we don't need to write the cardinal value to the
-        // output, since it was already written by the previous tile.
+        // A quantized value covers exactly one block of the omnigram, so the
+        // exact solution is the window's member of the pivot's block that
+        // makes up the rest of the rank.
+        let OrdinalInBlock {
+            block, block_start, ..
+        } = omnigram.block_of(pivot.value.cast_to_u16());
+        let ordinal = block_start + nth_bit_pos_pdep(block.cmp(region), rank - pivot.count);
 
-        let ordinal_output = pivot.as_mut().search_up_down(region, rank, omnigram);
-
-        SolvedColumn {
-            ordinal: ordinal_output,
-            pivot,
-        }
+        SolvedColumn { ordinal, pivot }
     }
 
     /// Resolves a forwarded quantized solution against its source coordinate.
@@ -1081,18 +1067,13 @@ impl OrdinalType for u16 {
 
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
-    const UNSEEN_VALUES: ValueRange = ValueRange {
-        lowest: usize::MAX,
-        highest: 0,
-    };
+    // Empty, and widens to the first value merged into it.
+    const UNSEEN_VALUES: RangeInclusive<usize> = RangeInclusive::new(usize::MAX, 0);
 
     #[inline]
-    fn mark_seen(self, seen: &mut ValueRange) {
+    fn mark_seen(self, seen: &mut RangeInclusive<usize>) {
         let value = self.pixel_value();
-        *seen = seen.merge(ValueRange {
-            lowest: value,
-            highest: value,
-        });
+        *seen = merge_ranges(seen, &(value..=value));
     }
 
     /// Preserves an exact 16-bit ordinal.
@@ -1234,7 +1215,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         // One step per output column after the first.
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
         let transposed = &mut transposed[..steps * kernel_width_ceil];
-        transposed.fill(Zeroable::zeroed());
+        bytemuck::fill_zeroes(transposed);
 
         // The first window sits in the tile's corner, so the kernel's rows and
         // spans are the tile's.
