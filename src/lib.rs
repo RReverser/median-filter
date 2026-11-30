@@ -58,7 +58,7 @@ use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::iter::{once, zip};
 use std::ops::{AddAssign, SubAssign};
-use voracious_radix_sort::{SortKey, famished_sort_unstable_by_key};
+use voracious_radix_sort::{SortKey, famished_sort_by_key};
 use wide::{i16x16, u8x32, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -397,8 +397,10 @@ impl<C: OrdinalType> Omnigram<C> {
 impl<C: OrdinalType> Omnigram<C> {
     /// Builds an ordinal image and inverse lookup from a cardinal tile.
     ///
-    /// Equal-valued pixels may appear in any consistent order because they
-    /// produce the same median value.
+    /// Equal-valued pixels are ranked in raster order. Any order would give
+    /// the same median within one tile, but a solution forwarded to the next
+    /// tile must keep its rank there, so overlapping tiles have to agree on
+    /// the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn transform<O: OrdinalType>(
         cardinal_input: ReadViewGray<C>,
@@ -424,7 +426,8 @@ impl<C: OrdinalType> Omnigram<C> {
             .zip(&mut *tuples)
             .for_each(|(src, dst)| *dst = src);
 
-        famished_sort_unstable_by_key(tuples, |item| item.pixel);
+        // The sort must be stable to keep equal pixels in raster order.
+        famished_sort_by_key(tuples, |item| item.pixel);
 
         debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 

@@ -62,6 +62,19 @@ fn regression_aligned_forwarded_pivot_u16() {
     assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
+// A solution forwarded between tiles must keep its rank among equal pixels,
+// which an unstable sort broke for the largest (256x256) tiles. Unlike the
+// random images below, this one is larger than the window, so the result
+// isn't just the zero padding.
+#[test]
+fn regression_forwarded_ties_in_full_tile() {
+    let img = image::open("examples/rincon.png").unwrap().to_luma8();
+    let img = image::imageops::crop_imm(&img, 700, 700, 160, 160).to_image();
+    let cpp = ffi::median_filter_u8(&img, 96);
+    let rust = median_filter(&img, 96);
+    assert!(rust == cpp);
+}
+
 // Note: Rust is a port of `fast_isotropic_median_filter_simple.cc`, but the
 // reference here is the full C++ implementation. The two only differ in how
 // ordinals are quantized: the full one switches `u8` images to 16-bit ordinals
