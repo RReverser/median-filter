@@ -277,10 +277,8 @@ struct TileScratch<O, C: OrdinalType> {
     ordinal_image: [O; MAX_TILE_PIXELS],
     /// The current tile's omnigram.
     omnigram: [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
-    /// How many pixels of the tile being sorted have each value, kept zero
-    /// between sorts.
-    sort_counts: C::PerValue<u32>,
-    /// The next free position for each pixel value that occurs.
+    /// For each pixel value, first how many pixels of the tile being sorted
+    /// have it, then the next free position for it. Kept zero between sorts.
     sort_positions: C::PerValue<u32>,
 }
 
@@ -596,7 +594,6 @@ impl<C: OrdinalType> Omnigram<C> {
         let TileScratch {
             ordinal_image,
             omnigram,
-            sort_counts: counts,
             sort_positions: positions,
         } = scratch;
 
@@ -617,20 +614,17 @@ impl<C: OrdinalType> Omnigram<C> {
         let mut seen = C::UNSEEN_VALUES;
         for pixels in cardinal_input.rows() {
             for &pixel in pixels {
-                counts[pixel.pixel_value()] += 1;
+                positions[pixel.pixel_value()] += 1;
                 pixel.mark_seen(&mut seen);
             }
         }
 
-        // Only the values that may occur need positions, and their counts
-        // zeroed again for the next tile.
+        // Turns the count of each value that may occur into the position of
+        // its first item.
         let mut position = 0;
-        let counts = &mut counts[seen.clone()];
-        for (counts, start) in zip(&*counts, &mut positions[seen]) {
-            *start = position;
-            position += *counts;
+        for entry in &mut positions[seen.clone()] {
+            position += std::mem::replace(entry, position);
         }
-        bytemuck::fill_zeroes(counts);
 
         // Places the items, writing the ordinal image along the way.
         for (y, (pixels, ordinals)) in
@@ -658,6 +652,9 @@ impl<C: OrdinalType> Omnigram<C> {
                 place(x, pixel, position, ordinal);
             }
         }
+
+        // Leaves the table zeroed for the next tile.
+        bytemuck::fill_zeroes(&mut positions[seen]);
 
         OrdinalTile {
             omnigram: Self::wrap_ref(omnigram),
