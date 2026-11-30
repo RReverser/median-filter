@@ -1,6 +1,15 @@
 fn main() {
     #[cfg(feature = "test")]
     {
+        // Checkouts that don't populate submodules (e.g. `git worktree add`) lack the C++ sources.
+        if !std::path::Path::new("tests/abseil-cpp/CMakeLists.txt").exists() {
+            let status = std::process::Command::new("git")
+                .args(["submodule", "update", "--init", "--recursive"])
+                .status()
+                .expect("failed to run `git submodule update`");
+            assert!(status.success(), "`git submodule update` failed: {status}");
+        }
+
         let dst = cmake::Config::new("tests/abseil-cpp")
             .define("CMAKE_CXX_STANDARD", "17")
             .build();
