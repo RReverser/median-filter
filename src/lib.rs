@@ -46,14 +46,13 @@ use arrayvec::ArrayVec;
 use bytemuck::{Pod, TransparentWrapper, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
-use num_traits::PrimInt;
 use rayon::prelude::*;
 use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
 use std::iter::{once, repeat_n, zip};
-use std::ops::{AddAssign, Range, SubAssign};
+use std::ops::Range;
 use wide::{i8x64, i16x16, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -299,7 +298,7 @@ fn next_positions<const N: usize>(positions: &mut [u32], values: [usize; N]) -> 
 }
 
 /// Stores a tile-local x/y coordinate in two bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Zeroable)]
 #[repr(transparent)]
 struct PackedCoord(u16);
 
@@ -375,7 +374,7 @@ impl<'a> CircularRegion<'a> {
 }
 
 /// Associates a cardinal pixel value with its source coordinate.
-#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Zeroable)]
 #[repr(C, align(4))]
 struct OmnigramItem<C> {
     pixel: C,
@@ -524,7 +523,7 @@ impl<C: OrdinalType> Omnigram<C> {
 
         // Every pixel gets an ordinal below, so stale contents don't matter.
         ordinal_image.resize(len, O::zeroed());
-        let ordinal_output = &mut ordinal_image[..];
+        let ordinal_output = ordinal_image.as_mut_slice();
 
         // The items fill whole blocks, the last of which is padded with zeros.
         let block_len = usize::from(OrdinalBlockLayout::ORDINALS_PER_BLOCK);
@@ -746,19 +745,7 @@ impl<O: OrdinalType> Pivot<O> {
 }
 
 /// Defines storage conversions and window operations for ordinal encodings.
-trait OrdinalType:
-    'static
-    + Pod
-    + PrimInt
-    + Display
-    + Debug
-    + AddAssign
-    + SubAssign
-    + Default
-    + image::Primitive
-    + Sync
-    + Send
-{
+trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// Number of distinct values of this type when it holds a pixel.
     const PIXEL_VALUES: usize = 1 << (8 * size_of::<Self>());
 
@@ -857,18 +844,15 @@ impl OrdinalType for u8 {
         }
 
         // Scans the histogram to find the index of the 'rank'th value.
-        let mut ct = 0;
-        let mut pivot = Pivot::default();
-        for (h, i) in hist.iter().zip(0..) {
-            ct += h;
-            if ct >= rank {
-                pivot = Pivot {
-                    value: i,
-                    count: ct - h, // Count of values below 'i'.
-                };
-                break;
-            }
-        }
+        let mut upto = 0;
+        let mut pivot = zip(0.., hist)
+            .find_map(|(value, count)| {
+                upto += count;
+                // Count of values below `value`.
+                let count = upto - count;
+                (upto >= rank).then_some(Pivot { value, count })
+            })
+            .unwrap_or_default();
 
         // Finds the exact solution in the omnigram and writes to output.
         // TODO: This is slight overkill. We know the solution is in the
@@ -1188,9 +1172,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// the kernel diameter.
     ///
     /// Non-empty `offsets` hold the first row's solutions as forwarded by the
-    /// previous tile. When `has_next_tile` is set, the last row is not written
-    /// to the output but forwarded through `offsets` instead; otherwise
-    /// `offsets` are left empty.
+    /// previous tile. When `has_next_tile` is set, the input extends one row
+    /// further down, and that row's solutions are forwarded through `offsets`
+    /// instead of being written; otherwise `offsets` are left empty.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn apply<O: OrdinalType>(
         self,
@@ -1200,9 +1184,11 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         cardinal_output: &mut [&mut [C]],
     ) {
         let output_width = ordinal_input.cols - self.kernel.diameter();
-        let output_height = cardinal_output.len();
         // Consistency checks.
-        debug_assert_eq!(ordinal_input.rows, output_height + self.kernel.diameter());
+        debug_assert_eq!(
+            ordinal_input.rows,
+            cardinal_output.len() + usize::from(has_next_tile) + self.kernel.diameter()
+        );
         debug_assert!(output_width <= MedianFilter::MAX_OUTPUT_TILE_COLS);
 
         let mut output_rows = cardinal_output.iter_mut().map(|row| &mut **row);
@@ -1225,13 +1211,12 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         // Every row after the first slides the windows down by one pixel, so
         // it reads the rows of the windows above it plus one more.
         let mut rows = zip(1.., ordinal_input.row_windows(self.kernel.diameter() + 2));
-        let main_row_count = output_height - 1 - usize::from(has_next_tile);
 
         {
             let _span = tracing::debug_span!("process_main_rows").entered();
-            for ((row, ordinal_input), cardinal_output) in
-                zip(rows.by_ref().take(main_row_count), output_rows)
-            {
+            // Output rows first: once they run out, the next window is left
+            // for the forwarded row below.
+            for (cardinal_output, (row, ordinal_input)) in zip(output_rows, rows.by_ref()) {
                 let solutions = self.solve_row(ordinal_input, row, &mut pivot);
                 for (cardinal_output, (_, ordinal)) in zip(cardinal_output, solutions) {
                     *cardinal_output = self.omnigram.pixel(ordinal);
@@ -1240,7 +1225,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         }
 
         // If this is not the last tile in the column, finds the offset of the
-        // solution for each output pixel in the last row.
+        // solution for each pixel of the row below, the next tile's first.
         if has_next_tile {
             let _span = tracing::debug_span!("process_last_row_offsets").entered();
             let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
@@ -1287,7 +1272,8 @@ struct MedianFilter {
 struct TileLayout {
     /// Width of one column of output tiles.
     tile_cols: usize,
-    /// Height of one output tile.
+    /// Number of output rows one tile solves, including the one it may
+    /// forward to the next tile instead of writing.
     tile_rows: usize,
     /// Number of output rows covered by one block of vertically adjacent tiles.
     block_rows: usize,
@@ -1333,9 +1319,8 @@ impl MedianFilter {
             1,
             Self::TARGET_OUTPUT_PIXELS_PER_BLOCK / (tile_cols * tile_rows),
         );
-        // Tiles that feed solutions forward overlap by one output row.
-        let overlap = usize::from(Self::FEED_FORWARD);
-        let block_rows = tiles_per_block * (tile_rows - overlap) + overlap;
+        // A tile that feeds solutions forward leaves its last row to the next.
+        let block_rows = tiles_per_block * (tile_rows - usize::from(Self::FEED_FORWARD));
 
         TileLayout {
             tile_cols,
@@ -1357,32 +1342,33 @@ impl MedianFilter {
         scratch: &mut TileScratch<O, C>,
     ) {
         let diameter = self.kernel.diameter();
-        let output_block_height = output_rows.len();
-        debug_assert_eq!(input_block.rows, output_block_height + diameter);
+        debug_assert_eq!(input_block.rows, output_rows.len() + diameter);
 
-        // Solutions forwarded from each tile's last row to the next tile.
+        // Solutions forwarded from each tile to the next: a tile also solves
+        // the first row of the tile below it, which starts from those.
         let mut pixel_offsets = ForwardedOffsets::new();
+        let overlap = usize::from(Self::FEED_FORWARD);
 
         // Steps down the column of tiles, processing them sequentially.
-        let mut row = 0;
-        while row < output_block_height {
-            let out_tile_height = min(tile_rows, output_block_height - row);
-            let in_tile_height = out_tile_height + diameter;
-            let has_next_tile = Self::FEED_FORWARD && row + tile_rows < output_block_height;
+        let written_rows = tile_rows - overlap;
+        let block_rows = output_rows.len();
+        for (top, output_tile) in zip(
+            (0..).step_by(written_rows),
+            output_rows.chunks_mut(written_rows),
+        ) {
+            let has_next_tile = Self::FEED_FORWARD && top + written_rows < block_rows;
+            let solved_rows = output_tile.len() + usize::from(has_next_tile);
 
-            let input_tile = input_block.sub(row..row + in_tile_height, 0..input_block.cols);
+            let input_tile =
+                input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
             let (omnigram, ordinal_input) = Omnigram::transform(input_tile, scratch);
 
             OrdinalFilter::new(&self.kernel, 0.5, omnigram).apply::<O>(
                 ordinal_input,
                 has_next_tile,
                 &mut pixel_offsets,
-                &mut output_rows[row..][..out_tile_height],
+                output_tile,
             );
-
-            // If not last tile in column, sets up next tile to overlap one row
-            // to process encoded solutions.
-            row += tile_rows - usize::from(has_next_tile);
         }
     }
 
@@ -1425,9 +1411,10 @@ impl MedianFilter {
                         let left = block * tile_cols;
                         // Every output region reads the same region of the
                         // padded input, extended by the kernel diameter.
+                        let width = min(tile_cols, cols - left);
                         let input_block = input.sub(
                             top..top + output_rows.len() + diameter,
-                            left..left + output_rows[0].len() + diameter,
+                            left..left + width + diameter,
                         );
                         self.process_block::<O, C>(
                             input_block,

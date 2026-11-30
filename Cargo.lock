@@ -924,7 +924,6 @@ dependencies = [
  "itertools 0.15.0",
  "median-filter",
  "mimalloc",
- "num-traits",
  "proptest",
  "rayon",
  "soa-rs",
