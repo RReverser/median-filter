@@ -274,8 +274,7 @@ struct TileScratch<O, C: OrdinalType> {
     /// The current tile's ordinal image, row by row.
     ordinal_image: [O; MAX_TILE_PIXELS],
     /// The current tile's omnigram.
-    omnigram:
-        [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize],
+    omnigram: [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
     /// How many pixels of the tile being sorted have each value, kept zero
     /// between sorts.
     ///
@@ -413,12 +412,15 @@ struct OrdinalBlockLayout;
 impl OrdinalBlockLayout {
     /// Number of ordinal values stored in each block.
     const ORDINALS_PER_BLOCK: u16 = 64;
+
+    /// Number of items stored in each block.
+    const BLOCK_LEN: usize = Self::ORDINALS_PER_BLOCK as usize;
 }
 
 /// Stores one SIMD-sized range of ordinal items.
 #[derive(Clone, Copy, Zeroable)]
 #[repr(C, align(256))]
-struct OmnigramItemBlock<C>([OmnigramItem<C>; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]);
+struct OmnigramItemBlock<C>([OmnigramItem<C>; OrdinalBlockLayout::BLOCK_LEN]);
 
 unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
 
@@ -429,8 +431,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
         let arr = self.0.map(|item| item.coord.xy().map(i16::from));
-        let arr: [i16x16; (OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize * 2) / 16] =
-            bytemuck::must_cast(arr);
+        let arr: [i16x16; (OrdinalBlockLayout::BLOCK_LEN * 2) / 16] = bytemuck::must_cast(arr);
 
         let [col, row] = region.center.xy().map(u32::from);
         let center = u32x8::splat((row << 16) | col);
@@ -453,8 +454,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
         } else {
             // Without them, it is cheaper to narrow all the comparisons to
             // bytes and take two 32-bit masks than eight 8-bit ones.
-            let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
-                bytemuck::must_cast(dist_sqs);
+            let dist_sqs: [i32; OrdinalBlockLayout::BLOCK_LEN] = bytemuck::must_cast(dist_sqs);
             Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
         };
         !outside
@@ -468,7 +468,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     }
 
     /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
-    fn bitmask(flags: [bool; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]) -> u64 {
+    fn bitmask(flags: [bool; OrdinalBlockLayout::BLOCK_LEN]) -> u64 {
         // This weird-looking pattern is to trigger autovectorized simd
         // comparison which produces -1 for true and 0 for false.
         // If we just did i8::from(bool), then extra instruction would
@@ -530,8 +530,7 @@ impl<C: OrdinalType> Omnigram<C> {
         target: PackedCoord,
     ) -> Option<(u16, &OmnigramItemBlock<C>)> {
         let (_, blocks) = self.split_at_ordinal(ordinal);
-        let block_starts =
-            (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into());
+        let block_starts = (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::BLOCK_LEN);
 
         zip(block_starts, blocks)
             .find_map(|(block_start, block)| Some((block_start + block.position(target)?, block)))
@@ -563,11 +562,9 @@ impl<C: OrdinalType> Omnigram<C> {
         let ordinal_image = &mut ordinal_image[..len];
 
         // The items fill whole blocks, the last of which is padded with zeros.
-        let block_len = usize::from(OrdinalBlockLayout::ORDINALS_PER_BLOCK);
-        let omnigram = &mut omnigram[..len.div_ceil(block_len)];
-        let (tuples, padding) =
-            bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram).split_at_mut(len);
-        padding.fill(Zeroable::zeroed());
+        let omnigram = &mut omnigram[..len.div_ceil(OrdinalBlockLayout::BLOCK_LEN)];
+        let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram);
+        tuples[len..].fill(Zeroable::zeroed());
 
         // Sorts by counting: tallies every pixel value, turns the tallies
         // into the position of the first item with each value, then places
