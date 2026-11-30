@@ -933,7 +933,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "voracious_radix_sort",
- "wide 0.8.3",
+ "wide",
 ]
 
 [[package]]
@@ -1609,15 +1609,6 @@ dependencies = [
 
 [[package]]
 name = "safe_arch"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "629516c85c29fe757770fa03f2074cf1eac43d44c02a3de9fc2ef7b0e207dfdd"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
-name = "safe_arch"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
@@ -1701,7 +1692,7 @@ dependencies = [
  "approx",
  "num-complex",
  "num-traits",
- "wide 1.7.1",
+ "wide",
 ]
 
 [[package]]
@@ -1730,16 +1721,18 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "soa-rs"
-version = "0.8.1"
-source = "git+https://github.com/RReverser/soa-rs?branch=generics#44a5fbf7a82d53cf986e10bedc5a026d267f2163"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fb87b04ceb4f6d219582f384337cc1984f77fb29e0e216dde664350e73cf4e4"
 dependencies = [
  "soa-rs-derive",
 ]
 
 [[package]]
 name = "soa-rs-derive"
-version = "0.8.0"
-source = "git+https://github.com/RReverser/soa-rs?branch=generics#44a5fbf7a82d53cf986e10bedc5a026d267f2163"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c2a56e0304a619144c669a64eafeed377b3dd0938bb046ca2c9cef4eb791fdd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1982,9 +1975,9 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "voracious_radix_sort"
-version = "1.2.2"
+version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a26840011ddd3172ced523e372fc18d141e68f3b72a17312e51c5fb80b13fe78"
+checksum = "84f8f990c926f1677e2b6051bb193eb709a090dd9ef4c74bfbc1f2c27a71e640"
 
 [[package]]
 name = "wait-timeout"
@@ -2070,22 +2063,12 @@ dependencies = [
 
 [[package]]
 name = "wide"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13ca908d26e4786149c48efcf6c0ea09ab0e06d1fe3c17dc1b4b0f1ca4a7e788"
-dependencies = [
- "bytemuck",
- "safe_arch 0.9.3",
-]
-
-[[package]]
-name = "wide"
 version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
 dependencies = [
  "bytemuck",
- "safe_arch 1.2.0",
+ "safe_arch",
 ]
 
 [[package]]

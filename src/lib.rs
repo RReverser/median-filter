@@ -39,7 +39,7 @@ use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::ops::{AddAssign, SubAssign};
-use voracious_radix_sort::{RadixKey, Radixable};
+use voracious_radix_sort::{SortKey, famished_sort_unstable_by_key};
 use wide::{i16x16, u8x32, u32x8};
 
 // The fast isotropic median filter is built on several techniques working
@@ -196,8 +196,7 @@ trait OrdinalType:
     + image::Primitive
     + Sync
     + Send
-    + RadixKey
-    + voracious_radix_sort::Dispatcher<OmnigramItem<Self>, Self>
+    + SortKey
 {
     const BLOCK_SIZE: usize;
 
@@ -472,14 +471,6 @@ struct OmnigramItem<C> {
     coord: PackedCoord,
 }
 
-impl<C: OrdinalType> Radixable<C> for OmnigramItem<C> {
-    type Key = C;
-
-    fn key(&self) -> Self::Key {
-        self.pixel
-    }
-}
-
 unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
 
 #[derive(Clone, Copy, Zeroable)]
@@ -556,7 +547,7 @@ fn ordinal_transform_simple<C: OrdinalType, O: OrdinalType>(
 
     // Ties between equal pixels may be ordered arbitrarily: any consistent
     // total order yields the same median value.
-    voracious_radix_sort::voracious_sort(tuples, 8);
+    famished_sort_unstable_by_key(tuples, |item| item.pixel);
 
     debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
