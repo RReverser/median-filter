@@ -84,7 +84,7 @@ enum SearchDirection {
     Downward,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Zeroable)]
 struct PixelOffset {
     dx: i8,
     dy: i8,
@@ -912,7 +912,7 @@ fn process_block<O: OrdinalType, C: OrdinalType>(
     let mut input_ordinal = Gray::<O>::zeros((in_tile_size_y, in_tile_size_x));
 
     // Lookup table for inverse ordinal transform.
-    let mut pixel_offsets = vec![PixelOffset { dx: 0, dy: 0 }; input_block.ncols()];
+    let mut pixel_offsets = bytemuck::zeroed_vec::<PixelOffset>(input_block.ncols());
 
     // Steps down the column of tiles, processing them sequentially.
     // println!("Rust input block = {:?}", input_block.dim());
