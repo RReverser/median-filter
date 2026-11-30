@@ -451,15 +451,11 @@ impl OrdinalType for u8 {
         // original quantized pivot to match.
         debug_assert!(piv.is_multiple_of(OrdinalBlockLayout::ORDINALS_PER_BLOCK));
 
-        let ordinal = omnigram
-            .ordinal_for_coord_from(piv, target)
+        let (ordinal, block) = omnigram
+            .locate_coord_from(piv, target)
             .unwrap_or_else(|| unreachable!());
-        let ordinal_in_block = usize::from(ordinal % OrdinalBlockLayout::ORDINALS_PER_BLOCK);
-        let cmp = omnigram.compare_block(
-            usize::from(ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK),
-            region,
-        );
-        *ct -= count_ones(cmp & !(u64::MAX << ordinal_in_block));
+        let ordinal_in_block = ordinal % OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+        *ct -= count_ones(block.cmp(region) & !(u64::MAX << ordinal_in_block));
         (ordinal, solution)
     }
 
@@ -745,9 +741,14 @@ impl<C: OrdinalType> Omnigram<C> {
 
     /// Finds `target` in the ordinal blocks starting at `ordinal`'s block.
     ///
-    /// `ordinal` is expected to be block-aligned. Returns the exact ordinal if
-    /// that coordinate appears in the remaining blocks.
-    fn ordinal_for_coord_from(&self, ordinal: u16, target: PackedCoord) -> Option<u16> {
+    /// `ordinal` is expected to be block-aligned. Returns the exact ordinal
+    /// and its containing block if that coordinate appears in the remaining
+    /// blocks.
+    fn locate_coord_from(
+        &self,
+        ordinal: u16,
+        target: PackedCoord,
+    ) -> Option<(u16, &OmnigramItemBlock<C>)> {
         let (_, blocks) = self.split_at(usize::from(
             ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK,
         ));
@@ -755,7 +756,7 @@ impl<C: OrdinalType> Omnigram<C> {
             (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into());
 
         zip(block_starts, blocks)
-            .find_map(|(block_start, block)| Some(block_start + block.position(target)?))
+            .find_map(|(block_start, block)| Some((block_start + block.position(target)?, block)))
     }
 }
 
