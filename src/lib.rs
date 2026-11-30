@@ -279,11 +279,7 @@ struct TileScratch<O, C: OrdinalType> {
     omnigram: [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
     /// How many pixels of the tile being sorted have each value, kept zero
     /// between sorts.
-    ///
-    /// Each of four neighbouring pixels counts into its own lane. Neighbouring
-    /// pixels are often equal, and sharing one counter would make each of
-    /// them wait for the previous one's update.
-    sort_counts: C::PerValue<[u32; 4]>,
+    sort_counts: C::PerValue<u32>,
     /// The next free position for each pixel value that occurs.
     sort_positions: C::PerValue<u32>,
 }
@@ -620,8 +616,8 @@ impl<C: OrdinalType> Omnigram<C> {
         // where the type finds that worthwhile.
         let mut seen = C::UNSEEN_VALUES;
         for pixels in cardinal_input.rows() {
-            for (x, &pixel) in pixels.iter().enumerate() {
-                counts[pixel.pixel_value()][x % 4] += 1;
+            for &pixel in pixels {
+                counts[pixel.pixel_value()] += 1;
                 pixel.mark_seen(&mut seen);
             }
         }
@@ -632,7 +628,7 @@ impl<C: OrdinalType> Omnigram<C> {
         let counts = &mut counts[seen.clone()];
         for (counts, start) in zip(&*counts, &mut positions[seen]) {
             *start = position;
-            position += counts.iter().sum::<u32>();
+            position += *counts;
         }
         bytemuck::fill_zeroes(counts);
 
