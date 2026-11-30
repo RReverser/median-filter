@@ -440,9 +440,11 @@ impl<C: OrdinalType> Omnigram<C> {
 
         debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
 
-        for (item, i) in tuples.iter().zip(0..=u16::MAX) {
+        for (i, item) in tuples.iter().enumerate() {
             let [col, row] = item.coord.xy().map(usize::from);
-            ordinal_output[[row, col]] = O::cast_from_u16(i);
+            #[expect(clippy::cast_possible_truncation)]
+            let ordinal = i as u16;
+            ordinal_output[[row, col]] = O::cast_from_u16(ordinal);
         }
 
         Self::wrap_box(output)
