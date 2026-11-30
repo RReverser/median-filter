@@ -51,8 +51,8 @@ use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::Debug;
-use std::iter::{once, repeat_n, zip};
-use std::ops::Range;
+use std::iter::{once, zip};
+use std::ops::{IndexMut, Range, RangeInclusive};
 use wide::{i8x64, i16x16, i32x8, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -198,7 +198,7 @@ impl CircularKernel {
     ///
     /// Each item contains the row index and the first and last included columns.
     #[inline]
-    fn row_spans(&self) -> impl Iterator<Item = (usize, std::ops::RangeInclusive<usize>)> + '_ {
+    fn row_spans(&self) -> impl Iterator<Item = (usize, RangeInclusive<usize>)> + '_ {
         let diameter = self.diameter();
         self.insets.iter().enumerate().map(move |(row, &inset)| {
             let inset = usize::from(inset);
@@ -234,36 +234,48 @@ impl CircularKernel {
     }
 }
 
-/// One entry per possible pixel value in the tables of a counting sort.
-#[derive(Default, Clone, Copy, Soars)]
-struct SortEntry {
-    /// How many pixels have this value, kept zero between sorts.
+/// Inclusive range of pixel values that a tile is known to stay within.
+#[derive(Clone, Copy)]
+struct ValueRange {
+    lowest: usize,
+    highest: usize,
+}
+
+impl ValueRange {
+    /// Returns the smallest range covering both.
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        Self {
+            lowest: min(self.lowest, other.lowest),
+            highest: max(self.highest, other.highest),
+        }
+    }
+}
+
+/// Most pixels an input tile can have: each needs its own 16-bit ordinal.
+const MAX_TILE_PIXELS: usize = 1 << 16;
+
+/// Buffers a worker thread reuses from tile to tile.
+///
+/// All of them are arrays, so their lengths are part of the type, and they
+/// are allocated together.
+#[derive(Zeroable)]
+#[zeroable(bound = "O: Zeroable")]
+struct TileScratch<O, C: OrdinalType> {
+    /// The current tile's ordinal image, row by row.
+    ordinal_image: [O; MAX_TILE_PIXELS],
+    /// The current tile's omnigram.
+    omnigram:
+        [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize],
+    /// How many pixels of the tile being sorted have each value, kept zero
+    /// between sorts.
     ///
     /// Each of four neighbouring pixels counts into its own lane. Neighbouring
     /// pixels are often equal, and sharing one counter would make each of
     /// them wait for the previous one's update.
-    counts: [u32; 4],
-    /// The next free position for this value, if it occurs.
-    position: u32,
-}
-
-/// Buffers a worker thread reuses from tile to tile.
-struct TileScratch<O, C> {
-    /// The current tile's ordinal image, row by row.
-    ordinal_image: Vec<O>,
-    /// The current tile's omnigram.
-    omnigram: Vec<OmnigramItemBlock<C>>,
-    sort_tables: Soa<SortEntry>,
-}
-
-impl<O, C> Default for TileScratch<O, C> {
-    fn default() -> Self {
-        Self {
-            ordinal_image: Vec::new(),
-            omnigram: Vec::new(),
-            sort_tables: Soa::new(),
-        }
-    }
+    sort_counts: C::PerValue<[u32; 4]>,
+    /// The next free position for each pixel value that occurs.
+    sort_positions: C::PerValue<u32>,
 }
 
 /// Takes the next free position of each item's value, for a few items that
@@ -275,7 +287,10 @@ impl<O, C> Default for TileScratch<O, C> {
 /// first and only then writes them back, accounting for repeats within the
 /// group by hand.
 #[inline]
-fn next_positions<const N: usize>(positions: &mut [u32], values: [usize; N]) -> [usize; N] {
+fn next_positions<const N: usize>(
+    positions: &mut impl IndexMut<usize, Output = u32>,
+    values: [usize; N],
+) -> [usize; N] {
     // Reads only: an item goes after the earlier items of the group that
     // share its value, which `positions` does not know about yet.
     let places = std::array::from_fn(|lane| {
@@ -531,16 +546,16 @@ impl<C: OrdinalType> Omnigram<C> {
         let TileScratch {
             ordinal_image,
             omnigram,
-            sort_tables,
+            sort_counts: counts,
+            sort_positions: positions,
         } = scratch;
 
         // Every pixel gets an ordinal below, so stale contents don't matter.
-        ordinal_image.resize(len, O::zeroed());
-        let ordinal_output = ordinal_image.as_mut_slice();
+        let ordinal_image = &mut ordinal_image[..len];
 
         // The items fill whole blocks, the last of which is padded with zeros.
         let block_len = usize::from(OrdinalBlockLayout::ORDINALS_PER_BLOCK);
-        omnigram.resize(len.div_ceil(block_len), Zeroable::zeroed());
+        let omnigram = &mut omnigram[..len.div_ceil(block_len)];
         let (tuples, padding) =
             bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram).split_at_mut(len);
         padding.fill(Zeroable::zeroed());
@@ -549,27 +564,12 @@ impl<C: OrdinalType> Omnigram<C> {
         // into the position of the first item with each value, then places
         // the items in raster order. Equal pixels thus stay in raster order.
 
-        // Reslicing to a length known at compile time lets indexing by a
-        // pixel value skip its bounds check.
-        if sort_tables.len() != C::PIXEL_VALUES {
-            *sort_tables = repeat_n(SortEntry::default(), C::PIXEL_VALUES).collect();
-        }
-        let tables = sort_tables.slices_mut();
-        let counts = &mut tables.counts[..C::PIXEL_VALUES];
-        let positions = &mut tables.position[..C::PIXEL_VALUES];
-
-        // With many possible values, tracks which of them the tile uses, so
-        // that only those need positions (and zeroing afterwards).
-        let track_range = C::PIXEL_VALUES > 256;
-        let mut lane_ranges = [(usize::MAX, 0); 4];
+        // Counts the pixels with each value, noting which values occur at all
+        // where the type finds that worthwhile.
+        let mut seen = [C::UNSEEN_VALUES; 4];
         let mut count = |lane: usize, pixel: C| {
-            let value = pixel.pixel_value();
-            counts[value][lane] += 1;
-            if track_range {
-                let (lowest, highest) = &mut lane_ranges[lane];
-                *lowest = min(*lowest, value);
-                *highest = max(*highest, value);
-            }
+            counts[pixel.pixel_value()][lane] += 1;
+            pixel.mark_seen(&mut seen[lane]);
         };
         for pixels in cardinal_input.rows() {
             let (quads, rest) = pixels.as_chunks::<4>();
@@ -583,15 +583,10 @@ impl<C: OrdinalType> Omnigram<C> {
             }
         }
 
-        let (lowest, highest) = if track_range {
-            lane_ranges
-                .iter()
-                .fold((usize::MAX, 0), |(lowest, highest), range| {
-                    (min(lowest, range.0), max(highest, range.1))
-                })
-        } else {
-            (0, C::PIXEL_VALUES - 1)
-        };
+        // Only the values that may occur need positions, and their counts
+        // zeroed again for the next tile.
+        let [first, rest @ ..] = seen;
+        let ValueRange { lowest, highest } = rest.into_iter().fold(first, ValueRange::merge);
         let mut position = 0;
         for (counts, start) in zip(
             &mut counts[lowest..=highest],
@@ -604,7 +599,7 @@ impl<C: OrdinalType> Omnigram<C> {
 
         // Places the items, writing the ordinal image along the way.
         for (y, (pixels, ordinals)) in
-            zip(cardinal_input.rows(), ordinal_output.chunks_exact_mut(cols)).enumerate()
+            zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
             let mut place = |x: usize, pixel: C, position: usize, ordinal: &mut O| {
                 let coord = PackedCoord::new(x, y);
@@ -765,6 +760,19 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
     fn pixel_value(self) -> usize;
 
+    /// An array with one `T` per possible pixel value.
+    type PerValue<T: Zeroable>: Zeroable
+        + IndexMut<usize, Output = T>
+        + IndexMut<RangeInclusive<usize>, Output = [T]>;
+
+    /// The pixel values a tile is taken to use before any pixel is seen:
+    /// none for a type that tracks them with `mark_seen`, all for a type
+    /// with too few values for that to pay off.
+    const UNSEEN_VALUES: ValueRange;
+
+    /// Widens `seen` to include this pixel value, if this type tracks them.
+    fn mark_seen(self, seen: &mut ValueRange);
+
     /// Required output-block-width multiple: 32 bytes for SIMD friendliness.
     const TILE_WIDTH_ALIGNMENT: usize = 32 / size_of::<Self>();
 
@@ -817,9 +825,20 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
 impl OrdinalType for u8 {
     const ORDINAL_SHIFT: usize = 6;
 
+    #[inline]
     fn pixel_value(self) -> usize {
         usize::from(self)
     }
+
+    type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
+
+    const UNSEEN_VALUES: ValueRange = ValueRange {
+        lowest: 0,
+        highest: Self::PIXEL_VALUES - 1,
+    };
+
+    #[inline]
+    fn mark_seen(self, _seen: &mut ValueRange) {}
 
     /// Encodes a 16-bit ordinal at the 64-value quantization granularity.
     #[expect(clippy::cast_possible_truncation)]
@@ -921,8 +940,25 @@ impl OrdinalType for u8 {
 }
 
 impl OrdinalType for u16 {
+    #[inline]
     fn pixel_value(self) -> usize {
         usize::from(self)
+    }
+
+    type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
+
+    const UNSEEN_VALUES: ValueRange = ValueRange {
+        lowest: usize::MAX,
+        highest: 0,
+    };
+
+    #[inline]
+    fn mark_seen(self, seen: &mut ValueRange) {
+        let value = self.pixel_value();
+        *seen = seen.merge(ValueRange {
+            lowest: value,
+            highest: value,
+        });
     }
 
     /// Preserves an exact 16-bit ordinal.
@@ -1419,7 +1455,7 @@ impl MedianFilter {
                 }
 
                 blocks.into_par_iter().enumerate().for_each_init(
-                    TileScratch::default,
+                    bytemuck::zeroed_box::<TileScratch<O, C>>,
                     |scratch, (block, mut output_rows)| {
                         let left = block * tile_cols;
                         // Every output region reads the same region of the
