@@ -35,7 +35,6 @@
     unused_qualifications
 )]
 #![expect(
-    clippy::needless_pass_by_value, // ndarray views are already ref-like
     clippy::expl_impl_clone_on_copy, // triggers inside Soars derived code
 )]
 
@@ -47,18 +46,16 @@ use arrayvec::ArrayVec;
 use bytemuck::{Pod, TransparentWrapper, TransparentWrapperAlloc, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
-use ndarray::parallel::prelude::*;
-use ndarray::{
-    Array2 as Gray, ArrayRef2, ArrayView2 as ReadViewGray, ArrayViewMut1,
-    ArrayViewMut2 as WriteViewGray, Axis, s,
-};
 use num_traits::PrimInt;
+use rayon::prelude::*;
 use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
 use std::iter::{once, zip};
-use std::ops::{AddAssign, SubAssign};
+use std::ops::{AddAssign, Range, SubAssign};
+use std::slice::ChunksExact;
+use std::sync::Mutex;
 use voracious_radix_sort::{SortKey, famished_sort_by_key};
 use wide::{i16x16, u8x32, u32x8};
 
@@ -89,6 +86,56 @@ fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
         }
     }
     0
+}
+
+/// Borrows a rectangle of a row-major image, each row of which is a slice.
+#[derive(Clone, Copy)]
+struct View<'a, T> {
+    /// The image's pixels from the rectangle's first one onwards.
+    data: &'a [T],
+    /// Distance in `data` between the starts of consecutive rows.
+    stride: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl<'a, T: Copy> View<'a, T> {
+    /// Views all of `data` as rows of `cols` pixels.
+    const fn new(data: &'a [T], cols: usize) -> Self {
+        Self {
+            data,
+            stride: cols,
+            rows: data.len() / cols,
+            cols,
+        }
+    }
+
+    /// Returns row `y` of the rectangle.
+    fn row(self, y: usize) -> &'a [T] {
+        debug_assert!(y < self.rows);
+        &self.data[y * self.stride..][..self.cols]
+    }
+
+    /// Iterates over the rectangle's rows from top to bottom.
+    fn rows(self) -> impl Iterator<Item = &'a [T]> {
+        (0..self.rows).map(move |y| self.row(y))
+    }
+
+    /// Narrows the view to the given rows and columns.
+    fn sub(self, rows: Range<usize>, cols: Range<usize>) -> Self {
+        assert!(rows.end <= self.rows && cols.end <= self.cols);
+        Self {
+            data: &self.data[rows.start * self.stride + cols.start..],
+            stride: self.stride,
+            rows: rows.len(),
+            cols: cols.len(),
+        }
+    }
+
+    /// Iterates over every run of `rows` consecutive rows, from top to bottom.
+    fn row_windows(self, rows: usize) -> impl Iterator<Item = Self> {
+        (rows..=self.rows).map(move |end| self.sub(end - rows..end, 0..self.cols))
+    }
 }
 
 /// Stores the radius-derived geometry shared by all filter tiles.
@@ -264,12 +311,11 @@ impl<'a> CircularRegion<'a> {
     }
 
     /// Iterates over the runs of `image` pixels covered by each row of the region.
-    fn rows<'i, T>(self, image: ReadViewGray<'i, T>) -> impl Iterator<Item = &'i [T]> + 'i
+    fn rows<'i, T: Copy>(self, image: View<'i, T>) -> impl Iterator<Item = &'i [T]> + 'i
     where
         'a: 'i,
     {
-        self.row_spans()
-            .map(move |(y, span)| image.slice_move(s![y, span]).to_slice().unwrap())
+        self.row_spans().map(move |(y, span)| &image.row(y)[span])
     }
 }
 
@@ -409,25 +455,23 @@ impl<C: OrdinalType> Omnigram<C> {
     /// tile must keep its rank there, so overlapping tiles have to agree on
     /// the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn transform<O: OrdinalType>(
-        cardinal_input: ReadViewGray<C>,
-        mut ordinal_output: WriteViewGray<O>,
-    ) -> Box<Self> {
-        debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
+    fn transform<O: OrdinalType>(cardinal_input: View<C>, ordinal_output: &mut [O]) -> Box<Self> {
+        let cols = cardinal_input.cols;
+        debug_assert_eq!(cardinal_input.rows * cols, ordinal_output.len());
 
         let mut output = bytemuck::allocation::zeroed_slice_box(
-            cardinal_input
+            ordinal_output
                 .len()
                 .div_ceil(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into()),
         );
 
         let tuples: &mut [OmnigramItem<C>] =
-            &mut bytemuck::must_cast_slice_mut(&mut output)[..cardinal_input.len()];
+            &mut bytemuck::must_cast_slice_mut(&mut output)[..ordinal_output.len()];
 
         // Fills whole rows at a time so that the inner loop vectorises.
-        let item_rows = tuples.chunks_exact_mut(cardinal_input.ncols());
+        let item_rows = tuples.chunks_exact_mut(cols);
         for (y, (pixels, items)) in zip(cardinal_input.rows(), item_rows).enumerate() {
-            for (x, (&pixel, item)) in zip(pixels.to_slice().unwrap(), items).enumerate() {
+            for (x, (&pixel, item)) in zip(pixels, items).enumerate() {
                 *item = OmnigramItem {
                     pixel,
                     coord: PackedCoord::new(x, y),
@@ -444,7 +488,7 @@ impl<C: OrdinalType> Omnigram<C> {
             let [col, row] = item.coord.xy().map(usize::from);
             #[expect(clippy::cast_possible_truncation)]
             let ordinal = i as u16;
-            ordinal_output[[row, col]] = O::cast_from_u16(ordinal);
+            ordinal_output[row * cols + col] = O::cast_from_u16(ordinal);
         }
 
         Self::wrap_box(output)
@@ -554,22 +598,14 @@ impl<O: OrdinalType> Pivot<O> {
     ///
     /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn update_counts(
-        ordinal_input: ReadViewGray<O>,
-        kernel: &CircularKernel,
-        pivot: &mut Soa<Self>,
-    ) {
+    fn update_counts(ordinal_input: View<O>, kernel: &CircularKernel, pivot: &mut Soa<Self>) {
         let pivot_len = pivot.len();
         let pivot = pivot.slices_mut();
 
         // The circle is symmetric, so its row spans double as column spans.
-        for (columns, (_, span)) in ordinal_input
-            .axis_windows(Axis(1), pivot_len)
-            .into_iter()
-            .zip(kernel.row_spans())
-        {
-            let leaving = columns.row(*span.start()).to_slice().unwrap();
-            let entering = columns.row(*span.end() + 1).to_slice().unwrap();
+        for (col, span) in kernel.row_spans() {
+            let leaving = &ordinal_input.row(*span.start())[col..][..pivot_len];
+            let entering = &ordinal_input.row(*span.end() + 1)[col..][..pivot_len];
 
             // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
             // Iterating over native slices works 15-18% better.
@@ -623,7 +659,7 @@ trait OrdinalType:
     /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
     /// quantized pivot and count values in `pivot` and `count`.
     fn solve_first_pixel<C: OrdinalType>(
-        ordinal_input: ReadViewGray<Self>,
+        ordinal_input: View<Self>,
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -678,7 +714,7 @@ impl OrdinalType for u8 {
     /// Returns the exact ordinal with the quantized pivot and below-pivot count.
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel<C: OrdinalType>(
-        ordinal_input: ReadViewGray<Self>,
+        ordinal_input: View<Self>,
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -774,7 +810,7 @@ impl OrdinalType for u16 {
     /// Returns the exact ordinal with a 64-value-aligned pivot and count.
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel<C: OrdinalType>(
-        ordinal_input: ReadViewGray<Self>,
+        ordinal_input: View<Self>,
         rank: u16,
         _omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
@@ -876,32 +912,36 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     fn transpose_first_rows<O: OrdinalType>(
         &self,
-        ordinal_input: ReadViewGray<O>,
-    ) -> (Gray<O>, Gray<O>) {
+        ordinal_input: View<O>,
+    ) -> (usize, Vec<O>, Vec<O>) {
+        // Padded with zeros, which count equally on both sides, so that
+        // sums over the transposed rows need no scalar remainder.
         let kernel_width_ceil = (self.kernel.diameter() + 1).next_multiple_of(16);
 
-        let output_width = ordinal_input.ncols() - self.kernel.diameter();
+        let output_width = ordinal_input.cols - self.kernel.diameter();
         let region = self.kernel.region_at_output(0, 0);
 
         // The last output column only ever reads the left pixels of its predecessor.
         let left_width = output_width - 1;
-        let mut pixels_left = Gray::<O>::zeros((left_width, kernel_width_ceil));
-        let mut pixels_right = Gray::<O>::zeros((output_width, kernel_width_ceil));
+        let mut pixels_left = bytemuck::zeroed_vec::<O>(left_width * kernel_width_ceil);
+        let mut pixels_right = bytemuck::zeroed_vec::<O>(output_width * kernel_width_ceil);
 
-        for ((y, span), mut pixels_left, mut pixels_right) in izip!(
-            region.row_spans(),
-            pixels_left.columns_mut(),
-            pixels_right.columns_mut(),
-        ) {
+        for (kernel_row, (y, span)) in region.row_spans().enumerate() {
             let row = ordinal_input.row(y);
             let (left_start, right_start) = span.into_inner();
 
             // Shears/transposes the row into the buffers.
-            pixels_left.assign(&row.slice(s![left_start..left_start + left_width]));
-            pixels_right.assign(&row.slice(s![right_start..right_start + output_width]));
+            for (pixels, dst) in [
+                (&row[left_start..][..left_width], &mut pixels_left),
+                (&row[right_start..][..output_width], &mut pixels_right),
+            ] {
+                for (&pixel, dst) in zip(pixels, dst.chunks_exact_mut(kernel_width_ceil)) {
+                    dst[kernel_row] = pixel;
+                }
+            }
         }
 
-        (pixels_left, pixels_right)
+        (kernel_width_ceil, pixels_left, pixels_right)
     }
 
     /// Produces the first output row and initializes each column's pivot state.
@@ -910,13 +950,14 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn solve_first_row<O: OrdinalType>(
         &self,
-        ordinal_input: ReadViewGray<O>,
-        cardinal_output: ArrayViewMut1<C>,
+        ordinal_input: View<O>,
+        cardinal_output: &mut [C],
     ) -> Soa<Pivot<O>> {
         debug_assert!(cardinal_output.len().is_multiple_of(O::BLOCK_SIZE));
 
-        let mut rest_output = cardinal_output.into_iter();
-        let first_output = rest_output.next().expect("output tile is empty");
+        let (first_output, rest_output) = cardinal_output
+            .split_first_mut()
+            .expect("output tile is empty");
 
         let first_region = self.kernel.region_at_output(0, 0);
         let (ordinal_output, mut cur_pivot) =
@@ -925,7 +966,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
-        let (pixels_left, pixels_right) = self.transpose_first_rows(ordinal_input);
+        let (kernel_width, pixels_left, pixels_right) = self.transpose_first_rows(ordinal_input);
 
         // Walks across the row, updating pivot and count for each output pixel:
         // each step drops the previous column's left pixels and adds its own
@@ -934,13 +975,10 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         let steps = izip!(
             1..,
             rest_output,
-            pixels_left.rows(),
-            pixels_right.rows().into_iter().skip(1),
+            pixels_left.chunks_exact(kernel_width),
+            pixels_right.chunks_exact(kernel_width).skip(1),
         )
         .map(|(col, cardinal_output, pixels_left, pixels_right)| {
-            let pixels_left = pixels_left.to_slice().unwrap();
-            let pixels_right = pixels_right.to_slice().unwrap();
-
             let count_diff = zip(pixels_left, pixels_right)
                 .map(|(left, right)| {
                     i16::from(*right < cur_pivot.value) - i16::from(*left < cur_pivot.value)
@@ -968,9 +1006,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn resume_first_row<O: OrdinalType>(
         &self,
-        ordinal_input: ReadViewGray<O>,
+        ordinal_input: View<O>,
         offsets: impl Iterator<Item = PixelOffset>,
-        cardinal_output: ArrayViewMut1<C>,
+        cardinal_output: &mut [C],
     ) -> Soa<Pivot<O>> {
         izip!(0.., cardinal_output, offsets)
             .map(|(col, cardinal_output, offset)| {
@@ -979,7 +1017,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
                 let [target_x, target_y] = target.xy().map(usize::from);
 
                 let (ordinal_output, pivot) = O::incorporate_forwarded_solution(
-                    ordinal_input[[target_y, target_x]],
+                    ordinal_input.row(target_y)[target_x],
                     target,
                     self.rank,
                     self.omnigram,
@@ -1015,6 +1053,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
 
     /// Produces cardinal values for an ordinal tile and maintains its edge offsets.
     ///
+    /// `cardinal_output` holds the output rows back to back, each narrower than
+    /// the input by the kernel diameter.
+    ///
     /// Non-empty `offsets` hold the first row's solutions as forwarded by the
     /// previous tile. When `has_next_tile` is set, the last row is not written
     /// to the output but forwarded through `offsets` instead; otherwise
@@ -1022,20 +1063,18 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn apply<O: OrdinalType>(
         self,
-        ordinal_input: ReadViewGray<O>,
+        ordinal_input: View<O>,
         has_next_tile: bool,
         offsets: &mut ForwardedOffsets,
-        mut cardinal_output: WriteViewGray<C>,
+        cardinal_output: &mut [C],
     ) {
-        let (input_height, input_width) = ordinal_input.dim();
-        let (output_height, output_width) = cardinal_output.dim();
+        let output_width = ordinal_input.cols - self.kernel.diameter();
+        let output_height = ordinal_input.rows - self.kernel.diameter();
         // Consistency checks.
-        debug_assert_eq!(input_width - output_width, input_height - output_height);
-        debug_assert!((input_width - output_width).is_multiple_of(2));
-        debug_assert!((input_height - output_height).is_multiple_of(2));
+        debug_assert_eq!(cardinal_output.len(), output_width * output_height);
         debug_assert!(output_width <= MedianFilter::MAX_OUTPUT_TILE_COLS);
 
-        let mut output_rows = cardinal_output.rows_mut().into_iter();
+        let mut output_rows = cardinal_output.chunks_exact_mut(output_width);
         let first_output_row = output_rows.next().expect("output tile is empty");
 
         // Pivots and Counts. The "pivot" for each output column is a brightness
@@ -1054,10 +1093,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
 
         // Every row after the first slides the windows down by one pixel, so
         // it reads the rows of the windows above it plus one more.
-        let mut rows = zip(
-            1..,
-            ordinal_input.axis_windows(Axis(0), self.kernel.diameter() + 2),
-        );
+        let mut rows = zip(1.., ordinal_input.row_windows(self.kernel.diameter() + 2));
         let main_row_count = output_height - 1 - usize::from(has_next_tile);
 
         {
@@ -1092,7 +1128,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// starts at the top row of the previous output row's windows.
     fn solve_row<O: OrdinalType>(
         &self,
-        ordinal_input: ReadViewGray<O>,
+        ordinal_input: View<O>,
         row: usize,
         pivot: &mut Soa<Pivot<O>>,
     ) -> impl Iterator<Item = (CircularRegion<'a>, u16)> {
@@ -1177,24 +1213,27 @@ impl MedianFilter {
         }
     }
 
-    /// Processes an output block whose width is a multiple of
+    /// Processes a block whose output width is a multiple of
     /// `O::TILE_WIDTH_ALIGNMENT` as a sequence of overlapping tiles.
     ///
-    /// Forwards the shared edge row between vertically adjacent tiles.
+    /// Passes each tile's finished rows to `write_rows`, along with the index
+    /// of the first of them within the block. The shared edge row is forwarded
+    /// between vertically adjacent tiles.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn process_tiles<O: OrdinalType, C: OrdinalType>(
         &self,
-        input_block: &ArrayRef2<C>,
+        input_block: View<C>,
         tile_rows: usize,
-        output_block: &mut ArrayRef2<C>,
+        mut write_rows: impl FnMut(usize, ChunksExact<C>),
     ) {
         let diameter = self.kernel.diameter();
-        let output_block_height = output_block.nrows();
-        debug_assert_eq!(input_block.ncols(), output_block.ncols() + diameter);
-        debug_assert_eq!(input_block.nrows(), output_block_height + diameter);
+        let input_cols = input_block.cols;
+        let output_cols = input_cols - diameter;
+        let output_block_height = input_block.rows - diameter;
 
         // Allocates buffers for this thread.
-        let mut input_ordinal = Gray::<O>::zeros((tile_rows + diameter, input_block.ncols()));
+        let mut input_ordinal = bytemuck::zeroed_vec::<O>((tile_rows + diameter) * input_cols);
+        let mut output_tile = bytemuck::zeroed_vec::<C>(tile_rows * output_cols);
 
         // Solutions forwarded from each tile's last row to the next tile.
         let mut pixel_offsets = ForwardedOffsets::new();
@@ -1206,73 +1245,70 @@ impl MedianFilter {
             let in_tile_height = out_tile_height + diameter;
             let has_next_tile = Self::FEED_FORWARD && row + tile_rows < output_block_height;
 
-            let input_tile = input_block.slice(s![row..row + in_tile_height, ..]);
-            let output_tile = output_block.slice_mut(s![row..row + out_tile_height, ..]);
-            let mut input_ordinal = input_ordinal.slice_mut(s![..in_tile_height, ..]);
+            let input_tile = input_block.sub(row..row + in_tile_height, 0..input_cols);
+            let input_ordinal = &mut input_ordinal[..in_tile_height * input_cols];
+            let output_tile = &mut output_tile[..out_tile_height * output_cols];
 
-            let omnigram = Omnigram::transform(input_tile, input_ordinal.view_mut());
+            let omnigram = Omnigram::transform(input_tile, input_ordinal);
 
             OrdinalFilter::new(&self.kernel, 0.5, &omnigram).apply::<O>(
-                input_ordinal.view(),
+                View::new(input_ordinal, input_cols),
                 has_next_tile,
                 &mut pixel_offsets,
                 output_tile,
             );
 
-            // If not last tile in column, sets up next tile to overlap one row
-            // to process encoded solutions.
-            row += tile_rows - usize::from(has_next_tile);
+            // If not last tile in column, its last row is left to the next tile,
+            // which overlaps it to process the encoded solutions.
+            let written_rows = out_tile_height - usize::from(has_next_tile);
+            write_rows(
+                row,
+                output_tile[..written_rows * output_cols].chunks_exact(output_cols),
+            );
+            row += written_rows;
         }
     }
 
-    /// Processes an output block of any width.
+    /// Processes a block of any width.
     ///
-    /// Blocks whose width is not SIMD-aligned go through zero-padded copies.
+    /// Passes finished rows to `write_rows` as [`Self::process_tiles`] does.
+    /// The rows may be wider than the block, with extra columns to be ignored.
     fn process_block<O: OrdinalType, C: OrdinalType>(
         &self,
-        input_block: &ArrayRef2<C>,
+        input_block: View<C>,
         tile_rows: usize,
-        output_block: &mut ArrayRef2<C>,
+        write_rows: impl FnMut(usize, ChunksExact<C>),
     ) {
-        let (rows, cols) = output_block.dim();
-        let padded_cols = cols.next_multiple_of(O::TILE_WIDTH_ALIGNMENT);
+        let diameter = self.kernel.diameter();
+        let padded_input_cols =
+            (input_block.cols - diameter).next_multiple_of(O::TILE_WIDTH_ALIGNMENT) + diameter;
 
-        if padded_cols == cols {
-            return self.process_tiles::<O, C>(input_block, tile_rows, output_block);
+        if padded_input_cols == input_block.cols {
+            return self.process_tiles::<O, C>(input_block, tile_rows, write_rows);
         }
 
-        let (input_padded, mut output_padded) = {
-            let _span = tracing::debug_span!("pad_inputs_outputs").entered();
-            let (input_rows, input_cols) = input_block.dim();
-            let mut input_padded = Gray::zeros((input_rows, input_cols + padded_cols - cols));
-            input_padded
-                .slice_mut(s![.., ..input_cols])
-                .assign(input_block);
-            (input_padded, Gray::zeros((rows, padded_cols)))
-        };
-
-        self.process_tiles::<O, C>(&input_padded, tile_rows, &mut output_padded);
-
-        let _span = tracing::debug_span!("unpad_outputs").entered();
-        output_block.assign(&output_padded.slice(s![.., ..cols]));
+        // Tiles need SIMD-aligned widths, so pads the input with zeros.
+        let mut input_padded = bytemuck::zeroed_vec(input_block.rows * padded_input_cols);
+        for (src, dst) in zip(
+            input_block.rows(),
+            input_padded.chunks_exact_mut(padded_input_cols),
+        ) {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        let input_padded = View::new(&input_padded, padded_input_cols);
+        self.process_tiles::<O, C>(input_padded, tile_rows, write_rows);
     }
 
-    /// Filters the image using ordinal type `O`.
+    /// Filters `input` into `output` using ordinal type `O`.
     ///
     /// Splits the output into columns of tiles, and each column into blocks of
-    /// tiles, which are processed in parallel.
+    /// tiles. Blocks are filtered in parallel, and copy each tile into place
+    /// as soon as it is finished.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn apply_array_impl<O: OrdinalType, C: OrdinalType>(
-        &self,
-        input: ReadViewGray<C>,
-        mut output: WriteViewGray<C>,
-    ) {
-        let (input_height, input_width) = input.dim();
-        let (output_height, output_width) = output.dim();
+    fn apply_array_impl<O: OrdinalType, C: OrdinalType>(&self, input: View<C>, output: &mut [C]) {
         let diameter = self.kernel.diameter();
-        // Consistency checks.
-        debug_assert_eq!(input_width, output_width + diameter);
-        debug_assert_eq!(input_height, output_height + diameter);
+        let (rows, cols) = (input.rows - diameter, input.cols - diameter);
+        debug_assert_eq!(output.len(), rows * cols);
 
         let TileLayout {
             tile_cols,
@@ -1280,34 +1316,43 @@ impl MedianFilter {
             block_rows,
         } = self.tile_layout::<O>();
 
-        // Every output region reads the same region of the padded input,
-        // extended by the kernel diameter.
-        output
-            .axis_chunks_iter_mut(Axis(1), tile_cols)
+        // Blocks only take the lock to copy finished rows out.
+        let output = Mutex::new(output);
+
+        (0..cols)
             .into_par_iter()
-            .enumerate()
-            .for_each(move |(i, mut output_column)| {
-                let left = i * tile_cols;
-                let input_column =
-                    input.slice(s![.., left..left + output_column.ncols() + diameter]);
-
-                output_column
-                    .axis_chunks_iter_mut(Axis(0), block_rows)
+            .step_by(tile_cols)
+            .flat_map(|left| {
+                (0..rows)
                     .into_par_iter()
-                    .enumerate()
-                    .for_each(move |(j, mut output_block)| {
-                        let top = j * block_rows;
-                        let input_block = input_column
-                            .slice_move(s![top..top + output_block.nrows() + diameter, ..]);
+                    .step_by(block_rows)
+                    .map(move |top| (left, top))
+            })
+            .for_each(|(left, top)| {
+                let block_cols = min(tile_cols, cols - left);
+                let block_rows = min(block_rows, rows - top);
 
-                        self.process_block::<O, C>(&input_block, tile_rows, &mut *output_block);
-                    });
+                // Every output region reads the same region of the padded
+                // input, extended by the kernel diameter.
+                let input_block = input.sub(
+                    top..top + block_rows + diameter,
+                    left..left + block_cols + diameter,
+                );
+
+                self.process_block::<O, C>(input_block, tile_rows, |first_row, tile_rows| {
+                    let mut output = output.lock().expect("another block panicked");
+                    let output_rows = output.chunks_exact_mut(cols).skip(top + first_row);
+                    for (src, dst) in zip(tile_rows, output_rows) {
+                        dst[left..][..block_cols].copy_from_slice(&src[..block_cols]);
+                    }
+                    drop(output);
+                });
             });
     }
 
     /// Chooses the compact or exact ordinal representation for the image radius.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
-    fn apply_array<C: OrdinalType>(&self, input: ReadViewGray<C>, output: WriteViewGray<C>) {
+    fn apply_array<C: OrdinalType>(&self, input: View<C>, output: &mut [C]) {
         if self.kernel.radius <= Self::MAXIMUM_QUANTIZED_RADIUS {
             self.apply_array_impl::<u8, _>(input, output);
         } else {
@@ -1327,19 +1372,23 @@ impl MedianFilter {
         let w = w as usize;
         let h = h as usize;
         let radius = self.kernel.radius;
+        let mut out = img.buffer_like();
+
+        if w == 0 || h == 0 {
+            return out;
+        }
 
         // Copy the image into the center of a zero-padded input array.
-        let mut input_padded =
-            Gray::zeros((h + self.kernel.diameter(), w + self.kernel.diameter()));
-        input_padded
-            .slice_mut(s![radius..radius + h, radius..radius + w])
-            .assign(&ReadViewGray::from_shape((h, w), img.as_raw()).unwrap());
+        let input_cols = w + self.kernel.diameter();
+        let mut input_padded = bytemuck::zeroed_vec((h + self.kernel.diameter()) * input_cols);
+        for (src, dst) in zip(
+            img.chunks_exact(w),
+            input_padded.chunks_exact_mut(input_cols).skip(radius),
+        ) {
+            dst[radius..][..w].copy_from_slice(src);
+        }
 
-        // Filter straight into the output image's buffer.
-        let mut out = img.buffer_like();
-        let output_view = WriteViewGray::from_shape((h, w), out.as_mut()).unwrap();
-
-        self.apply_array(input_padded.view(), output_view);
+        self.apply_array(View::new(&input_padded, input_cols), &mut out);
 
         out
     }
