@@ -404,7 +404,9 @@ impl<'a> CircularRegion<'a> {
     /// Returns the top left corner of the region's bounding square.
     #[inline]
     fn corner(self) -> Vec2<usize> {
-        self.center.0.map(usize::from) - Vec2([self.kernel.radius; 2])
+        self.center
+            .0
+            .map(|axis| usize::from(axis) - self.kernel.radius)
     }
 
     /// Returns where in this window the pixel at `coord` is.
@@ -459,7 +461,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 
         let Vec2([col, row]) = region.center.0.map(u32::from);
         let center = u32x8::splat((row << 16) | col);
-        let center: i16x16 = bytemuck::must_cast(center);
+        let center = i16x16::from_ne_bytes(center.to_ne_bytes());
 
         let diffs = arr.map(|vec| vec - center);
         let dist_sqs = diffs.map(|vec| vec.dot(vec));
@@ -501,7 +503,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
-        bytemuck::must_cast::<_, i8x64>(flags).to_bitmask()
+        i8x64::from_ne_bytes(bytemuck::must_cast(flags)).to_bitmask()
     }
 }
 
@@ -739,6 +741,15 @@ struct StepPixels<O> {
     left: O,
     /// The pixel that enters the window on its right edge.
     right: O,
+}
+
+impl<O: OrdinalType> StepPixels<O> {
+    /// Returns how this step changes the number of the window's pixels in
+    /// this kernel row that are below `pivot`.
+    #[inline]
+    fn count_change(&self, pivot: O) -> i16 {
+        i16::from(self.right < pivot) - i16::from(self.left < pivot)
+    }
 }
 
 /// Buffers for `OrdinalFilter::solve_first_row`.
@@ -1301,10 +1312,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             izip!(1.., rest_output, transposed).map(|(col, cardinal_output, transposed)| {
                 let count_diff = transposed
                     .iter()
-                    .map(|pixels| {
-                        i16::from(pixels.right < cur_pivot.value)
-                            - i16::from(pixels.left < cur_pivot.value)
-                    })
+                    .map(|pixels| pixels.count_change(cur_pivot.value))
                     .sum::<i16>();
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
