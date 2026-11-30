@@ -567,7 +567,10 @@ impl<C: OrdinalType> Omnigram<C> {
         // Every pixel gets an ordinal below, so stale contents don't matter.
         let ordinal_image = &mut ordinal_image[..len];
 
-        // The items fill whole blocks, the last of which is padded with zeros.
+        // The items fill whole blocks, the last of which is padded with zeros:
+        // the padding takes part in window tests, and the tile's corner lies
+        // outside every window. Tiles differ in size, so stale items may sit
+        // there; the rest is overwritten below.
         let omnigram = &mut omnigram[..len.div_ceil(OrdinalBlockLayout::BLOCK_LEN)];
         let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram);
         bytemuck::fill_zeroes(&mut tuples[len..]);
@@ -1178,14 +1181,21 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         transposed: &'s mut [StepPixels<O>; MAX_TRANSPOSED_PIXELS],
     ) -> impl Iterator<Item = &'s [StepPixels<O>]> {
         // Padded with zeros, which count equally on both sides, so that
-        // sums over the transposed rows need no scalar remainder.
+        // sums over the transposed rows need no scalar remainder. The padding
+        // is never written: the scratch starts out zeroed, every block of
+        // one filter lays the rows out alike, and the loop below writes only
+        // the kernel's rows, all of them at every step.
         let kernel_width_ceil =
             (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
 
         // One step per output column after the first.
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
         let transposed = &mut transposed[..steps * kernel_width_ceil];
-        bytemuck::fill_zeroes(transposed);
+        debug_assert!(transposed.chunks_exact(kernel_width_ceil).all(|step| {
+            step[self.kernel.diameter() + 1..]
+                .iter()
+                .all(|pixels| pixels.left == O::default() && pixels.right == O::default())
+        }));
 
         // The first window sits in the tile's corner, so the kernel's rows and
         // spans are the tile's.
