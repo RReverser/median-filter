@@ -1528,39 +1528,41 @@ impl MedianFilter {
         output
             .par_chunks_mut(block_rows * cols)
             .enumerate()
-            .for_each(|(band, output_band)| {
-                let top = band * block_rows;
+            .for_each_init(
+                // Each block's piece of every row in a band, block after
+                // block; kept between bands for its allocation.
+                Vec::<&mut [C]>::new,
+                |pieces, (band, output_band)| {
+                    let top = band * block_rows;
+                    let rows = output_band.len() / cols;
 
-                // Regroups the band's rows by block: each block gets its
-                // piece of every row.
-                let mut blocks: Vec<Vec<&mut [C]>> = Vec::new();
-                blocks.resize_with(cols.div_ceil(tile_cols), Vec::new);
-                for output_row in output_band.chunks_exact_mut(cols) {
-                    for (block, piece) in zip(&mut blocks, output_row.chunks_mut(tile_cols)) {
-                        block.push(piece);
+                    pieces.clear();
+                    pieces.resize_with(cols.div_ceil(tile_cols) * rows, Default::default);
+                    for (row, output_row) in output_band.chunks_exact_mut(cols).enumerate() {
+                        for (block, piece) in output_row.chunks_mut(tile_cols).enumerate() {
+                            pieces[block * rows + row] = piece;
+                        }
                     }
-                }
 
-                blocks.into_par_iter().enumerate().for_each_init(
-                    bytemuck::zeroed_box::<BlockScratch<O, C>>,
-                    |scratch, (block, mut output_rows)| {
-                        let left = block * tile_cols;
-                        // Every output region reads the same region of the
-                        // padded input, extended by the kernel diameter.
-                        let width = min(tile_cols, cols - left);
-                        let input_block = input.sub(
-                            top..top + output_rows.len() + diameter,
-                            left..left + width + diameter,
-                        );
-                        self.process_block::<O, C>(
-                            input_block,
-                            tile_rows,
-                            &mut output_rows,
-                            scratch,
-                        );
-                    },
-                );
-            });
+                    pieces.par_chunks_mut(rows).enumerate().for_each_init(
+                        bytemuck::zeroed_box::<BlockScratch<O, C>>,
+                        |scratch, (block, output_rows)| {
+                            let left = block * tile_cols;
+                            // Every output region reads the same region of the
+                            // padded input, extended by the kernel diameter.
+                            let width = min(tile_cols, cols - left);
+                            let input_block = input
+                                .sub(top..top + rows + diameter, left..left + width + diameter);
+                            self.process_block::<O, C>(
+                                input_block,
+                                tile_rows,
+                                output_rows,
+                                scratch,
+                            );
+                        },
+                    );
+                },
+            );
     }
 
     /// Chooses the compact or exact ordinal representation for the image radius.
