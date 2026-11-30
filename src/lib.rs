@@ -670,10 +670,9 @@ struct FilterScratch<O> {
 /// Buffers for `OrdinalFilter::solve_first_row`.
 #[derive(Zeroable)]
 struct FirstRowScratch<O> {
-    /// Pixels leaving each window of the first output row as it steps right.
-    pixels_left: [O; MAX_TRANSPOSED_PIXELS],
-    /// Pixels entering each window of the first output row.
-    pixels_right: [O; MAX_TRANSPOSED_PIXELS],
+    /// For each step right along the first output row, pairs of a pixel
+    /// leaving the window and a pixel entering it.
+    transposed: [[O; 2]; MAX_TRANSPOSED_PIXELS],
     /// Pixels of the first window, for selecting its ranked value.
     first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
 }
@@ -1146,40 +1145,39 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     fn transpose_first_rows<'s, O: OrdinalType>(
         &self,
         ordinal_input: View<O>,
-        pixels_left: &'s mut [O; MAX_TRANSPOSED_PIXELS],
-        pixels_right: &'s mut [O; MAX_TRANSPOSED_PIXELS],
-    ) -> (usize, &'s [O], &'s [O]) {
+        transposed: &'s mut [[O; 2]; MAX_TRANSPOSED_PIXELS],
+    ) -> (usize, &'s [[O; 2]]) {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder.
         let kernel_width_ceil =
             (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
 
-        let output_width = ordinal_input.cols - self.kernel.diameter();
-
-        // The last output column only ever reads the left pixels of its predecessor.
-        let left_width = output_width - 1;
-        let pixels_left = &mut pixels_left[..left_width * kernel_width_ceil];
-        let pixels_right = &mut pixels_right[..output_width * kernel_width_ceil];
-        pixels_left.fill(O::zeroed());
-        pixels_right.fill(O::zeroed());
+        // One step per output column after the first.
+        let steps = ordinal_input.cols - self.kernel.diameter() - 1;
+        let transposed = &mut transposed[..steps * kernel_width_ceil];
+        transposed.fill(Zeroable::zeroed());
 
         // The first window sits in the tile's corner, so the kernel's rows and
         // spans are the tile's.
         for (row, (kernel_row, span)) in zip(ordinal_input.rows(), self.kernel.row_spans()) {
             let (left_start, right_start) = span.into_inner();
 
-            // Shears/transposes the row into the buffers.
-            for (pixels, dst) in [
-                (&row[left_start..][..left_width], &mut *pixels_left),
-                (&row[right_start..][..output_width], &mut *pixels_right),
-            ] {
-                for (&pixel, dst) in zip(pixels, dst.chunks_exact_mut(kernel_width_ceil)) {
-                    dst[kernel_row] = pixel;
-                }
+            // Each step drops the previous window's left pixel in this row
+            // and takes in its own right pixel.
+            let leaving = &row[left_start..][..steps];
+            let entering = &row[right_start + 1..][..steps];
+
+            // Shears/transposes the row into the buffer.
+            for (&leaving, &entering, dst) in izip!(
+                leaving,
+                entering,
+                transposed.chunks_exact_mut(kernel_width_ceil)
+            ) {
+                dst[kernel_row] = [leaving, entering];
             }
         }
 
-        (kernel_width_ceil, pixels_left, pixels_right)
+        (kernel_width_ceil, transposed)
     }
 
     /// Produces the first output row and initializes each column's pivot state.
@@ -1194,8 +1192,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         scratch: &mut FirstRowScratch<O>,
     ) {
         let FirstRowScratch {
-            pixels_left,
-            pixels_right,
+            transposed,
             first_window,
         } = scratch;
 
@@ -1215,38 +1212,35 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
-        let (kernel_width, pixels_left, pixels_right) =
-            self.transpose_first_rows(ordinal_input, pixels_left, pixels_right);
+        let (kernel_width, transposed) = self.transpose_first_rows(ordinal_input, transposed);
 
         // Walks across the row, updating pivot and count for each output pixel:
         // each step drops the previous column's left pixels and adds its own
         // right pixels.
         let first_pivot = once(cur_pivot);
-        let steps = izip!(
-            1..,
-            rest_output,
-            pixels_left.chunks_exact(kernel_width),
-            pixels_right.chunks_exact(kernel_width).skip(1),
-        )
-        .map(|(col, cardinal_output, pixels_left, pixels_right)| {
-            let count_diff = zip(pixels_left, pixels_right)
-                .map(|(left, right)| {
-                    i16::from(*right < cur_pivot.value) - i16::from(*left < cur_pivot.value)
-                })
-                .sum::<i16>();
+        let steps = izip!(1.., rest_output, transposed.chunks_exact(kernel_width)).map(
+            |(col, cardinal_output, transposed)| {
+                let count_diff = transposed
+                    .iter()
+                    .map(|[leaving, entering]| {
+                        i16::from(*entering < cur_pivot.value)
+                            - i16::from(*leaving < cur_pivot.value)
+                    })
+                    .sum::<i16>();
 
-            cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
+                cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
-            let region = self.kernel.region_at_output(col, 0);
-            let ordinal_output =
+                let region = self.kernel.region_at_output(col, 0);
+                let ordinal_output =
+                    cur_pivot
+                        .as_mut()
+                        .search_up_down(region, self.rank, self.omnigram);
+
+                *cardinal_output = self.omnigram.pixel(ordinal_output);
+
                 cur_pivot
-                    .as_mut()
-                    .search_up_down(region, self.rank, self.omnigram);
-
-            *cardinal_output = self.omnigram.pixel(ordinal_output);
-
-            cur_pivot
-        });
+            },
+        );
 
         pivots.store(first_pivot.chain(steps));
     }
