@@ -618,29 +618,16 @@ impl<C: OrdinalType> Omnigram<C> {
 
         // Counts the pixels with each value, noting which values occur at all
         // where the type finds that worthwhile.
-        let mut seen = [C::UNSEEN_VALUES; 4];
-        let mut count = |lane: usize, pixel: C| {
-            counts[pixel.pixel_value()][lane] += 1;
-            pixel.mark_seen(&mut seen[lane]);
-        };
+        let mut seen = C::UNSEEN_VALUES;
         for pixels in cardinal_input.rows() {
-            let (quads, rest) = pixels.as_chunks::<4>();
-            for quad in quads {
-                for (lane, &pixel) in quad.iter().enumerate() {
-                    count(lane, pixel);
-                }
-            }
-            for &pixel in rest {
-                count(0, pixel);
+            for (x, &pixel) in pixels.iter().enumerate() {
+                counts[pixel.pixel_value()][x % 4] += 1;
+                pixel.mark_seen(&mut seen);
             }
         }
 
         // Only the values that may occur need positions, and their counts
         // zeroed again for the next tile.
-        let [first, rest @ ..] = seen;
-        let seen = rest
-            .iter()
-            .fold(first, |seen, lane| merge_ranges(&seen, lane));
         let mut position = 0;
         let counts = &mut counts[seen.clone()];
         for (counts, start) in zip(&*counts, &mut positions[seen]) {
