@@ -34,9 +34,6 @@
     clippy::nursery,
     unused_qualifications
 )]
-#![expect(
-    clippy::expl_impl_clone_on_copy, // triggers inside Soars derived code
-)]
 
 /// FFI to the existing C++ implementation
 #[cfg(feature = "test")]
@@ -47,7 +44,6 @@ use bytemuck::{Pod, TransparentWrapper, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
 use rayon::prelude::*;
-use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::Debug;
@@ -155,6 +151,9 @@ impl CircularKernel {
     /// Maximum radius supported by the inset array.
     const MAXIMUM_RADIUS: usize = 100;
 
+    /// Most pixels a window can cover: its whole bounding square.
+    const MAXIMUM_SUPPORT: usize = (2 * Self::MAXIMUM_RADIUS + 1).pow(2);
+
     /// Returns the distance between the window's outermost coordinates.
     const fn diameter(&self) -> usize {
         2 * self.radius
@@ -255,10 +254,20 @@ impl ValueRange {
 /// Most pixels an input tile can have: each needs its own 16-bit ordinal.
 const MAX_TILE_PIXELS: usize = 1 << 16;
 
-/// Buffers a worker thread reuses from tile to tile.
+/// Buffers a worker thread reuses from block to block.
 ///
 /// All of them are arrays, so their lengths are part of the type, and they
 /// are allocated together.
+#[derive(Zeroable)]
+#[zeroable(bound = "O: Zeroable")]
+struct BlockScratch<O, C: OrdinalType> {
+    /// Buffers for turning a tile into its ordinal form.
+    tile: TileScratch<O, C>,
+    /// Buffers for solving the ordinal tile.
+    filter: FilterScratch<O>,
+}
+
+/// Buffers for `Omnigram::transform`.
 #[derive(Zeroable)]
 #[zeroable(bound = "O: Zeroable")]
 struct TileScratch<O, C: OrdinalType> {
@@ -629,7 +638,7 @@ impl<C: OrdinalType> Omnigram<C> {
 }
 
 /// Tracks an ordinal threshold and the number of window values below it.
-#[derive(Default, Debug, Clone, Copy, Soars)]
+#[derive(Default, Debug, Clone, Copy)]
 struct Pivot<O: OrdinalType> {
     /// Ordinal threshold that approximates the window's ranked value.
     value: O,
@@ -646,7 +655,89 @@ enum SearchDirection {
     Downward,
 }
 
-impl<O: OrdinalType> PivotRefMut<'_, O> {
+/// One column's pivot, borrowed from wherever its fields are stored.
+struct PivotMut<'a, O> {
+    value: &'a mut O,
+    count: &'a mut u16,
+}
+
+/// Buffers for `OrdinalFilter::apply`.
+#[derive(Zeroable)]
+struct FilterScratch<O> {
+    /// Pivot value of each output column.
+    pivot_values: [O; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Pivot count of each output column.
+    pivot_counts: [u16; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Buffers for solving a first row from scratch.
+    first_row: FirstRowScratch<O>,
+}
+
+/// Buffers for `OrdinalFilter::solve_first_row`.
+#[derive(Zeroable)]
+struct FirstRowScratch<O> {
+    /// Pixels leaving each window of the first output row as it steps right.
+    pixels_left: [O; MAX_TRANSPOSED_PIXELS],
+    /// Pixels entering each window of the first output row.
+    pixels_right: [O; MAX_TRANSPOSED_PIXELS],
+    /// Pixels of the first window, for selecting its ranked value.
+    first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
+}
+
+/// Rows of transposed pixels are padded to this many pixels.
+const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
+
+/// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
+///
+/// Each output column takes a padded row of at most `diameter + 16` pixels,
+/// and there are at most `256 - diameter` output columns; the product peaks
+/// where the two are equal.
+const MAX_TRANSPOSED_PIXELS: usize = (256 + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
+
+/// Pivots of a tile's output columns, with values and counts kept apart so
+/// that updating the counts vectorises.
+struct Pivots<'a, O> {
+    values: &'a mut [O],
+    counts: &'a mut [u16],
+}
+
+impl<O: OrdinalType> Pivots<'_, O> {
+    /// Sets every column's pivot.
+    fn store(&mut self, pivots: impl Iterator<Item = Pivot<O>>) {
+        let stored = izip!(&mut *self.values, &mut *self.counts, pivots)
+            .map(|(value, count, pivot)| (*value, *count) = (pivot.value, pivot.count))
+            .count();
+        debug_assert_eq!(stored, self.values.len());
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = PivotMut<'_, O>> {
+        zip(&mut *self.values, &mut *self.counts).map(|(value, count)| PivotMut { value, count })
+    }
+
+    /// Updates below-pivot counts while circular windows advance one row.
+    ///
+    /// Adds entering pixels and removes leaving pixels for each output column.
+    ///
+    /// `ordinal_input` starts at the top row of the windows being left.
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    fn update_counts(&mut self, ordinal_input: View<O>, kernel: &CircularKernel) {
+        let pivot_len = self.values.len();
+
+        // The circle is symmetric, so its row spans double as column spans.
+        for (col, span) in kernel.row_spans() {
+            let leaving = &ordinal_input.row(*span.start())[col..][..pivot_len];
+            let entering = &ordinal_input.row(*span.end() + 1)[col..][..pivot_len];
+
+            for (count, value, leaving, entering) in
+                izip!(&mut *self.counts, &*self.values, leaving, entering)
+            {
+                *count = count
+                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
+            }
+        }
+    }
+}
+
+impl<O: OrdinalType> PivotMut<'_, O> {
     /// Moves the pivot toward `rank` and returns the matching ordinal value.
     ///
     /// Searches whole blocks in the required direction, updating the cached
@@ -717,37 +808,11 @@ impl<O: OrdinalType> PivotRefMut<'_, O> {
 }
 
 impl<O: OrdinalType> Pivot<O> {
-    /// Borrows the fields the same way a `Soa<Pivot>` element does.
-    const fn as_mut(&mut self) -> PivotRefMut<'_, O> {
-        PivotRefMut {
+    /// Borrows the fields the same way a column of `Pivots` does.
+    const fn as_mut(&mut self) -> PivotMut<'_, O> {
+        PivotMut {
             value: &mut self.value,
             count: &mut self.count,
-        }
-    }
-
-    /// Updates below-pivot counts while circular windows advance one row.
-    ///
-    /// Adds entering pixels and removes leaving pixels for each output column.
-    ///
-    /// `ordinal_input` starts at the top row of the windows being left.
-    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn update_counts(ordinal_input: View<O>, kernel: &CircularKernel, pivot: &mut Soa<Self>) {
-        let pivot_len = pivot.len();
-        let pivot = pivot.slices_mut();
-
-        // The circle is symmetric, so its row spans double as column spans.
-        for (col, span) in kernel.row_spans() {
-            let leaving = &ordinal_input.row(*span.start())[col..][..pivot_len];
-            let entering = &ordinal_input.row(*span.end() + 1)[col..][..pivot_len];
-
-            // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
-            // Iterating over native slices works 15-18% better.
-            for (count, value, leaving, entering) in
-                izip!(&mut *pivot.count, &*pivot.value, leaving, entering)
-            {
-                *count = count
-                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
-            }
         }
     }
 }
@@ -799,6 +864,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
+        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> (u16, Pivot<Self>);
 
     /// Rebuilds a column's solution and pivot state from a forwarded pixel.
@@ -868,6 +934,7 @@ impl OrdinalType for u8 {
         rank: u16,
         omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
+        _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> (u16, Pivot<Self>) {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
@@ -980,9 +1047,14 @@ impl OrdinalType for u16 {
         rank: u16,
         _omnigram: &Omnigram<C>,
         region: CircularRegion<'_>,
+        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> (Self, Pivot<Self>) {
         // Gathers pixels from the top left circular ROI.
-        let mut top_left_pixels = region.rows(ordinal_input).collect::<Vec<_>>().concat();
+        let pixels = region.rows(ordinal_input).flatten();
+        let len = zip(&mut *window, pixels)
+            .map(|(dst, &pixel)| *dst = pixel)
+            .count();
+        let top_left_pixels = &mut window[..len];
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
         // result for this output pixel.
@@ -1076,20 +1148,25 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     ///   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn transpose_first_rows<O: OrdinalType>(
+    fn transpose_first_rows<'s, O: OrdinalType>(
         &self,
         ordinal_input: View<O>,
-    ) -> (usize, Vec<O>, Vec<O>) {
+        pixels_left: &'s mut [O; MAX_TRANSPOSED_PIXELS],
+        pixels_right: &'s mut [O; MAX_TRANSPOSED_PIXELS],
+    ) -> (usize, &'s [O], &'s [O]) {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder.
-        let kernel_width_ceil = (self.kernel.diameter() + 1).next_multiple_of(16);
+        let kernel_width_ceil =
+            (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
 
         let output_width = ordinal_input.cols - self.kernel.diameter();
 
         // The last output column only ever reads the left pixels of its predecessor.
         let left_width = output_width - 1;
-        let mut pixels_left = bytemuck::zeroed_vec::<O>(left_width * kernel_width_ceil);
-        let mut pixels_right = bytemuck::zeroed_vec::<O>(output_width * kernel_width_ceil);
+        let pixels_left = &mut pixels_left[..left_width * kernel_width_ceil];
+        let pixels_right = &mut pixels_right[..output_width * kernel_width_ceil];
+        pixels_left.fill(O::zeroed());
+        pixels_right.fill(O::zeroed());
 
         // The first window sits in the tile's corner, so the kernel's rows and
         // spans are the tile's.
@@ -1098,8 +1175,8 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
 
             // Shears/transposes the row into the buffers.
             for (pixels, dst) in [
-                (&row[left_start..][..left_width], &mut pixels_left),
-                (&row[right_start..][..output_width], &mut pixels_right),
+                (&row[left_start..][..left_width], &mut *pixels_left),
+                (&row[right_start..][..output_width], &mut *pixels_right),
             ] {
                 for (&pixel, dst) in zip(pixels, dst.chunks_exact_mut(kernel_width_ceil)) {
                     dst[kernel_row] = pixel;
@@ -1118,19 +1195,33 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         &self,
         ordinal_input: View<O>,
         cardinal_output: &mut [C],
-    ) -> Soa<Pivot<O>> {
+        pivots: &mut Pivots<'_, O>,
+        scratch: &mut FirstRowScratch<O>,
+    ) {
+        let FirstRowScratch {
+            pixels_left,
+            pixels_right,
+            first_window,
+        } = scratch;
+
         let (first_output, rest_output) = cardinal_output
             .split_first_mut()
             .expect("output tile is empty");
 
         let first_region = self.kernel.region_at_output(0, 0);
-        let (ordinal_output, mut cur_pivot) =
-            O::solve_first_pixel(ordinal_input, self.rank, self.omnigram, first_region);
+        let (ordinal_output, mut cur_pivot) = O::solve_first_pixel(
+            ordinal_input,
+            self.rank,
+            self.omnigram,
+            first_region,
+            first_window,
+        );
 
         *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
-        let (kernel_width, pixels_left, pixels_right) = self.transpose_first_rows(ordinal_input);
+        let (kernel_width, pixels_left, pixels_right) =
+            self.transpose_first_rows(ordinal_input, pixels_left, pixels_right);
 
         // Walks across the row, updating pivot and count for each output pixel:
         // each step drops the previous column's left pixels and adds its own
@@ -1162,7 +1253,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             cur_pivot
         });
 
-        first_pivot.chain(steps).collect()
+        pivots.store(first_pivot.chain(steps));
     }
 
     /// Produces the first output row and each column's pivot state from the
@@ -1173,26 +1264,27 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         ordinal_input: View<O>,
         offsets: impl Iterator<Item = PixelOffset>,
         cardinal_output: &mut [C],
-    ) -> Soa<Pivot<O>> {
-        izip!(0.., cardinal_output, offsets)
-            .map(|(col, cardinal_output, offset)| {
-                let region = self.kernel.region_at_output(col, 0);
-                let target = offset.apply_to(region.center);
-                let [target_x, target_y] = target.xy().map(usize::from);
+        pivots: &mut Pivots<'_, O>,
+    ) {
+        let resumed = izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, offset)| {
+            let region = self.kernel.region_at_output(col, 0);
+            let target = offset.apply_to(region.center);
+            let [target_x, target_y] = target.xy().map(usize::from);
 
-                let (ordinal_output, pivot) = O::incorporate_forwarded_solution(
-                    ordinal_input.row(target_y)[target_x],
-                    target,
-                    self.rank,
-                    self.omnigram,
-                    region,
-                );
+            let (ordinal_output, pivot) = O::incorporate_forwarded_solution(
+                ordinal_input.row(target_y)[target_x],
+                target,
+                self.rank,
+                self.omnigram,
+                region,
+            );
 
-                *cardinal_output = self.omnigram.pixel(ordinal_output);
+            *cardinal_output = self.omnigram.pixel(ordinal_output);
 
-                pivot
-            })
-            .collect()
+            pivot
+        });
+
+        pivots.store(resumed);
     }
 
     /// Creates scan state for the requested percentile of the kernel support.
@@ -1231,6 +1323,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         has_next_tile: bool,
         offsets: &mut ForwardedOffsets,
         cardinal_output: &mut [&mut [C]],
+        scratch: &mut FilterScratch<O>,
     ) {
         let output_width = ordinal_input.cols - self.kernel.diameter();
         // Consistency checks.
@@ -1249,13 +1342,17 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         // the "count" is the number of input pixels within that output pixel's ROI
         // that are strictly below the corresponding 'pivot' value. These arrays are
         // updated as the ROI's sweep from top to bottom of the tile.
-        let mut pivot = if offsets.is_empty() {
-            self.solve_first_row(ordinal_input, first_output_row)
-        } else {
-            self.resume_first_row(ordinal_input, offsets.drain(..), first_output_row)
+        let mut pivot = Pivots {
+            values: &mut scratch.pivot_values[..output_width],
+            counts: &mut scratch.pivot_counts[..output_width],
         };
-
-        debug_assert_eq!(pivot.len(), output_width);
+        if offsets.is_empty() {
+            let scratch = &mut scratch.first_row;
+            self.solve_first_row(ordinal_input, first_output_row, &mut pivot, scratch);
+        } else {
+            let offsets = offsets.drain(..);
+            self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
+        }
 
         // Every row after the first slides the windows down by one pixel, so
         // it reads the rows of the windows above it plus one more.
@@ -1295,9 +1392,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         &self,
         ordinal_input: View<O>,
         row: usize,
-        pivot: &mut Soa<Pivot<O>>,
+        pivot: &mut Pivots<'_, O>,
     ) -> impl Iterator<Item = (CircularRegion<'a>, u16)> {
-        Pivot::update_counts(ordinal_input, self.kernel, pivot);
+        pivot.update_counts(ordinal_input, self.kernel);
 
         zip(0.., pivot.iter_mut()).map(move |(col, pivot)| {
             let region = self.kernel.region_at_output(col, row);
@@ -1388,7 +1485,7 @@ impl MedianFilter {
         input_block: View<C>,
         tile_rows: usize,
         output_rows: &mut [&mut [C]],
-        scratch: &mut TileScratch<O, C>,
+        scratch: &mut BlockScratch<O, C>,
     ) {
         let diameter = self.kernel.diameter();
         debug_assert_eq!(input_block.rows, output_rows.len() + diameter);
@@ -1410,13 +1507,14 @@ impl MedianFilter {
 
             let input_tile =
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
-            let (omnigram, ordinal_input) = Omnigram::transform(input_tile, scratch);
+            let (omnigram, ordinal_input) = Omnigram::transform(input_tile, &mut scratch.tile);
 
             OrdinalFilter::new(&self.kernel, 0.5, omnigram).apply::<O>(
                 ordinal_input,
                 has_next_tile,
                 &mut pixel_offsets,
                 output_tile,
+                &mut scratch.filter,
             );
         }
     }
@@ -1455,7 +1553,7 @@ impl MedianFilter {
                 }
 
                 blocks.into_par_iter().enumerate().for_each_init(
-                    bytemuck::zeroed_box::<TileScratch<O, C>>,
+                    bytemuck::zeroed_box::<BlockScratch<O, C>>,
                     |scratch, (block, mut output_rows)| {
                         let left = block * tile_cols;
                         // Every output region reads the same region of the
