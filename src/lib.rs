@@ -53,7 +53,7 @@ use std::cmp::{max, min};
 use std::fmt::Debug;
 use std::iter::{once, repeat_n, zip};
 use std::ops::Range;
-use wide::{i8x64, i16x16, u32x8};
+use wide::{i8x64, i16x16, i32x8, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
 const fn count_ones(x: u64) -> u16 {
@@ -414,13 +414,26 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 
         let diffs = arr.map(|vec| vec - center);
         let dist_sqs = diffs.map(|vec| vec.dot(vec));
-        let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
-            bytemuck::must_cast(dist_sqs);
 
         // SIMD has greater-than but not less-than, so we do greater-then in
         // the vector here and bulk-invert all bits below.
         let threshold = region.kernel.threshold as i32;
-        !Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
+        let outside = if cfg!(target_feature = "avx512vl") {
+            // With mask registers, each group of eight items compares
+            // straight into its bits; narrowing to bytes first would move
+            // every mask into a vector and back. Lowest items first.
+            let threshold = i32x8::splat(threshold);
+            dist_sqs.iter().rev().fold(0, |mask, dist_sqs| {
+                mask << 8 | u64::from(dist_sqs.simd_gt(threshold).to_bitmask())
+            })
+        } else {
+            // Without them, it is cheaper to narrow all the comparisons to
+            // bytes and take two 32-bit masks than eight 8-bit ones.
+            let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
+                bytemuck::must_cast(dist_sqs);
+            Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
+        };
+        !outside
     }
 
     /// Returns the position of the item located at `target`, if any.
