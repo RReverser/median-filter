@@ -66,6 +66,28 @@ const fn count_ones(x: u64) -> u16 {
     x.count_ones() as u16
 }
 
+/// Returns the bit position of the one-based `n`th set bit in `mask`.
+// TODO: use https://crates.io/crates/has_fast_pdep to skip on AMD.
+#[cfg(target_feature = "bmi2")]
+#[expect(clippy::cast_possible_truncation)]
+fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
+    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros() as u16
+}
+
+/// Returns the bit position of the one-based `n`th set bit in `mask`.
+// TODO: replace with better polyfill, look at https://github.com/zwegner/zp7.
+#[cfg(not(target_feature = "bmi2"))]
+fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
+    let mut count = n;
+    for i in 0..64 {
+        count -= ((mask >> i) & 1) as u16;
+        if count == 0 {
+            return i;
+        }
+    }
+    0
+}
+
 /// Stores the radius-derived geometry shared by all filter tiles.
 struct CircularKernel {
     radius: usize,
@@ -160,13 +182,35 @@ impl CircularKernel {
     }
 }
 
-/// Selects a traversal direction for searching the compound histogram.
-///
-/// The `FindRank()` implementation is templated by this direction.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SearchDirection {
-    Upward,
-    Downward,
+/// Stores a tile-local x/y coordinate in two bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Zeroable)]
+#[repr(transparent)]
+struct PackedCoord(u16);
+
+impl PackedCoord {
+    /// Packs byte-sized tile coordinates into one `u16`.
+    #[expect(clippy::cast_possible_truncation)]
+    fn new(x: usize, y: usize) -> Self {
+        Self(u16::from_ne_bytes([x, y].map(|v| {
+            debug_assert!(u8::try_from(v).is_ok(), "coordinate out of range");
+            v as u8
+        })))
+    }
+
+    /// Returns the packed coordinate as `[x, y]` bytes.
+    const fn xy(self) -> [u8; 2] {
+        self.0.to_ne_bytes()
+    }
+
+    /// Returns the signed offset from this coordinate to `target`.
+    const fn offset_to(self, target: Self) -> PixelOffset {
+        let [center_x, center_y] = self.xy();
+        let [target_x, target_y] = target.xy();
+        PixelOffset {
+            dx: target_x.cast_signed().wrapping_sub_unsigned(center_x),
+            dy: target_y.cast_signed().wrapping_sub_unsigned(center_y),
+        }
+    }
 }
 
 /// Stores the source-pixel offset forwarded between vertically adjacent tiles.
@@ -187,6 +231,212 @@ impl PixelOffset {
     }
 }
 
+/// A circular kernel translated to one tile-local output position.
+#[derive(Clone, Copy)]
+struct CircularRegion<'a> {
+    /// Kernel geometry defining the region's shape.
+    kernel: &'a CircularKernel,
+    /// Tile-local center of the output window.
+    center: PackedCoord,
+}
+
+impl<'a> CircularRegion<'a> {
+    /// Iterates over the region's rows and their inclusive tile-coordinate spans.
+    fn row_spans(self) -> impl Iterator<Item = (usize, std::ops::RangeInclusive<usize>)> + 'a {
+        let [center_col, center_row] = self.center.xy().map(usize::from);
+        let origin_col = center_col - self.kernel.radius;
+        let origin_row = center_row - self.kernel.radius;
+
+        self.kernel.row_spans().map(move |(row, span)| {
+            (
+                origin_row + row,
+                origin_col + *span.start()..=origin_col + *span.end(),
+            )
+        })
+    }
+
+    /// Converts a center-relative offset to a tile-local coordinate.
+    fn coordinate_at_offset(self, offset: PixelOffset) -> PackedCoord {
+        offset.apply_to(self.center)
+    }
+
+    /// Converts a tile-local source coordinate to a center-relative offset.
+    const fn offset_to(self, source: PackedCoord) -> PixelOffset {
+        self.center.offset_to(source)
+    }
+}
+
+/// Associates a cardinal pixel value with its source coordinate.
+#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, align(4))]
+struct OmnigramItem<C> {
+    pixel: C,
+    coord: PackedCoord,
+}
+
+unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
+
+/// Defines the fixed layout shared by ordinal item blocks and pivot searches.
+struct OrdinalBlockLayout;
+
+impl OrdinalBlockLayout {
+    /// Number of ordinal values stored in each block.
+    const ORDINALS_PER_BLOCK: u16 = 64;
+}
+
+/// Stores one SIMD-sized range of ordinal items.
+#[derive(Clone, Copy, Zeroable)]
+#[repr(C, align(256))]
+struct OmnigramItemBlock<C>([OmnigramItem<C>; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]);
+
+unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
+
+impl<C: OrdinalType> OmnigramItemBlock<C> {
+    /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
+    ///
+    /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn cmp(&self, region: CircularRegion<'_>) -> u64 {
+        let arr = self.0.map(|item| item.coord.xy().map(i16::from));
+        let arr: [i16x16; (OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize * 2) / 16] =
+            bytemuck::must_cast(arr);
+
+        let [col, row] = region.center.xy().map(u32::from);
+        let center = u32x8::splat((row << 16) | col);
+        let center: i16x16 = bytemuck::must_cast(center);
+
+        let diffs = arr.map(|vec| vec - center);
+        let dist_sqs = diffs.map(|vec| vec.dot(vec));
+        let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
+            bytemuck::must_cast(dist_sqs);
+
+        // SIMD has greater-than but not less-than, so we do greater-then in
+        // the vector here and bulk-invert all bits below.
+        let threshold = region.kernel.threshold as i32;
+        !Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
+    }
+
+    /// Returns the position of the item located at `target`, if any.
+    #[expect(clippy::cast_possible_truncation)]
+    fn position(&self, target: PackedCoord) -> Option<u16> {
+        let matches = Self::bitmask(self.0.map(|item| item.coord == target));
+        (matches != 0).then(|| matches.trailing_zeros() as u16)
+    }
+
+    /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
+    fn bitmask(flags: [bool; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]) -> u64 {
+        // This weird-looking pattern is to trigger autovectorized simd
+        // comparison which produces -1 for true and 0 for false.
+        // If we just did i8::from(bool), then extra instruction would
+        // be generated to convert -1 / 0xFF to 1.
+        let flags = flags.map(|flag| -i8::from(flag));
+
+        // As far as I can tell, there's no autovectorization support for
+        // movemasks, so we'll have to do some manual SIMD here.
+        let flags: [u8x32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize / 32] =
+            bytemuck::must_cast(flags);
+        bytemuck::must_cast(flags.map(u8x32::to_bitmask))
+    }
+}
+
+/// Stores cardinal pixels in sorted ordinal blocks with inverse coordinates.
+#[derive(TransparentWrapper)]
+#[repr(transparent)]
+struct Omnigram<C>([OmnigramItemBlock<C>]);
+
+impl<C: OrdinalType> Omnigram<C> {
+    /// Views the block storage as a contiguous slice of ordinal items.
+    const fn flat(&self) -> &[OmnigramItem<C>] {
+        bytemuck::must_cast_slice(&self.0)
+    }
+
+    /// Splits the ordinal blocks at `block_index`.
+    const fn split_at(
+        &self,
+        block_index: usize,
+    ) -> (&[OmnigramItemBlock<C>], &[OmnigramItemBlock<C>]) {
+        self.0.split_at(block_index)
+    }
+
+    /// Returns the circular-window membership mask for one ordinal block.
+    fn compare_block(&self, block_index: usize, region: CircularRegion<'_>) -> u64 {
+        self.0[block_index].cmp(region)
+    }
+
+    /// Maps an encoded ordinal back to its cardinal pixel value.
+    fn pixel<O: OrdinalType>(&self, ordinal: O) -> C {
+        self.flat()[ordinal.cast_to_usize()].pixel
+    }
+
+    /// Returns the source coordinate associated with an exact ordinal.
+    fn coord(&self, ordinal: u16) -> PackedCoord {
+        self.flat()[usize::from(ordinal)].coord
+    }
+
+    /// Finds `target` in the ordinal blocks starting at `ordinal`'s block.
+    ///
+    /// `ordinal` is expected to be block-aligned. Returns the exact ordinal
+    /// and its containing block if that coordinate appears in the remaining
+    /// blocks.
+    fn locate_coord_from(
+        &self,
+        ordinal: u16,
+        target: PackedCoord,
+    ) -> Option<(u16, &OmnigramItemBlock<C>)> {
+        let (_, blocks) = self.split_at(usize::from(
+            ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK,
+        ));
+        let block_starts =
+            (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into());
+
+        zip(block_starts, blocks)
+            .find_map(|(block_start, block)| Some((block_start + block.position(target)?, block)))
+    }
+}
+
+impl<C: OrdinalType> Omnigram<C> {
+    /// Builds an ordinal image and inverse lookup from a cardinal tile.
+    ///
+    /// Equal-valued pixels may appear in any consistent order because they
+    /// produce the same median value.
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+    fn transform<O: OrdinalType>(
+        cardinal_input: ReadViewGray<C>,
+        mut ordinal_output: WriteViewGray<O>,
+    ) -> Box<Self> {
+        debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
+
+        let mut output = bytemuck::allocation::zeroed_slice_box(
+            cardinal_input
+                .len()
+                .div_ceil(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into()),
+        );
+
+        let tuples: &mut [OmnigramItem<C>] =
+            &mut bytemuck::must_cast_slice_mut(&mut output)[..cardinal_input.len()];
+
+        cardinal_input
+            .indexed_iter()
+            .map(|((row, col), &pixel)| OmnigramItem {
+                pixel,
+                coord: PackedCoord::new(col, row),
+            })
+            .zip(&mut *tuples)
+            .for_each(|(src, dst)| *dst = src);
+
+        famished_sort_unstable_by_key(tuples, |item| item.pixel);
+
+        debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
+
+        for (item, i) in tuples.iter().zip(0..=u16::MAX) {
+            let [col, row] = item.coord.xy().map(usize::from);
+            ordinal_output[[row, col]] = O::cast_from_u16(i);
+        }
+
+        Self::wrap_box(output)
+    }
+}
+
 /// Tracks an ordinal threshold and the number of window values below it.
 #[derive(Default, Debug, Clone, Copy, Soars)]
 struct Pivot<O: OrdinalType> {
@@ -196,26 +446,13 @@ struct Pivot<O: OrdinalType> {
     count: u16,
 }
 
-/// Returns the bit position of the one-based `n`th set bit in `mask`.
-// TODO: use https://crates.io/crates/has_fast_pdep to skip on AMD.
-#[cfg(target_feature = "bmi2")]
-#[expect(clippy::cast_possible_truncation)]
-fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
-    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros() as u16
-}
-
-/// Returns the bit position of the one-based `n`th set bit in `mask`.
-// TODO: replace with better polyfill, look at https://github.com/zwegner/zp7.
-#[cfg(not(target_feature = "bmi2"))]
-fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
-    let mut count = n;
-    for i in 0..64 {
-        count -= ((mask >> i) & 1) as u16;
-        if count == 0 {
-            return i;
-        }
-    }
-    0
+/// Selects a traversal direction for searching the compound histogram.
+///
+/// The `FindRank()` implementation is templated by this direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SearchDirection {
+    Upward,
+    Downward,
 }
 
 impl<O: OrdinalType> PivotRefMut<'_, O> {
@@ -287,6 +524,42 @@ impl<O: OrdinalType> PivotRefMut<'_, O> {
         }
 
         pivot_val
+    }
+}
+
+impl<O: OrdinalType> Pivot<O> {
+    /// Updates below-pivot counts while circular windows advance one row.
+    ///
+    /// Adds entering pixels and removes leaving pixels for each output column.
+    ///
+    /// `ordinal_input` starts at the top row of the windows being left.
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    fn update_counts(
+        ordinal_input: ReadViewGray<O>,
+        kernel: &CircularKernel,
+        pivot: &mut Soa<Self>,
+    ) {
+        let pivot_len = pivot.len();
+        let pivot = pivot.slices_mut();
+
+        // The circle is symmetric, so its row spans double as column spans.
+        for (columns, (_, span)) in ordinal_input
+            .axis_windows(Axis(1), pivot_len)
+            .into_iter()
+            .zip(kernel.row_spans())
+        {
+            let leaving = columns.row(*span.start()).to_slice().unwrap();
+            let entering = columns.row(*span.end() + 1).to_slice().unwrap();
+
+            // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
+            // Iterating over native slices works 15-18% better.
+            for (count, value, leaving, entering) in
+                izip!(&mut *pivot.count, &*pivot.value, leaving, entering)
+            {
+                *count = count
+                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
+            }
+        }
     }
 }
 
@@ -563,279 +836,6 @@ impl OrdinalType for u16 {
         };
 
         (solution, end_piv)
-    }
-}
-
-/// Stores a tile-local x/y coordinate in two bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Zeroable)]
-#[repr(transparent)]
-struct PackedCoord(u16);
-
-impl PackedCoord {
-    /// Packs byte-sized tile coordinates into one `u16`.
-    #[expect(clippy::cast_possible_truncation)]
-    fn new(x: usize, y: usize) -> Self {
-        Self(u16::from_ne_bytes([x, y].map(|v| {
-            debug_assert!(u8::try_from(v).is_ok(), "coordinate out of range");
-            v as u8
-        })))
-    }
-
-    /// Returns the packed coordinate as `[x, y]` bytes.
-    const fn xy(self) -> [u8; 2] {
-        self.0.to_ne_bytes()
-    }
-
-    /// Returns the signed offset from this coordinate to `target`.
-    const fn offset_to(self, target: Self) -> PixelOffset {
-        let [center_x, center_y] = self.xy();
-        let [target_x, target_y] = target.xy();
-        PixelOffset {
-            dx: target_x.cast_signed().wrapping_sub_unsigned(center_x),
-            dy: target_y.cast_signed().wrapping_sub_unsigned(center_y),
-        }
-    }
-}
-
-/// A circular kernel translated to one tile-local output position.
-#[derive(Clone, Copy)]
-struct CircularRegion<'a> {
-    /// Kernel geometry defining the region's shape.
-    kernel: &'a CircularKernel,
-    /// Tile-local center of the output window.
-    center: PackedCoord,
-}
-
-impl<'a> CircularRegion<'a> {
-    /// Iterates over the region's rows and their inclusive tile-coordinate spans.
-    fn row_spans(self) -> impl Iterator<Item = (usize, std::ops::RangeInclusive<usize>)> + 'a {
-        let [center_col, center_row] = self.center.xy().map(usize::from);
-        let origin_col = center_col - self.kernel.radius;
-        let origin_row = center_row - self.kernel.radius;
-
-        self.kernel.row_spans().map(move |(row, span)| {
-            (
-                origin_row + row,
-                origin_col + *span.start()..=origin_col + *span.end(),
-            )
-        })
-    }
-
-    /// Converts a center-relative offset to a tile-local coordinate.
-    fn coordinate_at_offset(self, offset: PixelOffset) -> PackedCoord {
-        offset.apply_to(self.center)
-    }
-
-    /// Converts a tile-local source coordinate to a center-relative offset.
-    const fn offset_to(self, source: PackedCoord) -> PixelOffset {
-        self.center.offset_to(source)
-    }
-}
-
-/// Associates a cardinal pixel value with its source coordinate.
-#[derive(Debug, Clone, Copy, Zeroable, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(C, align(4))]
-struct OmnigramItem<C> {
-    pixel: C,
-    coord: PackedCoord,
-}
-
-unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
-
-/// Defines the fixed layout shared by ordinal item blocks and pivot searches.
-struct OrdinalBlockLayout;
-
-impl OrdinalBlockLayout {
-    /// Number of ordinal values stored in each block.
-    const ORDINALS_PER_BLOCK: u16 = 64;
-}
-
-/// Stores one SIMD-sized range of ordinal items.
-#[derive(Clone, Copy, Zeroable)]
-#[repr(C, align(256))]
-struct OmnigramItemBlock<C>([OmnigramItem<C>; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]);
-
-unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
-
-impl<C: OrdinalType> OmnigramItemBlock<C> {
-    /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
-    ///
-    /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
-    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn cmp(&self, region: CircularRegion<'_>) -> u64 {
-        let arr = self.0.map(|item| item.coord.xy().map(i16::from));
-        let arr: [i16x16; (OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize * 2) / 16] =
-            bytemuck::must_cast(arr);
-
-        let [col, row] = region.center.xy().map(u32::from);
-        let center = u32x8::splat((row << 16) | col);
-        let center: i16x16 = bytemuck::must_cast(center);
-
-        let diffs = arr.map(|vec| vec - center);
-        let dist_sqs = diffs.map(|vec| vec.dot(vec));
-        let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
-            bytemuck::must_cast(dist_sqs);
-
-        // SIMD has greater-than but not less-than, so we do greater-then in
-        // the vector here and bulk-invert all bits below.
-        let threshold = region.kernel.threshold as i32;
-        !Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
-    }
-
-    /// Returns the position of the item located at `target`, if any.
-    #[expect(clippy::cast_possible_truncation)]
-    fn position(&self, target: PackedCoord) -> Option<u16> {
-        let matches = Self::bitmask(self.0.map(|item| item.coord == target));
-        (matches != 0).then(|| matches.trailing_zeros() as u16)
-    }
-
-    /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
-    fn bitmask(flags: [bool; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]) -> u64 {
-        // This weird-looking pattern is to trigger autovectorized simd
-        // comparison which produces -1 for true and 0 for false.
-        // If we just did i8::from(bool), then extra instruction would
-        // be generated to convert -1 / 0xFF to 1.
-        let flags = flags.map(|flag| -i8::from(flag));
-
-        // As far as I can tell, there's no autovectorization support for
-        // movemasks, so we'll have to do some manual SIMD here.
-        let flags: [u8x32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize / 32] =
-            bytemuck::must_cast(flags);
-        bytemuck::must_cast(flags.map(u8x32::to_bitmask))
-    }
-}
-
-/// Stores cardinal pixels in sorted ordinal blocks with inverse coordinates.
-#[derive(TransparentWrapper)]
-#[repr(transparent)]
-struct Omnigram<C>([OmnigramItemBlock<C>]);
-
-impl<C: OrdinalType> Omnigram<C> {
-    /// Views the block storage as a contiguous slice of ordinal items.
-    const fn flat(&self) -> &[OmnigramItem<C>] {
-        bytemuck::must_cast_slice(&self.0)
-    }
-
-    /// Splits the ordinal blocks at `block_index`.
-    const fn split_at(
-        &self,
-        block_index: usize,
-    ) -> (&[OmnigramItemBlock<C>], &[OmnigramItemBlock<C>]) {
-        self.0.split_at(block_index)
-    }
-
-    /// Returns the circular-window membership mask for one ordinal block.
-    fn compare_block(&self, block_index: usize, region: CircularRegion<'_>) -> u64 {
-        self.0[block_index].cmp(region)
-    }
-
-    /// Maps an encoded ordinal back to its cardinal pixel value.
-    fn pixel<O: OrdinalType>(&self, ordinal: O) -> C {
-        self.flat()[ordinal.cast_to_usize()].pixel
-    }
-
-    /// Returns the source coordinate associated with an exact ordinal.
-    fn coord(&self, ordinal: u16) -> PackedCoord {
-        self.flat()[usize::from(ordinal)].coord
-    }
-
-    /// Finds `target` in the ordinal blocks starting at `ordinal`'s block.
-    ///
-    /// `ordinal` is expected to be block-aligned. Returns the exact ordinal
-    /// and its containing block if that coordinate appears in the remaining
-    /// blocks.
-    fn locate_coord_from(
-        &self,
-        ordinal: u16,
-        target: PackedCoord,
-    ) -> Option<(u16, &OmnigramItemBlock<C>)> {
-        let (_, blocks) = self.split_at(usize::from(
-            ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK,
-        ));
-        let block_starts =
-            (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into());
-
-        zip(block_starts, blocks)
-            .find_map(|(block_start, block)| Some((block_start + block.position(target)?, block)))
-    }
-}
-
-impl<C: OrdinalType> Omnigram<C> {
-    /// Builds an ordinal image and inverse lookup from a cardinal tile.
-    ///
-    /// Equal-valued pixels may appear in any consistent order because they
-    /// produce the same median value.
-    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn transform<O: OrdinalType>(
-        cardinal_input: ReadViewGray<C>,
-        mut ordinal_output: WriteViewGray<O>,
-    ) -> Box<Self> {
-        debug_assert_eq!(cardinal_input.dim(), ordinal_output.dim());
-
-        let mut output = bytemuck::allocation::zeroed_slice_box(
-            cardinal_input
-                .len()
-                .div_ceil(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into()),
-        );
-
-        let tuples: &mut [OmnigramItem<C>] =
-            &mut bytemuck::must_cast_slice_mut(&mut output)[..cardinal_input.len()];
-
-        cardinal_input
-            .indexed_iter()
-            .map(|((row, col), &pixel)| OmnigramItem {
-                pixel,
-                coord: PackedCoord::new(col, row),
-            })
-            .zip(&mut *tuples)
-            .for_each(|(src, dst)| *dst = src);
-
-        famished_sort_unstable_by_key(tuples, |item| item.pixel);
-
-        debug_assert!(tuples.len() <= usize::from(u16::MAX) + 1);
-
-        for (item, i) in tuples.iter().zip(0..=u16::MAX) {
-            let [col, row] = item.coord.xy().map(usize::from);
-            ordinal_output[[row, col]] = O::cast_from_u16(i);
-        }
-
-        Self::wrap_box(output)
-    }
-}
-
-impl<O: OrdinalType> Pivot<O> {
-    /// Updates below-pivot counts while circular windows advance one row.
-    ///
-    /// Adds entering pixels and removes leaving pixels for each output column.
-    ///
-    /// `ordinal_input` starts at the top row of the windows being left.
-    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn update_counts(
-        ordinal_input: ReadViewGray<O>,
-        kernel: &CircularKernel,
-        pivot: &mut Soa<Self>,
-    ) {
-        let pivot_len = pivot.len();
-        let pivot = pivot.slices_mut();
-
-        // The circle is symmetric, so its row spans double as column spans.
-        for (columns, (_, span)) in ordinal_input
-            .axis_windows(Axis(1), pivot_len)
-            .into_iter()
-            .zip(kernel.row_spans())
-        {
-            let leaving = columns.row(*span.start()).to_slice().unwrap();
-            let entering = columns.row(*span.end() + 1).to_slice().unwrap();
-
-            // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
-            // Iterating over native slices works 15-18% better.
-            for (count, value, leaving, entering) in
-                izip!(&mut *pivot.count, &*pivot.value, leaving, entering)
-            {
-                *count = count
-                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
-            }
-        }
     }
 }
 
@@ -1313,22 +1313,6 @@ impl MedianFilter {
     }
 }
 
-/// Applies a circular-window median filter with zero padding at image edges.
-///
-/// A `radius` of zero returns an unchanged copy of the input image.
-#[must_use]
-#[expect(private_bounds)] // the panics here are unreachable
-pub fn median_filter<O: OrdinalType>(
-    img: &ImageBuffer<Luma<O>, Vec<O>>,
-    radius: u32,
-) -> ImageBuffer<Luma<O>, Vec<O>> {
-    if radius == 0 {
-        return img.clone();
-    }
-
-    MedianFilter::new(radius as usize).apply(img)
-}
-
 impl MedianFilter {
     /// Pads an image, applies the filter, and returns an image of the original size.
     ///
@@ -1365,4 +1349,20 @@ impl MedianFilter {
 
         out
     }
+}
+
+/// Applies a circular-window median filter with zero padding at image edges.
+///
+/// A `radius` of zero returns an unchanged copy of the input image.
+#[must_use]
+#[expect(private_bounds)] // the panics here are unreachable
+pub fn median_filter<O: OrdinalType>(
+    img: &ImageBuffer<Luma<O>, Vec<O>>,
+    radius: u32,
+) -> ImageBuffer<Luma<O>, Vec<O>> {
+    if radius == 0 {
+        return img.clone();
+    }
+
+    MedianFilter::new(radius as usize).apply(img)
 }
