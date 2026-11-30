@@ -43,6 +43,7 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
+use arrayvec::ArrayVec;
 use bytemuck::{Pod, TransparentWrapper, TransparentWrapperAlloc, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
@@ -55,6 +56,7 @@ use soa_rs::{Soa, Soars};
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::{Debug, Display};
+use std::iter::{once, zip};
 use std::ops::{AddAssign, SubAssign};
 use voracious_radix_sort::{SortKey, famished_sort_unstable_by_key};
 use wide::{i16x16, u8x32, u32x8};
@@ -71,8 +73,9 @@ struct CircularKernel {
     threshold: usize,
     /// Number of pixels included in one circular window.
     support: usize,
-    /// Per-row horizontal offsets that trim the square to the circular support.
-    inset: [u8; Self::MAXIMUM_RADIUS + 1],
+    /// Horizontal offsets that trim each row of the bounding square, top to
+    /// bottom, to the circular support.
+    insets: ArrayVec<u8, { 2 * Self::MAXIMUM_RADIUS + 1 }>,
 }
 
 impl CircularKernel {
@@ -90,28 +93,32 @@ impl CircularKernel {
     fn new(radius: usize) -> Self {
         debug_assert!(radius <= Self::MAXIMUM_RADIUS);
         let threshold = Self::threshold_for_radius(radius);
-        let mut inset = [0u8; Self::MAXIMUM_RADIUS + 1];
         let window_width = 2 * radius + 1;
-        let mut support = window_width.pow(2);
 
-        // Initializes the 'inset' array to a circular shape.
-        for (rad, inset_value) in inset.iter_mut().enumerate().take(radius + 1) {
-            let chord = (threshold - rad.pow(2)).isqrt();
-            #[expect(clippy::cast_possible_truncation)]
-            {
-                *inset_value = (radius - chord) as u8;
-            }
-            support -= 4 * usize::from(*inset_value);
-        }
+        // Trims each row of the bounding square to a circular shape.
+        let insets: ArrayVec<_, _> = (0..window_width)
+            .map(|row| {
+                let half_chord = (threshold - row.abs_diff(radius).pow(2)).isqrt();
+                #[expect(clippy::cast_possible_truncation)]
+                {
+                    (radius - half_chord) as u8
+                }
+            })
+            .collect();
 
         // The kernel shouldn't be a perfect square!
-        debug_assert!(inset[radius] > 0);
+        debug_assert!(insets.first().is_some_and(|&inset| inset > 0));
+
+        let support = insets
+            .iter()
+            .map(|&inset| window_width - 2 * usize::from(inset))
+            .sum();
 
         Self {
             radius,
             threshold,
             support,
-            inset,
+            insets,
         }
     }
 
@@ -119,9 +126,10 @@ impl CircularKernel {
     ///
     /// Each item contains the row index and the first and last included columns.
     fn row_spans(&self) -> impl Iterator<Item = (usize, std::ops::RangeInclusive<usize>)> + '_ {
-        (0..=self.diameter()).map(move |row| {
-            let inset = usize::from(self.inset[row.abs_diff(self.radius)]);
-            (row, inset..=(self.diameter() - inset))
+        let diameter = self.diameter();
+        self.insets.iter().enumerate().map(move |(row, &inset)| {
+            let inset = usize::from(inset);
+            (row, inset..=diameter - inset)
         })
     }
 
@@ -162,7 +170,7 @@ enum SearchDirection {
 }
 
 /// Stores the source-pixel offset forwarded between vertically adjacent tiles.
-#[derive(Clone, Copy, Debug, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 struct PixelOffset {
     dx: i8,
     dy: i8,
@@ -199,7 +207,7 @@ fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
 /// Returns the bit position of the one-based `n`th set bit in `mask`.
 // TODO: replace with better polyfill, look at https://github.com/zwegner/zp7.
 #[cfg(not(target_feature = "bmi2"))]
-pub fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
+fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
     let mut count = n;
     for i in 0..64 {
         count -= ((mask >> i) & 1) as u16;
@@ -490,7 +498,8 @@ impl OrdinalType for u16 {
         // Gathers pixels from the top left circular ROI.
         let mut top_left_pixels = region
             .row_spans()
-            .flat_map(|(y, span)| span.map(move |x| ordinal_input[[y, x]]))
+            .flat_map(|(y, span)| ordinal_input.row(y).slice_move(s![span]))
+            .copied()
             .collect::<Vec<_>>();
 
         // Finds the 'rank'th value in the top left circular ROI, which is the
@@ -501,15 +510,18 @@ impl OrdinalType for u16 {
         let ordinal_output = pivot;
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
-        let pivot_val = pivot & 0xFFC0;
+        let pivot_val = pivot - pivot % OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+
+        // Counts the number of pixels in the top left circular ROI that are below
+        // the aligned pivot.
+        #[expect(clippy::cast_possible_truncation)]
+        let count = smaller.iter().filter(|&&p| p < pivot_val).count() as Self;
 
         (
             ordinal_output,
             Pivot {
                 value: pivot_val,
-                // Counts the number of pixels in the top left circular ROI that are below
-                // the 'rank'th value.
-                count: smaller.iter().filter(move |&&p| p < pivot_val).count() as Self,
+                count,
             },
         )
     }
@@ -545,13 +557,13 @@ impl OrdinalType for u16 {
                 let hi = in_range & hi_mask;
                 *ct += count_ones(hi);
             }
-            piv.next_multiple_of(64)
+            piv.next_multiple_of(OrdinalBlockLayout::ORDINALS_PER_BLOCK)
         } else {
             // Downward: align piv to previous multiple of 64
             // Note: `in_range` is `-1` when in range, so we need to add the sum for SIMD-efficient counting.
             let lo = in_range & !hi_mask;
             *ct -= count_ones(lo);
-            piv & !63
+            piv - piv % OrdinalBlockLayout::ORDINALS_PER_BLOCK
         };
 
         (solution, end_piv)
@@ -565,6 +577,7 @@ struct PackedCoord(u16);
 
 impl PackedCoord {
     /// Packs byte-sized tile coordinates into one `u16`.
+    #[expect(clippy::cast_possible_truncation)]
     fn new(x: usize, y: usize) -> Self {
         Self(u16::from_ne_bytes([x, y].map(|v| {
             debug_assert!(u8::try_from(v).is_ok(), "coordinate out of range");
@@ -652,7 +665,8 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
-    fn cmp(self, region: CircularRegion<'_>) -> u64 {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn cmp(&self, region: CircularRegion<'_>) -> u64 {
         let arr = self.0.map(|item| item.coord.xy().map(i16::from));
         let arr: [i16x16; (OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize * 2) / 16] =
             bytemuck::must_cast(arr);
@@ -666,25 +680,32 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
         let dist_sqs: [i32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize] =
             bytemuck::must_cast(dist_sqs);
 
-        let cmp = dist_sqs.map(|dist_sq| {
-            // This weird-looking pattern is to trigger autovectorized simd
-            // comparison which produces -1 for true and 0 for false.
-            // If we just did i16::from(bool), then extra instruction would
-            // be generated to convert -1 / 0xFFFF to 1.
-            -i8::from(dist_sq > region.kernel.threshold as i32)
-        });
+        // SIMD has greater-than but not less-than, so we do greater-then in
+        // the vector here and bulk-invert all bits below.
+        let threshold = region.kernel.threshold as i32;
+        !Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
+    }
+
+    /// Returns the position of the item located at `target`, if any.
+    #[expect(clippy::cast_possible_truncation)]
+    fn position(&self, target: PackedCoord) -> Option<u16> {
+        let matches = Self::bitmask(self.0.map(|item| item.coord == target));
+        (matches != 0).then(|| matches.trailing_zeros() as u16)
+    }
+
+    /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
+    fn bitmask(flags: [bool; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize]) -> u64 {
+        // This weird-looking pattern is to trigger autovectorized simd
+        // comparison which produces -1 for true and 0 for false.
+        // If we just did i8::from(bool), then extra instruction would
+        // be generated to convert -1 / 0xFF to 1.
+        let flags = flags.map(|flag| -i8::from(flag));
 
         // As far as I can tell, there's no autovectorization support for
         // movemasks, so we'll have to do some manual SIMD here.
-
-        let cmp: [u8x32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize / 32] =
-            bytemuck::must_cast(cmp);
-        let bitmask = cmp.map(u8x32::to_bitmask);
-        let bitmask: u64 = bytemuck::must_cast(bitmask);
-
-        // SIMD has greater-than but not less-than, so we do greater-then in
-        // the vector above and bulk-invert all bits here.
-        !bitmask
+        let flags: [u8x32; OrdinalBlockLayout::ORDINALS_PER_BLOCK as usize / 32] =
+            bytemuck::must_cast(flags);
+        bytemuck::must_cast(flags.map(u8x32::to_bitmask))
     }
 }
 
@@ -727,24 +748,14 @@ impl<C: OrdinalType> Omnigram<C> {
     /// `ordinal` is expected to be block-aligned. Returns the exact ordinal if
     /// that coordinate appears in the remaining blocks.
     fn ordinal_for_coord_from(&self, ordinal: u16, target: PackedCoord) -> Option<u16> {
-        let first_block = usize::from(ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK);
-        self.0[first_block..]
-            .iter()
-            .enumerate()
-            .find_map(|(block_offset, block)| {
-                block
-                    .0
-                    .iter()
-                    .position(|item| item.coord == target)
-                    .and_then(|item_offset| {
-                        u16::try_from(
-                            (first_block + block_offset)
-                                * usize::from(OrdinalBlockLayout::ORDINALS_PER_BLOCK)
-                                + item_offset,
-                        )
-                        .ok()
-                    })
-            })
+        let (_, blocks) = self.split_at(usize::from(
+            ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK,
+        ));
+        let block_starts =
+            (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::ORDINALS_PER_BLOCK.into());
+
+        zip(block_starts, blocks)
+            .find_map(|(block_start, block)| Some(block_start + block.position(target)?))
     }
 }
 
@@ -795,6 +806,8 @@ impl<O: OrdinalType> Pivot<O> {
     /// Updates below-pivot counts while circular windows advance one row.
     ///
     /// Adds entering pixels and removes leaving pixels for each output column.
+    ///
+    /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     fn update_counts(
         ordinal_input: ReadViewGray<O>,
@@ -803,25 +816,23 @@ impl<O: OrdinalType> Pivot<O> {
     ) {
         let pivot_len = pivot.len();
         let pivot = pivot.slices_mut();
-        let region = kernel.region_at_output(0, 0);
 
-        for (ordinal_input_window, (_, span)) in ordinal_input
+        // The circle is symmetric, so its row spans double as column spans.
+        for (columns, (_, span)) in ordinal_input
             .axis_windows(Axis(1), pivot_len)
             .into_iter()
-            .zip(region.row_spans())
+            .zip(kernel.row_spans())
         {
-            let start = ordinal_input_window.row(*span.start());
-            let end = ordinal_input_window.row(*span.end() + 1);
-
-            let [start, end] = [&start, &end].map(|row| row.as_slice().unwrap());
+            let leaving = columns.row(*span.start()).to_slice().unwrap();
+            let entering = columns.row(*span.end() + 1).to_slice().unwrap();
 
             // Note: avoiding Soa's iter_mut because it doesn't get optimised well by LLVM.
             // Iterating over native slices works 15-18% better.
-            for (count, value, start, end) in
-                izip!(&mut *pivot.count, &mut *pivot.value, start, end)
+            for (count, value, leaving, entering) in
+                izip!(&mut *pivot.count, &*pivot.value, leaving, entering)
             {
-                *count =
-                    count.wrapping_add_signed(i16::from(end < value) - i16::from(start < value));
+                *count = count
+                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
             }
         }
     }
@@ -859,7 +870,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         &self,
         ordinal_input: ReadViewGray<O>,
     ) -> (Gray<O>, Gray<O>) {
-        let kernel_width_ceil = (self.kernel.diameter() + 16) & !15;
+        let kernel_width_ceil = (self.kernel.diameter() + 1).next_multiple_of(16);
 
         let output_width = ordinal_input.ncols() - self.kernel.diameter();
         let region = self.kernel.region_at_output(0, 0);
@@ -874,15 +885,12 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             pixels_left.columns_mut(),
             pixels_right.columns_mut(),
         ) {
-            let row_view = ordinal_input.row(y);
-            let left_start = *span.start();
-            let right_start = *span.end();
-            let pl = row_view.slice_move(s![left_start..left_start + left_width]);
-            let pr = row_view.slice_move(s![right_start..right_start + output_width]);
+            let row = ordinal_input.row(y);
+            let (left_start, right_start) = span.into_inner();
 
-            // Steps through blocks and shears/transposes into buffers.
-            pixels_left.assign(&pl);
-            pixels_right.assign(&pr);
+            // Shears/transposes the row into the buffers.
+            pixels_left.assign(&row.slice(s![left_start..left_start + left_width]));
+            pixels_right.assign(&row.slice(s![right_start..right_start + output_width]));
         }
 
         (pixels_left, pixels_right)
@@ -897,48 +905,56 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         ordinal_input: ReadViewGray<O>,
         cardinal_output: &mut [C],
     ) -> Soa<Pivot<O>> {
-        let output_width = cardinal_output.len();
-        debug_assert!(output_width.is_multiple_of(O::BLOCK_SIZE));
+        debug_assert!(cardinal_output.len().is_multiple_of(O::BLOCK_SIZE));
+
+        let (first_output, rest_output) = cardinal_output
+            .split_first_mut()
+            .expect("output tile is empty");
 
         let first_region = self.kernel.region_at_output(0, 0);
         let (ordinal_output, mut cur_pivot) =
             O::solve_first_pixel(ordinal_input, self.rank, self.omnigram, first_region);
 
-        cardinal_output[0] = self.omnigram.pixel(ordinal_output);
+        *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
         let (pixels_left, pixels_right) = self.transpose_first_rows(ordinal_input);
 
-        // Walks across the row, updating pivot and count for each output pixel.
-        std::iter::once(cur_pivot)
-            .chain((1..output_width).map(|col| {
-                let pixels_left = pixels_left.row(col - 1);
-                let pixels_right = pixels_right.row(col);
+        // Walks across the row, updating pivot and count for each output pixel:
+        // each step drops the previous column's left pixels and adds its own
+        // right pixels.
+        let first_pivot = once(cur_pivot);
+        let steps = izip!(
+            1..,
+            rest_output,
+            pixels_left.rows(),
+            pixels_right.rows().into_iter().skip(1),
+        )
+        .map(|(col, cardinal_output, pixels_left, pixels_right)| {
+            let pixels_left = pixels_left.to_slice().unwrap();
+            let pixels_right = pixels_right.to_slice().unwrap();
 
-                let [pixels_left, pixels_right] =
-                    [&pixels_left, &pixels_right].map(|row| row.as_slice().unwrap());
+            let count_diff = zip(pixels_left, pixels_right)
+                .map(|(left, right)| {
+                    i16::from(*right < cur_pivot.value) - i16::from(*left < cur_pivot.value)
+                })
+                .sum::<i16>();
 
-                let count_diff =
-                    std::iter::zip(pixels_left.iter().copied(), pixels_right.iter().copied())
-                        .map(|(left, right)| {
-                            i16::from(right < cur_pivot.value) - i16::from(left < cur_pivot.value)
-                        })
-                        .sum::<i16>();
+            cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
-                cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
+            let region = self.kernel.region_at_output(col, 0);
+            let ordinal_output = PivotRefMut {
+                value: &mut cur_pivot.value,
+                count: &mut cur_pivot.count,
+            }
+            .search_up_down(region, self.rank, self.omnigram);
 
-                let region = self.kernel.region_at_output(col, 0);
-                let ordinal_output = PivotRefMut {
-                    value: &mut cur_pivot.value,
-                    count: &mut cur_pivot.count,
-                }
-                .search_up_down(region, self.rank, self.omnigram);
+            *cardinal_output = self.omnigram.pixel(ordinal_output);
 
-                cardinal_output[col] = self.omnigram.pixel(ordinal_output.cast_to_u16());
+            cur_pivot
+        });
 
-                cur_pivot
-            }))
-            .collect()
+        first_pivot.chain(steps).collect()
     }
 
     /// Creates scan state for the requested percentile of the kernel support.
@@ -963,14 +979,16 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
 
     /// Produces cardinal values for an ordinal tile and maintains its edge offsets.
     ///
-    /// Reads `first_row_offsets` and writes `last_row_offsets` for adjacent tiles.
+    /// Non-empty `offsets` hold the first row's solutions as forwarded by the
+    /// previous tile. When `has_next_tile` is set, the last row is not written
+    /// to the output but forwarded through `offsets` instead; otherwise
+    /// `offsets` are left empty.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn apply<O: OrdinalType>(
         self,
         ordinal_input: ReadViewGray<O>,
-        first_row_offsets: bool,
-        last_row_offsets: bool,
-        offsets: &mut [PixelOffset],
+        has_next_tile: bool,
+        offsets: &mut ForwardedOffsets,
         mut cardinal_output: WriteViewGray<C>,
     ) {
         let (input_height, input_width) = ordinal_input.dim();
@@ -981,24 +999,23 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         debug_assert!((input_height - output_height).is_multiple_of(2));
         debug_assert!(output_width <= MedianFilter::MAX_OUTPUT_TILE_COLS);
 
+        let mut output_rows = cardinal_output.rows_mut().into_iter();
+        let first_output_row = output_rows.next().expect("output tile is empty");
+
         // Pivots and Counts. The "pivot" for each output column is a brightness
         // threshold close to the previous scanline's output for that column, and
         // the "count" is the number of input pixels within that output pixel's ROI
         // that are strictly below the corresponding 'pivot' value. These arrays are
         // updated as the ROI's sweep from top to bottom of the tile.
-        // Note: the arrays are allocated with `alignas` to ensure 32-byte vector
-        // alignment, required for certain AVX load and store instructions.
 
         // If solutions have been forwarded from previous tile, incorporates them.
-        let mut pivot = if first_row_offsets {
+        let mut pivot = if offsets.is_empty() {
+            self.solve_first_row(ordinal_input, first_output_row.into_slice().unwrap())
+        } else {
             let _span = tracing::debug_span!("incorporate_all_forwarded_solutions").entered();
 
-            // Use forwarded solutions from previous tile
-            cardinal_output
-                .row_mut(0)
-                .indexed_iter_mut()
-                .zip(offsets.iter().copied())
-                .map(|((col, cardinal_dst), offset)| {
+            izip!(0.., first_output_row, offsets.drain(..))
+                .map(|(col, cardinal_dst, offset)| {
                     let region = self.kernel.region_at_output(col, 0);
                     let target = region.coordinate_at_offset(offset);
                     let [target_x, target_y] = target.xy().map(usize::from);
@@ -1020,79 +1037,68 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
                     }
                 })
                 .collect::<Soa<_>>()
-        } else {
-            self.solve_first_row(
-                ordinal_input,
-                cardinal_output.row_mut(0).into_slice().unwrap(),
-            )
         };
 
         debug_assert_eq!(pivot.len(), output_width);
         debug_assert!(pivot.len().is_multiple_of(O::BLOCK_SIZE));
 
+        // Every row after the first slides the windows down by one pixel, so
+        // it reads the rows of the windows above it plus one more.
+        let mut rows = zip(
+            1..,
+            ordinal_input.axis_windows(Axis(0), self.kernel.diameter() + 2),
+        );
+        let main_row_count = output_height - 1 - usize::from(has_next_tile);
+
         {
             let _span = tracing::debug_span!("process_main_rows").entered();
-            for row in 1..output_height - usize::from(last_row_offsets) {
-                let mut cardinal_output = cardinal_output.row_mut(row);
-                self.process_row(
-                    ordinal_input,
-                    row,
-                    output_width,
-                    &mut pivot,
-                    |col, ordinal_output| {
-                        cardinal_output[col] = self.omnigram.pixel(ordinal_output);
-                    },
-                );
+            for ((row, ordinal_input), cardinal_output) in
+                zip(rows.by_ref().take(main_row_count), output_rows)
+            {
+                let solutions = self.solve_row(ordinal_input, row, &mut pivot);
+                for (cardinal_output, (_, ordinal)) in zip(cardinal_output, solutions) {
+                    *cardinal_output = self.omnigram.pixel(ordinal);
+                }
             }
         }
 
         // If this is not the last tile in the column, finds the offset of the
         // solution for each output pixel in the last row.
-        if last_row_offsets {
+        if has_next_tile {
             let _span = tracing::debug_span!("process_last_row_offsets").entered();
-            self.process_last_row_offsets(ordinal_input, output_height - 1, offsets, &mut pivot);
+            let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
+            let solutions = self.solve_row(ordinal_input, row, &mut pivot);
+            offsets.extend(
+                solutions.map(|(region, ordinal)| region.offset_to(self.omnigram.coord(ordinal))),
+            );
         }
     }
 
-    /// Computes source-pixel offsets for forwarding the final row to the next tile.
-    fn process_last_row_offsets<O: OrdinalType>(
-        &self,
-        ordinal_input: ReadViewGray<O>,
-        row: usize,
-        offsets: &mut [PixelOffset],
-        pivot: &mut Soa<Pivot<O>>,
-    ) {
-        let output_width = pivot.len().min(offsets.len());
-        self.process_row(ordinal_input, row, output_width, pivot, |col, ordinal| {
-            // Inverts the ordinal transform for this pixel and writes to output.
-            let region = self.kernel.region_at_output(col, row);
-            let offset = region.offset_to(self.omnigram.coord(ordinal));
-
-            offsets[col] = offset;
-        });
-    }
-
-    /// Advances pivot state and solves each column in one output row.
+    /// Advances pivot state and solves each column in output row `row`.
     ///
-    /// Updates entering and leaving pixel counts before searching for each
-    /// ranked ordinal, then passes each column's result to `write_solution`.
-    fn process_row<O: OrdinalType>(
+    /// Updates entering and leaving pixel counts up front, then lazily yields
+    /// each column's window along with its ranked ordinal. `ordinal_input`
+    /// starts at the top row of the previous output row's windows.
+    fn solve_row<O: OrdinalType>(
         &self,
         ordinal_input: ReadViewGray<O>,
         row: usize,
-        column_count: usize,
         pivot: &mut Soa<Pivot<O>>,
-        mut write_solution: impl FnMut(usize, u16),
-    ) {
-        Pivot::update_counts(ordinal_input.slice(s![row - 1.., ..]), self.kernel, pivot);
+    ) -> impl Iterator<Item = (CircularRegion<'a>, u16)> {
+        Pivot::update_counts(ordinal_input, self.kernel, pivot);
 
-        for (col, pivot) in pivot.iter_mut().take(column_count).enumerate() {
+        zip(0.., pivot.iter_mut()).map(move |(col, pivot)| {
             let region = self.kernel.region_at_output(col, row);
-            let ordinal = pivot.search_up_down(region, self.rank, self.omnigram);
-            write_solution(col, ordinal);
-        }
+            (
+                region,
+                pivot.search_up_down(region, self.rank, self.omnigram),
+            )
+        })
     }
 }
+
+/// Source-pixel offsets of one row of solutions forwarded to the next tile.
+type ForwardedOffsets = ArrayVec<PixelOffset, { MedianFilter::MAX_OUTPUT_TILE_COLS }>;
 
 /// Applies the median filter using shared circular-kernel geometry.
 struct MedianFilter {
@@ -1144,7 +1150,8 @@ impl MedianFilter {
                 (input_block, output_block, None)
             } else {
                 let _span = tracing::debug_span!("pad_inputs_outputs").entered();
-                let pad = tile_width_alignment - (output_block.ncols() % tile_width_alignment);
+                let pad = output_block.ncols().next_multiple_of(tile_width_alignment)
+                    - output_block.ncols();
                 input_block_padded = Gray::zeros((input_block.nrows(), input_block.ncols() + pad));
                 input_block_padded
                     .slice_mut(s![.., ..input_block.ncols()])
@@ -1162,34 +1169,23 @@ impl MedianFilter {
         // Allocates buffers for this thread.
         let mut input_ordinal = Gray::<O>::zeros((in_tile_size_y, in_tile_size_x));
 
-        // Lookup table for inverse ordinal transform.
-        let mut pixel_offsets = bytemuck::zeroed_vec::<PixelOffset>(input_block.ncols());
+        // Solutions forwarded from each tile's last row to the next tile.
+        let mut pixel_offsets = ForwardedOffsets::new();
 
         // Steps down the column of tiles, processing them sequentially.
-        // println!("Rust input block = {:?}", input_block.dim());
         {
             let _span = tracing::debug_span!("process_tiles").entered();
-            let mut row: isize = 0;
-            while row < output_block_height.cast_signed() {
-                let out_tile_height = min(
-                    out_tile_size_y,
-                    output_block_height.wrapping_add_signed(-row),
-                );
+            let mut row = 0;
+            while row < output_block_height {
+                let out_tile_height = min(out_tile_size_y, output_block_height - row);
                 let in_tile_height = out_tile_height + self.kernel.diameter();
-                let row_start = row.cast_unsigned();
-                let has_next_tile = Self::FEED_FORWARD
-                    && out_tile_size_y.wrapping_add_signed(row) < output_block_height;
-                let input_tile = input_block.slice(s![row_start..row_start + in_tile_height, ..]);
-                // println!("Rust input_tile = {:?}", input_tile.dim());
-                let output_tile =
-                    output_block.slice_mut(s![row_start..row_start + out_tile_height, ..]);
+                let has_next_tile =
+                    Self::FEED_FORWARD && row + out_tile_size_y < output_block_height;
+                let input_tile = input_block.slice(s![row..row + in_tile_height, ..]);
+                let output_tile = output_block.slice_mut(s![row..row + out_tile_height, ..]);
                 debug_assert_eq!(
                     input_tile.ncols(),
                     output_tile.ncols() + self.kernel.diameter()
-                );
-                debug_assert_eq!(
-                    input_tile.nrows(),
-                    output_tile.nrows() + self.kernel.diameter()
                 );
                 let mut input_ordinal_cropped =
                     input_ordinal.slice_mut(s![..input_tile.nrows(), ..input_tile.ncols()]);
@@ -1198,18 +1194,14 @@ impl MedianFilter {
 
                 OrdinalFilter::new(&self.kernel, 0.5, &omnigram).apply::<O>(
                     input_ordinal_cropped.view(),
-                    Self::FEED_FORWARD && row > 0,
                     has_next_tile,
                     &mut pixel_offsets,
                     output_tile,
                 );
-                // If not last tile in row, sets up next tile to overlap one row to
-                // process encoded solutions.
-                if has_next_tile {
-                    row -= 1;
-                }
 
-                row = row.wrapping_add_unsigned(out_tile_size_y);
+                // If not last tile in column, sets up next tile to overlap one row
+                // to process encoded solutions.
+                row += out_tile_size_y - usize::from(has_next_tile);
             }
         }
 
