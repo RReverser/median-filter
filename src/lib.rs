@@ -338,7 +338,7 @@ struct TileCoord(Vec2<u8>);
 /// of the window's bounding square.
 ///
 /// This is how solutions are forwarded between vertically adjacent tiles.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroable)]
 struct PixelOffset(Vec2<u8>);
 
 /// A circular kernel translated to one tile-local output position.
@@ -671,6 +671,9 @@ struct FilterScratch<O> {
     pivot_values: [O; MedianFilter::MAX_OUTPUT_TILE_COLS],
     /// Pivot count of each output column.
     pivot_counts: [u16; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Source pixel of each column's solution for the row a tile forwards
+    /// to the next one, which starts its first row from them.
+    forwarded: [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS],
     /// Buffers for solving a first row from scratch.
     first_row: FirstRowScratch<O>,
 }
@@ -1289,30 +1292,31 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     fn resume_first_row<O: OrdinalType>(
         &self,
         ordinal_input: View<O>,
-        offsets: impl Iterator<Item = PixelOffset>,
+        offsets: &[PixelOffset],
         cardinal_output: &mut [C],
         pivots: &mut Pivots<'_, O>,
     ) {
-        let resumed = izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, offset)| {
-            let region = self.kernel.region_at_output(Vec2([col, 0]));
-            let target = region.coord_at(offset);
-            let Vec2([target_x, target_y]) = target.0.map(usize::from);
+        let resumed =
+            izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, &offset)| {
+                let region = self.kernel.region_at_output(Vec2([col, 0]));
+                let target = region.coord_at(offset);
+                let Vec2([target_x, target_y]) = target.0.map(usize::from);
 
-            let SolvedColumn {
-                ordinal: ordinal_output,
-                pivot,
-            } = O::incorporate_forwarded_solution(
-                ordinal_input.row(target_y)[target_x],
-                target,
-                self.rank,
-                self.omnigram,
-                region,
-            );
+                let SolvedColumn {
+                    ordinal: ordinal_output,
+                    pivot,
+                } = O::incorporate_forwarded_solution(
+                    ordinal_input.row(target_y)[target_x],
+                    target,
+                    self.rank,
+                    self.omnigram,
+                    region,
+                );
 
-            *cardinal_output = self.omnigram.pixel(ordinal_output);
+                *cardinal_output = self.omnigram.pixel(ordinal_output);
 
-            pivot
-        });
+                pivot
+            });
 
         pivots.store(resumed);
     }
@@ -1342,16 +1346,16 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// `cardinal_output` holds the output rows, each narrower than the input by
     /// the kernel diameter.
     ///
-    /// Non-empty `offsets` hold the first row's solutions as forwarded by the
-    /// previous tile. When `has_next_tile` is set, the input extends one row
-    /// further down, and that row's solutions are forwarded through `offsets`
-    /// instead of being written; otherwise `offsets` are left empty.
+    /// With `has_previous_tile`, the first row starts from the solutions that
+    /// tile left in `scratch`. With `has_next_tile`, the input extends one
+    /// row further down, and that row's solutions are left there in turn
+    /// instead of being written.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn apply<O: OrdinalType>(
         self,
         ordinal_input: View<O>,
+        has_previous_tile: bool,
         has_next_tile: bool,
-        offsets: &mut ForwardedOffsets,
         cardinal_output: &mut [&mut [C]],
         scratch: &mut FilterScratch<O>,
     ) {
@@ -1376,12 +1380,12 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             values: &mut scratch.pivot_values[..output_width],
             counts: &mut scratch.pivot_counts[..output_width],
         };
-        if offsets.is_empty() {
+        let offsets = &mut scratch.forwarded[..output_width];
+        if has_previous_tile {
+            self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
+        } else {
             let scratch = &mut scratch.first_row;
             self.solve_first_row(ordinal_input, first_output_row, &mut pivot, scratch);
-        } else {
-            let offsets = offsets.drain(..);
-            self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
         }
 
         // Every row after the first slides the windows down by one pixel, so
@@ -1406,9 +1410,9 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
             let _span = tracing::debug_span!("process_last_row_offsets").entered();
             let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
             let solutions = self.solve_row(ordinal_input, row, &mut pivot);
-            offsets.extend(solutions.map(|SolvedPixel { region, ordinal }| {
-                region.offset_of(self.omnigram.coord(ordinal))
-            }));
+            for (offset, SolvedPixel { region, ordinal }) in zip(offsets, solutions) {
+                *offset = region.offset_of(self.omnigram.coord(ordinal));
+            }
         }
     }
 
@@ -1434,9 +1438,6 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
         })
     }
 }
-
-/// Source-pixel offsets of one row of solutions forwarded to the next tile.
-type ForwardedOffsets = ArrayVec<PixelOffset, { MedianFilter::MAX_OUTPUT_TILE_COLS }>;
 
 /// Applies the median filter using shared circular-kernel geometry.
 struct MedianFilter {
@@ -1519,9 +1520,8 @@ impl MedianFilter {
         let diameter = self.kernel.diameter();
         debug_assert_eq!(input_block.rows, output_rows.len() + diameter);
 
-        // Solutions forwarded from each tile to the next: a tile also solves
-        // the first row of the tile below it, which starts from those.
-        let mut pixel_offsets = ForwardedOffsets::new();
+        // A tile also solves the first row of the tile below it, which starts
+        // from those solutions.
         let overlap = usize::from(Self::FEED_FORWARD);
 
         // Steps down the column of tiles, processing them sequentially.
@@ -1540,8 +1540,8 @@ impl MedianFilter {
 
             OrdinalFilter::new(&self.kernel, 0.5, tile.omnigram).apply::<O>(
                 tile.image,
+                Self::FEED_FORWARD && top > 0,
                 has_next_tile,
-                &mut pixel_offsets,
                 output_tile,
                 &mut scratch.filter,
             );
