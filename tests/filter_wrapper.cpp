@@ -6,10 +6,30 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 
 #include "fast_isotropic_median_filter.h"
 #include "image.h"
 #include "thread_pool.h"
+
+// Installs the library's global ThreadPool exactly once and returns the mutex
+// that serializes calls into the library.
+//
+// This must not live inside the `median_filter<T>` template: a function-local
+// static there exists once per instantiation, so the u8 and u16 entry points
+// would each install their own pool. A caller that enqueued its tiles on the
+// first pool would then wait on the second one, return while its tiles were
+// still being processed, and free the buffers under them.
+static std::mutex& EnsureThreadPool() {
+  using namespace fast_isotropic_median_filter;
+  static std::mutex mutex;
+  static const bool installed = [] {
+    SetThreadPool(new ThreadPool(ThreadPool::DefaultNumThreads()));
+    return true;
+  }();
+  (void)installed;
+  return mutex;
+}
 
 // Apply the C++ median filter implementation.
 // src: pointer to source pixels (row-major), src_step: stride (pixels) per row
@@ -50,11 +70,10 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
       FastCrop(input_padded.WriteView(), r, r, w + r, h + r)
   );
 
-  // Ensure a ThreadPool is installed for the algorithm.
-  static std::once_flag pool_init_flag;
-  std::call_once(pool_init_flag, []() {
-    SetThreadPool(new ThreadPool(ThreadPool::DefaultNumThreads()));
-  });
+  // The C++ library keeps its thread pool in a single global and waits on the
+  // whole pool rather than on the caller's own tasks, so it is not safe to
+  // call concurrently. Serialize all calls; the pool still uses every core.
+  std::lock_guard<std::mutex> lock(EnsureThreadPool());
 
   // Run the median filter. Use 0.5 percentile => median.
   FastIsotropicMedianFilterOptions options;
