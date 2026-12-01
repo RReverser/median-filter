@@ -58,7 +58,7 @@ fn regression_aligned_forwarded_pivot_u16() {
         .collect();
     let img = PrintableImg(ImageBuffer::<Luma<u16>, _>::from_vec(width, height, pixels).unwrap());
     let cpp = ffi::median_filter_u16(&img.0, 33);
-    let rust = median_filter(&img.0, 33);
+    let rust = median_filter(&img.0, 33).unwrap();
     assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -71,7 +71,7 @@ fn regression_forwarded_ties_in_full_tile() {
     let img = image::open("examples/rincon.png").unwrap().to_luma8();
     let img = image::imageops::crop_imm(&img, 700, 700, 160, 160).to_image();
     let cpp = ffi::median_filter_u8(&img, 96);
-    let rust = median_filter(&img, 96);
+    let rust = median_filter(&img, 96).unwrap();
     assert!(rust == cpp);
 }
 
@@ -85,7 +85,7 @@ fn test_u8(
     #[strategy = 1u32..=100] radius: u32,
 ) {
     let cpp = ffi::median_filter_u8(&img.0, radius);
-    let rust = median_filter(&img.0, radius);
+    let rust = median_filter(&img.0, radius).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -95,6 +95,16 @@ fn test_u16(
     #[strategy = 1u32..=100] radius: u32,
 ) {
     let cpp = ffi::median_filter_u16(&img.0, radius);
-    let rust = median_filter(&img.0, radius);
+    let rust = median_filter(&img.0, radius).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
+}
+
+#[test]
+fn rejects_radius_above_maximum() {
+    let img = ImageBuffer::<Luma<u8>, _>::new(4, 4);
+    assert!(median_filter(&img, median_filter::MAX_RADIUS).is_ok());
+    assert_eq!(
+        median_filter(&img, median_filter::MAX_RADIUS + 1).err(),
+        Some(median_filter::RadiusTooLarge)
+    );
 }

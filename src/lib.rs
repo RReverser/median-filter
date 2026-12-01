@@ -45,7 +45,8 @@ use itertools::izip;
 use rayon::prelude::*;
 use std::any::type_name;
 use std::cmp::{max, min};
-use std::fmt::Debug;
+use std::error::Error;
+use std::fmt::{self, Debug};
 use std::iter::{once, zip};
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
 use wide::{i8x64, i16x16, i32x8, u32x8};
@@ -148,13 +149,8 @@ struct CircularKernel {
 }
 
 impl CircularKernel {
-    /// Largest supported radius: an input tile must still fit, beside the
-    /// window's diameter, the narrowest output tile, and windows this large
-    /// always use 16-bit ordinals.
-    const MAXIMUM_RADIUS: usize = (MAX_TILE_SIDE - <u16 as OrdinalType>::TILE_WIDTH_ALIGNMENT) / 2;
-
     /// Most rows or columns a window can span.
-    const MAXIMUM_WINDOW: usize = 2 * Self::MAXIMUM_RADIUS + 1;
+    const MAXIMUM_WINDOW: usize = 2 * MAX_RADIUS as usize + 1;
 
     /// Most pixels a window can cover: its whole bounding square.
     const MAXIMUM_SUPPORT: usize = Self::MAXIMUM_WINDOW.pow(2);
@@ -168,7 +164,7 @@ impl CircularKernel {
     ///
     /// Computes the distance threshold, per-row insets, and total support count.
     fn new(radius: usize) -> Self {
-        debug_assert!(radius <= Self::MAXIMUM_RADIUS);
+        debug_assert!(radius <= MAX_RADIUS as usize);
         let threshold = Self::threshold_for_radius(radius);
         let window_width = 2 * radius + 1;
 
@@ -1616,7 +1612,7 @@ impl MedianFilter {
 
     /// Selects tile and block dimensions for ordinal type `O`.
     fn tile_layout<O: OrdinalType>(&self) -> TileLayout {
-        debug_assert!(self.kernel.radius <= CircularKernel::MAXIMUM_RADIUS);
+        debug_assert!(self.kernel.radius <= MAX_RADIUS as usize);
 
         // Determine optimal output tile size
         // As large as the target, unless the input tile would then outgrow
@@ -1786,18 +1782,42 @@ impl MedianFilter {
     }
 }
 
+/// Largest radius [`median_filter`] accepts: an input tile must still fit,
+/// beside the window's diameter, the narrowest output tile, and windows this
+/// large always use 16-bit ordinals.
+#[expect(clippy::cast_possible_truncation)]
+pub const MAX_RADIUS: u32 = (MAX_TILE_SIDE - <u16 as OrdinalType>::TILE_WIDTH_ALIGNMENT) as u32 / 2;
+
+/// The error for a radius above [`MAX_RADIUS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadiusTooLarge;
+
+impl fmt::Display for RadiusTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "median filter radius is above {MAX_RADIUS}")
+    }
+}
+
+impl Error for RadiusTooLarge {}
+
 /// Applies a circular-window median filter with zero padding at image edges.
 ///
 /// A `radius` of zero returns an unchanged copy of the input image.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`RadiusTooLarge`] if `radius` is above [`MAX_RADIUS`].
 #[expect(private_bounds)] // the panics here are unreachable
 pub fn median_filter<O: OrdinalType>(
     img: &ImageBuffer<Luma<O>, Vec<O>>,
     radius: u32,
-) -> ImageBuffer<Luma<O>, Vec<O>> {
+) -> Result<ImageBuffer<Luma<O>, Vec<O>>, RadiusTooLarge> {
+    if radius > MAX_RADIUS {
+        return Err(RadiusTooLarge);
+    }
     if radius == 0 {
-        return img.clone();
+        return Ok(img.clone());
     }
 
-    MedianFilter::new(radius as usize).apply(img)
+    Ok(MedianFilter::new(radius as usize).apply(img))
 }

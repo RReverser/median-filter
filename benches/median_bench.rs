@@ -32,11 +32,11 @@ fn bench_median(c: &mut Criterion) {
         });
 
         group.bench_with_input(BenchmarkId::new("rust_u16", r), r, move |b, &r| {
-            b.iter(move || median_filter(img_u16, r));
+            b.iter(move || median_filter(img_u16, r).unwrap());
         });
 
         group.bench_with_input(BenchmarkId::new("rust", r), r, move |b, &r| {
-            b.iter(move || median_filter(img_u8, r));
+            b.iter(move || median_filter(img_u8, r).unwrap());
         });
     }
     group.finish();
