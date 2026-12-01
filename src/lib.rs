@@ -148,8 +148,10 @@ struct CircularKernel {
 }
 
 impl CircularKernel {
-    /// Maximum radius supported by the inset array.
-    const MAXIMUM_RADIUS: usize = 100;
+    /// Largest supported radius: an input tile must still fit, beside the
+    /// window's diameter, the narrowest output tile, and windows this large
+    /// always use 16-bit ordinals.
+    const MAXIMUM_RADIUS: usize = (MAX_TILE_SIDE - <u16 as OrdinalType>::TILE_WIDTH_ALIGNMENT) / 2;
 
     /// Most rows or columns a window can span.
     const MAXIMUM_WINDOW: usize = 2 * Self::MAXIMUM_RADIUS + 1;
@@ -277,8 +279,13 @@ impl SeenValues for RangeInclusive<usize> {
     }
 }
 
-/// Most pixels an input tile can have: each needs its own 16-bit ordinal.
-const MAX_TILE_PIXELS: usize = 1 << 16;
+/// Most rows or columns an input tile can have: its pixels' coordinates are
+/// bytes.
+const MAX_TILE_SIDE: usize = 1 << u8::BITS;
+
+/// Most pixels an input tile can have, which is also how many a 16-bit
+/// ordinal can tell apart.
+const MAX_TILE_PIXELS: usize = MAX_TILE_SIDE.pow(2);
 
 /// Buffers a worker thread reuses from block to block.
 ///
@@ -678,15 +685,6 @@ struct SolvedPixel<'a> {
     ordinal: u16,
 }
 
-/// Selects a traversal direction for searching the compound histogram.
-///
-/// The `FindRank()` implementation is templated by this direction.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SearchDirection {
-    Upward,
-    Downward,
-}
-
 /// One column's pivot, borrowed from wherever its fields are stored.
 struct PivotMut<'a, O> {
     value: &'a mut O,
@@ -741,9 +739,9 @@ const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
 /// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
 ///
 /// Each output column takes a padded row of at most `diameter + 16` pixels,
-/// and there are at most `256 - diameter` output columns; the product peaks
+/// and there are at most `MAX_TILE_SIDE - diameter` output columns; the product peaks
 /// where the two are equal.
-const MAX_TRANSPOSED_PIXELS: usize = (256 + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
+const MAX_TRANSPOSED_PIXELS: usize = (MAX_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
 
 /// Pivots of a tile's output columns, with values and counts kept apart so
 /// that updating the counts vectorises.
@@ -805,55 +803,47 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     fn search_up_down(self, region: CircularRegion<'_>, rank: u16, omnigram: &Omnigram) -> u16 {
         let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
-        let direction = if count_val < rank {
-            SearchDirection::Upward
-        } else {
-            SearchDirection::Downward
-        };
 
         debug_assert!(pivot_val.is_multiple_of(OmnigramItemBlock::LEN_U16));
 
         let (lo, hi) = omnigram.split_at_ordinal(pivot_val);
 
-        match direction {
-            SearchDirection::Downward => {
-                for chunk in lo.iter().rev() {
-                    let cmp = chunk.cmp(region);
+        if count_val >= rank {
+            for chunk in lo.iter().rev() {
+                let cmp = chunk.cmp(region);
 
-                    let cmp_count = count_ones(cmp);
+                let cmp_count = count_ones(cmp);
 
-                    if cmp_count > count_val - rank {
-                        // The solution is in this chunk, store the aligned pivot and iterate through elements.
+                if cmp_count > count_val - rank {
+                    // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
-                        *self.value = O::cast_from_u16(pivot_val);
-                        *self.count = count_val;
+                    *self.value = O::cast_from_u16(pivot_val);
+                    *self.count = count_val;
 
-                        return pivot_val
-                            - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
-                    }
-
-                    pivot_val -= OmnigramItemBlock::LEN_U16;
-                    count_val -= cmp_count;
+                    return pivot_val
+                        - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
                 }
+
+                pivot_val -= OmnigramItemBlock::LEN_U16;
+                count_val -= cmp_count;
             }
-            SearchDirection::Upward => {
-                for chunk in hi {
-                    let cmp = chunk.cmp(region);
+        } else {
+            for chunk in hi {
+                let cmp = chunk.cmp(region);
 
-                    let cmp_count = count_ones(cmp);
+                let cmp_count = count_ones(cmp);
 
-                    if cmp_count >= rank - count_val {
-                        // The solution is in this chunk, store the aligned pivot and iterate through elements.
+                if cmp_count >= rank - count_val {
+                    // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
-                        *self.value = O::cast_from_u16(pivot_val);
-                        *self.count = count_val;
+                    *self.value = O::cast_from_u16(pivot_val);
+                    *self.count = count_val;
 
-                        return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
-                    }
-
-                    pivot_val += OmnigramItemBlock::LEN_U16;
-                    count_val += cmp_count;
+                    return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
                 }
+
+                pivot_val += OmnigramItemBlock::LEN_U16;
+                count_val += cmp_count;
             }
         }
 
@@ -1054,8 +1044,13 @@ impl OrdinalType for u8 {
     ///
     /// Each input tile can contain at most 16,384 pixels.
     fn out_tile_size_y(x: usize, kernel: &CircularKernel) -> usize {
-        // Empirical restriction to near-square.
-        min(16384 / (x + kernel.diameter()) - kernel.diameter(), x + 16)
+        // As many rows as the tile's quantized ordinals can number, with an
+        // empirical restriction to near-square.
+        let max_tile_pixels = Self::PIXEL_VALUES << Self::ORDINAL_SHIFT;
+        min(
+            max_tile_pixels / (x + kernel.diameter()) - kernel.diameter(),
+            x + 16,
+        )
     }
 }
 
@@ -1468,16 +1463,16 @@ impl MedianFilter {
     /// Empirical threshold for switching between quantized 8-bit and full 16-bit ordinal images.
     const MAXIMUM_QUANTIZED_RADIUS: usize = 32;
 
-    /// When set, the last row of solutions for each tile is encoded and forwarded to
-    /// the next tile, avoiding an expensive initialization step.
-    const FEED_FORWARD: bool = true;
+    /// Output tiles are squares of this side where the kernel leaves room
+    /// for them, and no tile is wider.
+    const TARGET_TILE_SIDE: usize = 64;
 
-    /// In this simplified implementation the output tile size is fixed at 64x64
-    /// pixels, but in principle it could go as high as 248x248.
-    const MAX_OUTPUT_TILE_COLS: usize = 248;
+    /// Most columns an output tile can have.
+    const MAX_OUTPUT_TILE_COLS: usize = Self::TARGET_TILE_SIDE;
 
-    /// Target number of output pixels processed in one Rayon block.
-    const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 65536;
+    /// Target number of output pixels processed in one Rayon block: sixteen
+    /// full tiles.
+    const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 16 * Self::TARGET_TILE_SIDE.pow(2);
 
     /// Creates a filter configured for `radius`.
     fn new(radius: usize) -> Self {
@@ -1491,12 +1486,14 @@ impl MedianFilter {
         debug_assert!(self.kernel.radius <= CircularKernel::MAXIMUM_RADIUS);
 
         // Determine optimal output tile size
-        let target_tile_size = if self.kernel.radius <= 96 { 64 } else { 56 };
+        // As large as the target, unless the input tile would then outgrow
+        // its coordinates.
+        let target_tile_size = min(
+            Self::TARGET_TILE_SIDE,
+            MAX_TILE_SIDE - self.kernel.diameter(),
+        );
         let tile_rows = O::out_tile_size_y(target_tile_size, &self.kernel);
-
-        // Input tiles must fit byte-sized coordinates.
-        let tile_cols = min(target_tile_size, 256 - self.kernel.diameter());
-        let tile_cols = tile_cols - tile_cols % O::TILE_WIDTH_ALIGNMENT;
+        let tile_cols = target_tile_size - target_tile_size % O::TILE_WIDTH_ALIGNMENT;
 
         // Blocks are stacks of tiles rather than entire columns. (The finer
         // granularity helps load-balance the work across threads.)
@@ -1504,8 +1501,8 @@ impl MedianFilter {
             1,
             Self::TARGET_OUTPUT_PIXELS_PER_BLOCK / (tile_cols * tile_rows),
         );
-        // A tile that feeds solutions forward leaves its last row to the next.
-        let block_rows = tiles_per_block * (tile_rows - usize::from(Self::FEED_FORWARD));
+        // Each tile leaves its last row to the next, which starts from it.
+        let block_rows = tiles_per_block * (tile_rows - 1);
 
         TileLayout {
             tile_cols,
@@ -1529,18 +1526,16 @@ impl MedianFilter {
         let diameter = self.kernel.diameter();
         debug_assert_eq!(input_block.rows, output_rows.len() + diameter);
 
-        // A tile also solves the first row of the tile below it, which starts
-        // from those solutions.
-        let overlap = usize::from(Self::FEED_FORWARD);
-
-        // Steps down the column of tiles, processing them sequentially.
-        let written_rows = tile_rows - overlap;
+        // Steps down the column of tiles, processing them sequentially. A
+        // tile also solves the first row of the tile below it, which starts
+        // from those solutions instead of from scratch.
+        let written_rows = tile_rows - 1;
         let block_rows = output_rows.len();
         for (top, output_tile) in zip(
             (0..).step_by(written_rows),
             output_rows.chunks_mut(written_rows),
         ) {
-            let has_next_tile = Self::FEED_FORWARD && top + written_rows < block_rows;
+            let has_next_tile = top + written_rows < block_rows;
             let solved_rows = output_tile.len() + usize::from(has_next_tile);
 
             let input_tile =
@@ -1549,7 +1544,7 @@ impl MedianFilter {
 
             OrdinalFilter::new(&self.kernel, 0.5, tile.omnigram).apply::<O, C>(
                 tile.image,
-                Self::FEED_FORWARD && top > 0,
+                top > 0,
                 has_next_tile,
                 output_tile,
                 &mut scratch.filter,
