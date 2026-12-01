@@ -1023,7 +1023,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     const MAX_INPUT_SIDE: usize = (Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt();
 
     /// Number of low-order bits discarded by this ordinal encoding.
-    const ORDINAL_SHIFT: usize = 0;
+    const ORDINAL_SHIFT: usize;
 
     /// Converts an exact 16-bit ordinal to this encoding, discarding its
     /// low `ORDINAL_SHIFT` bits.
@@ -1081,7 +1081,13 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
 }
 
 impl OrdinalType for u8 {
-    const ORDINAL_SHIFT: usize = 6;
+    // Pivots are block-aligned ordinals, so their low `log2(block length)`
+    // bits are zero and a byte can name a pivot by its block; no more bits
+    // can be dropped without losing a pivot's position.
+    const ORDINAL_SHIFT: usize = {
+        assert!(OmnigramItemBlock::LEN.is_power_of_two());
+        OmnigramItemBlock::LEN.ilog2() as usize
+    };
 
     // Measured: byte ordinals were ahead by 2 to 5% up to radius 32 (by 6% at
     // four threads over radii 29 to 32), and behind from 33, by 3 to 4% up to
@@ -1182,6 +1188,9 @@ impl OrdinalType for u8 {
 }
 
 impl OrdinalType for u16 {
+    // A 16-bit ordinal names a pixel exactly, so nothing is discarded.
+    const ORDINAL_SHIFT: usize = 0;
+
     // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
     // measured, 4 to 48, by 1% to 48%.
     const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
