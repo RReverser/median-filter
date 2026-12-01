@@ -1266,21 +1266,13 @@ impl OrdinalType for u16 {
         let members = block.cmp(region);
         let from_solution = u64::MAX << ordinal_in_block;
 
-        let pivot = if ordinal_in_block > 0 && solution < 0x8000 {
-            // Upward: aligns to the next block, taking in the solution and
-            // the window values above it in this block.
-            Pivot {
-                value: block_start + OmnigramItemBlock::LEN_U16,
-                count: below_solution + count_ones(members & from_solution),
-            }
-        } else {
-            // Downward: aligns to the start of this block, dropping the window
-            // values below the solution in it. An already aligned solution
-            // stays in place, as there is nothing below it to drop.
-            Pivot {
-                value: block_start,
-                count: below_solution - count_ones(members & !from_solution),
-            }
+        // Aligns to the start of this block, dropping the window values below
+        // the solution in it. An already aligned solution stays in place, as
+        // there is nothing below it to drop. Aligning upward instead would
+        // take the same work, but overflow 16 bits past the last block.
+        let pivot = Pivot {
+            value: block_start,
+            count: below_solution - count_ones(members & !from_solution),
         };
 
         SolvedColumn {
