@@ -278,14 +278,14 @@ struct TileScratch<O, C: OrdinalType> {
     /// The current tile's ordinal image, row by row.
     ordinal_image: [O; MAX_TILE_PIXELS],
     /// The current tile's omnigram.
-    omnigram: [OmnigramItemBlock<C>; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
+    omnigram: [OmnigramItemBlock; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
     /// For each pixel value, first how many pixels of the tile being sorted
     /// have it, then the next free position for it. Kept zero between sorts.
     sort_positions: C::PerValue<u32>,
 }
 
 /// A pair of numbers along the two image axes, as `[x, y]`.
-#[derive(Clone, Copy, PartialEq, Debug, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Debug, Zeroable, Pod)]
 #[repr(transparent)]
 struct Vec2<T>([T; 2]);
 
@@ -331,7 +331,7 @@ impl Vec2<usize> {
 }
 
 /// The position of a pixel within its input tile.
-#[derive(Clone, Copy, PartialEq, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Zeroable, Pod)]
 #[repr(transparent)]
 struct TileCoord(Vec2<u8>);
 
@@ -385,14 +385,14 @@ impl<'a> CircularRegion<'a> {
 }
 
 /// Associates a cardinal pixel value with its source coordinate.
-#[derive(Clone, Copy, Zeroable)]
-#[repr(C, align(4))]
-struct OmnigramItem<C> {
-    pixel: C,
+#[derive(Clone, Copy, Zeroable, Pod)]
+#[repr(C)]
+struct OmnigramItem {
+    /// The pixel's value, widened to the same size for every pixel type: a
+    /// narrower one would only be padded out to the coordinate's alignment.
+    pixel: u16,
     coord: TileCoord,
 }
-
-unsafe impl<C: OrdinalType> Pod for OmnigramItem<C> {}
 
 /// Defines the fixed layout shared by ordinal item blocks and pivot searches.
 struct OrdinalBlockLayout;
@@ -406,16 +406,15 @@ impl OrdinalBlockLayout {
 }
 
 /// Stores one SIMD-sized range of ordinal items.
-#[derive(Clone, Copy, Zeroable)]
+#[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C, align(256))]
-struct OmnigramItemBlock<C>([OmnigramItem<C>; OrdinalBlockLayout::BLOCK_LEN]);
+struct OmnigramItemBlock([OmnigramItem; OrdinalBlockLayout::BLOCK_LEN]);
 
-unsafe impl<C: OrdinalType> Pod for OmnigramItemBlock<C> {}
-
-impl<C: OrdinalType> OmnigramItemBlock<C> {
+impl OmnigramItemBlock {
     /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
+    #[inline]
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
         let arr = self.0.map(|item| item.coord.0.map(i16::from).0);
@@ -449,6 +448,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     }
 
     /// Returns the position of the item located at `target`, if any.
+    #[inline]
     #[expect(clippy::cast_possible_truncation)]
     fn position(&self, target: TileCoord) -> Option<u16> {
         let matches = Self::bitmask(self.0.map(|item| item.coord == target));
@@ -456,6 +456,7 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
     }
 
     /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
+    #[inline]
     fn bitmask(flags: [bool; OrdinalBlockLayout::BLOCK_LEN]) -> u64 {
         // This weird-looking pattern is to trigger autovectorized simd
         // comparison which produces -1 for true and 0 for false.
@@ -470,9 +471,9 @@ impl<C: OrdinalType> OmnigramItemBlock<C> {
 }
 
 /// Where an ordinal sits in the omnigram.
-struct OrdinalInBlock<'a, C> {
+struct OrdinalInBlock<'a> {
     /// The block holding the ordinal.
-    block: &'a OmnigramItemBlock<C>,
+    block: &'a OmnigramItemBlock,
     /// The ordinal of the block's first item.
     block_start: u16,
     /// The ordinal's position within the block.
@@ -480,9 +481,9 @@ struct OrdinalInBlock<'a, C> {
 }
 
 /// A tile in ordinal form.
-struct OrdinalTile<'s, O, C> {
+struct OrdinalTile<'s, O> {
     /// Maps ordinals back to pixel values and coordinates.
-    omnigram: &'s Omnigram<C>,
+    omnigram: &'s Omnigram,
     /// The tile's pixels replaced by their ordinals.
     image: View<'s, O>,
 }
@@ -490,25 +491,25 @@ struct OrdinalTile<'s, O, C> {
 /// Stores cardinal pixels in sorted ordinal blocks with inverse coordinates.
 #[derive(TransparentWrapper)]
 #[repr(transparent)]
-struct Omnigram<C>([OmnigramItemBlock<C>]);
+struct Omnigram([OmnigramItemBlock]);
 
-impl<C: OrdinalType> Omnigram<C> {
+impl Omnigram {
     /// Views the block storage as a contiguous slice of ordinal items.
-    const fn flat(&self) -> &[OmnigramItem<C>] {
+    #[inline]
+    const fn flat(&self) -> &[OmnigramItem] {
         bytemuck::must_cast_slice(&self.0)
     }
 
     /// Splits the blocks into those below `ordinal` and those from its block on.
-    const fn split_at_ordinal(
-        &self,
-        ordinal: u16,
-    ) -> (&[OmnigramItemBlock<C>], &[OmnigramItemBlock<C>]) {
+    #[inline]
+    const fn split_at_ordinal(&self, ordinal: u16) -> (&[OmnigramItemBlock], &[OmnigramItemBlock]) {
         self.0
             .split_at((ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK) as usize)
     }
 
     /// Returns the block holding `ordinal` and the ordinal's position within it.
-    fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_, C> {
+    #[inline]
+    fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
         let index = ordinal % OrdinalBlockLayout::ORDINALS_PER_BLOCK;
         OrdinalInBlock {
             block: &self.0[usize::from(ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK)],
@@ -518,11 +519,12 @@ impl<C: OrdinalType> Omnigram<C> {
     }
 
     /// Maps an encoded ordinal back to its cardinal pixel value.
-    fn pixel<O: OrdinalType>(&self, ordinal: O) -> C {
-        self.flat()[ordinal.cast_to_usize()].pixel
+    fn pixel<C: OrdinalType, O: OrdinalType>(&self, ordinal: O) -> C {
+        C::from_pixel_value(self.flat()[ordinal.cast_to_usize()].pixel)
     }
 
     /// Returns the source coordinate associated with an exact ordinal.
+    #[inline]
     fn coord(&self, ordinal: u16) -> TileCoord {
         self.flat()[usize::from(ordinal)].coord
     }
@@ -531,7 +533,8 @@ impl<C: OrdinalType> Omnigram<C> {
     ///
     /// `ordinal` is expected to be block-aligned. Returns where the item
     /// with that coordinate is, if it appears in the remaining blocks.
-    fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_, C>> {
+    #[inline]
+    fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_>> {
         let (_, blocks) = self.split_at_ordinal(ordinal);
         let block_starts = (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::BLOCK_LEN);
 
@@ -551,10 +554,10 @@ impl<C: OrdinalType> Omnigram<C> {
     /// tile must keep its rank there, so overlapping tiles have to agree on
     /// the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn transform<'s, O: OrdinalType>(
+    fn transform<'s, C: OrdinalType, O: OrdinalType>(
         cardinal_input: View<C>,
         scratch: &'s mut TileScratch<O, C>,
-    ) -> OrdinalTile<'s, O, C> {
+    ) -> OrdinalTile<'s, O> {
         let cols = cardinal_input.cols;
         let len = cardinal_input.rows * cols;
         debug_assert!(len <= usize::from(u16::MAX) + 1);
@@ -573,7 +576,7 @@ impl<C: OrdinalType> Omnigram<C> {
         // outside every window. Tiles differ in size, so stale items may sit
         // there; the rest is overwritten below.
         let omnigram = &mut omnigram[..len.div_ceil(OrdinalBlockLayout::BLOCK_LEN)];
-        let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem<C>>(omnigram);
+        let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem>(omnigram);
         bytemuck::fill_zeroes(&mut tuples[len..]);
 
         // Sorts by counting: tallies every pixel value, turns the tallies
@@ -607,6 +610,8 @@ impl<C: OrdinalType> Omnigram<C> {
                 *next += 1;
 
                 let coord = TileCoord(Vec2([x, y]).to_bytes());
+                #[expect(clippy::cast_possible_truncation)]
+                let pixel = pixel.pixel_value() as u16;
                 tuples[position as usize] = OmnigramItem { pixel, coord };
                 #[expect(clippy::cast_possible_truncation)]
                 {
@@ -774,12 +779,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     /// Searches whole blocks in the required direction, updating the cached
     /// aligned pivot and count when it finds the block containing the result.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn search_up_down<C: OrdinalType>(
-        self,
-        region: CircularRegion<'_>,
-        rank: u16,
-        omnigram: &Omnigram<C>,
-    ) -> u16 {
+    fn search_up_down(self, region: CircularRegion<'_>, rank: u16, omnigram: &Omnigram) -> u16 {
         let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
         let direction = if count_val < rank {
@@ -856,6 +856,9 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
     fn pixel_value(self) -> usize;
 
+    /// Returns the pixel whose `pixel_value` is `value`.
+    fn from_pixel_value(value: u16) -> Self;
+
     /// An array with one `T` per possible pixel value.
     type PerValue<T: Zeroable>: Zeroable
         + IndexMut<usize, Output = T>
@@ -890,10 +893,10 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     ///
     /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
     /// quantized pivot and count values in `pivot` and `count`.
-    fn solve_first_pixel<C: OrdinalType>(
+    fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        omnigram: &Omnigram<C>,
+        omnigram: &Omnigram,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self>;
@@ -903,11 +906,11 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// `solution` is this encoding's ordinal for the pixel at `target`, which
     /// the previous tile found to be the `rank`th value of `region`. Returns
     /// its exact ordinal with an aligned pivot and matching count.
-    fn incorporate_forwarded_solution<C: OrdinalType>(
+    fn incorporate_forwarded_solution(
         solution: Self,
         target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram<C>,
+        omnigram: &Omnigram,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self>;
 
@@ -925,6 +928,12 @@ impl OrdinalType for u8 {
     #[inline]
     fn pixel_value(self) -> usize {
         usize::from(self)
+    }
+
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn from_pixel_value(value: u16) -> Self {
+        value as Self
     }
 
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
@@ -956,11 +965,12 @@ impl OrdinalType for u8 {
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
     /// Returns the exact ordinal with the quantized pivot and below-pivot count.
+    #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel<C: OrdinalType>(
+    fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        omnigram: &Omnigram<C>,
+        omnigram: &Omnigram,
         region: CircularRegion<'_>,
         _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self> {
@@ -994,12 +1004,13 @@ impl OrdinalType for u8 {
     /// Resolves a forwarded quantized solution against its source coordinate.
     ///
     /// Returns the exact ordinal and the corrected quantized pivot count.
+    #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solution<C: OrdinalType>(
+    fn incorporate_forwarded_solution(
         solution: Self,
         target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram<C>,
+        omnigram: &Omnigram,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self> {
         // The quantized ordinal is already a block-aligned pivot, but only
@@ -1042,6 +1053,11 @@ impl OrdinalType for u16 {
         usize::from(self)
     }
 
+    #[inline]
+    fn from_pixel_value(value: u16) -> Self {
+        value
+    }
+
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
     // Empty, and widens to the first value merged into it.
@@ -1066,11 +1082,12 @@ impl OrdinalType for u16 {
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
     /// Returns the exact ordinal with a 64-value-aligned pivot and count.
+    #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn solve_first_pixel<C: OrdinalType>(
+    fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        _omnigram: &Omnigram<C>,
+        _omnigram: &Omnigram,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self> {
@@ -1108,12 +1125,13 @@ impl OrdinalType for u16 {
     /// Incorporates a forwarded exact solution into the next tile's pivot state.
     ///
     /// Returns the original solution with an aligned pivot and corrected count.
+    #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
-    fn incorporate_forwarded_solution<C: OrdinalType>(
+    fn incorporate_forwarded_solution(
         solution: Self,
         _target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram<C>,
+        omnigram: &Omnigram,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self> {
         // The ordinal is exact, so it is the solution; all that's left is to
@@ -1152,16 +1170,16 @@ impl OrdinalType for u16 {
 }
 
 /// Holds the kernel, rank, and inverse map used to scan an ordinal tile.
-struct OrdinalFilter<'a, C> {
+struct OrdinalFilter<'a> {
     /// Circular geometry used to scan this tile.
     kernel: &'a CircularKernel,
     /// One-based position of the requested value within the window support.
     rank: u16,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
-    omnigram: &'a Omnigram<C>,
+    omnigram: &'a Omnigram,
 }
 
-impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
+impl<'a> OrdinalFilter<'a> {
     /// Prepares row buffers for the first horizontal window sweep.
     ///
     /// The first output row steps the circular kernel horizontally, adding
@@ -1227,7 +1245,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     ///
     /// Later rows reuse those pivots as the circular window moves downward.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn solve_first_row<O: OrdinalType>(
+    fn solve_first_row<O: OrdinalType, C: OrdinalType>(
         &self,
         ordinal_input: View<O>,
         cardinal_output: &mut [C],
@@ -1290,7 +1308,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// Produces the first output row and each column's pivot state from the
     /// solutions the previous tile forwarded for its overlapping last row.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn resume_first_row<O: OrdinalType>(
+    fn resume_first_row<O: OrdinalType, C: OrdinalType>(
         &self,
         ordinal_input: View<O>,
         offsets: &[PixelOffset],
@@ -1325,7 +1343,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// Creates scan state for the requested percentile of the kernel support.
     ///
     /// Converts the percentile into a one-based rank within the circular window.
-    fn new(kernel: &'a CircularKernel, percentile: f32, omnigram: &'a Omnigram<C>) -> Self {
+    fn new(kernel: &'a CircularKernel, percentile: f32, omnigram: &'a Omnigram) -> Self {
         debug_assert!((0.0..=1.0).contains(&percentile));
 
         #[expect(
@@ -1352,7 +1370,7 @@ impl<'a, C: OrdinalType> OrdinalFilter<'a, C> {
     /// row further down, and that row's solutions are left there in turn
     /// instead of being written.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn apply<O: OrdinalType>(
+    fn apply<O: OrdinalType, C: OrdinalType>(
         self,
         ordinal_input: View<O>,
         has_previous_tile: bool,
@@ -1539,7 +1557,7 @@ impl MedianFilter {
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
             let tile = Omnigram::transform(input_tile, &mut scratch.tile);
 
-            OrdinalFilter::new(&self.kernel, 0.5, tile.omnigram).apply::<O>(
+            OrdinalFilter::new(&self.kernel, 0.5, tile.omnigram).apply::<O, C>(
                 tile.image,
                 Self::FEED_FORWARD && top > 0,
                 has_next_tile,
