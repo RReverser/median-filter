@@ -574,23 +574,15 @@ impl OmnigramItemBlock {
         let diffs = arr.map(|vec| vec - center);
         let dist_sqs = diffs.map(|vec| vec.dot(vec));
 
-        // SIMD has greater-than but not less-than, so we do greater-then in
-        // the vector here and bulk-invert all bits below.
-        let threshold = region.kernel.threshold as i32;
-        let outside = if cfg!(target_feature = "avx512vl") {
-            // With mask registers, each group of eight items compares
-            // straight into its bits; narrowing to bytes first would move
-            // every mask into a vector and back. Lowest items first.
-            let threshold = i32x8::splat(threshold);
-            dist_sqs.iter().rev().fold(0, |mask, dist_sqs| {
-                mask << 8 | u64::from(dist_sqs.simd_gt(threshold).to_bitmask())
-            })
-        } else {
-            // Without them, it is cheaper to narrow all the comparisons to
-            // bytes and take two 32-bit masks than eight 8-bit ones.
-            let dist_sqs: [i32; Self::LEN] = bytemuck::must_cast(dist_sqs);
-            Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
-        };
+        // SIMD has greater-than but not less-than, so we do greater-than in
+        // the vector here and bulk-invert all bits below. Each group of
+        // eight items compares into the bits of its own mask, lowest items
+        // first: narrowing all the comparisons to bytes first costs more
+        // shuffles than the eight masks cost shifts, on Intel cores.
+        let threshold = i32x8::splat(region.kernel.threshold as i32);
+        let outside = dist_sqs.iter().rev().fold(0, |mask, dist_sqs| {
+            mask << 8 | u64::from(dist_sqs.simd_gt(threshold).to_bitmask())
+        });
         !outside
     }
 
