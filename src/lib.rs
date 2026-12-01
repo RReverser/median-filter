@@ -849,15 +849,25 @@ impl<O: OrdinalType> Pivot<O> {
 }
 
 /// Defines storage conversions and window operations for ordinal encodings.
-trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
+trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync + Send {
     /// Number of distinct values of this type when it holds a pixel.
     const PIXEL_VALUES: usize = 1 << (8 * size_of::<Self>());
 
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
-    fn pixel_value(self) -> usize;
+    #[inline]
+    fn pixel_value(self) -> usize {
+        usize::from(self.into())
+    }
+
+    /// Returns the low bits of `value` that fit this type.
+    fn truncate(value: u16) -> Self;
 
     /// Returns the pixel whose `pixel_value` is `value`.
-    fn from_pixel_value(value: u16) -> Self;
+    #[inline]
+    fn from_pixel_value(value: u16) -> Self {
+        debug_assert!(usize::from(value) < Self::PIXEL_VALUES);
+        Self::truncate(value)
+    }
 
     /// An array with one `T` per possible pixel value.
     type PerValue<T: Zeroable>: Zeroable
@@ -878,11 +888,21 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Sync + Send {
     /// Number of low-order bits discarded by this ordinal encoding.
     const ORDINAL_SHIFT: usize = 0;
 
-    /// Converts an exact 16-bit ordinal to this encoding.
-    fn cast_from_u16(value: u16) -> Self;
+    /// Converts an exact 16-bit ordinal to this encoding, discarding its
+    /// low `ORDINAL_SHIFT` bits.
+    #[inline]
+    fn cast_from_u16(value: u16) -> Self {
+        let value = value >> Self::ORDINAL_SHIFT;
+        debug_assert!(usize::from(value) < Self::PIXEL_VALUES);
+        Self::truncate(value)
+    }
 
-    /// Converts this encoded ordinal to its exact 16-bit scale.
-    fn cast_to_u16(self) -> u16;
+    /// Converts this encoded ordinal to its 16-bit scale: exactly, or to the
+    /// first of the ordinals it stands for.
+    #[inline]
+    fn cast_to_u16(self) -> u16 {
+        self.into() << Self::ORDINAL_SHIFT
+    }
 
     /// Converts this encoded ordinal to an index into the `Omnigram`.
     fn cast_to_usize(self) -> usize {
@@ -926,13 +946,8 @@ impl OrdinalType for u8 {
     const ORDINAL_SHIFT: usize = 6;
 
     #[inline]
-    fn pixel_value(self) -> usize {
-        usize::from(self)
-    }
-
-    #[inline]
     #[expect(clippy::cast_possible_truncation)]
-    fn from_pixel_value(value: u16) -> Self {
+    fn truncate(value: u16) -> Self {
         value as Self
     }
 
@@ -942,25 +957,6 @@ impl OrdinalType for u8 {
 
     #[inline]
     fn mark_seen(self, _seen: &mut RangeInclusive<usize>) {}
-
-    /// Encodes a 16-bit ordinal at the 64-value quantization granularity.
-    #[expect(clippy::cast_possible_truncation)]
-    fn cast_from_u16(mut value: u16) -> Self {
-        value >>= Self::ORDINAL_SHIFT;
-        if cfg!(debug_assertions) {
-            value
-                .try_into()
-                .map_err(|_| value)
-                .expect("value out of range")
-        } else {
-            value as Self
-        }
-    }
-
-    /// Expands the quantized ordinal to its aligned 16-bit value.
-    fn cast_to_u16(self) -> u16 {
-        u16::from(self) << Self::ORDINAL_SHIFT
-    }
 
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
@@ -1049,12 +1045,7 @@ impl OrdinalType for u8 {
 
 impl OrdinalType for u16 {
     #[inline]
-    fn pixel_value(self) -> usize {
-        usize::from(self)
-    }
-
-    #[inline]
-    fn from_pixel_value(value: u16) -> Self {
+    fn truncate(value: u16) -> Self {
         value
     }
 
@@ -1067,16 +1058,6 @@ impl OrdinalType for u16 {
     fn mark_seen(self, seen: &mut RangeInclusive<usize>) {
         let value = self.pixel_value();
         *seen = merge_ranges(seen, &(value..=value));
-    }
-
-    /// Preserves an exact 16-bit ordinal.
-    fn cast_from_u16(value: u16) -> Self {
-        value
-    }
-
-    /// Returns this exact 16-bit ordinal.
-    fn cast_to_u16(self) -> u16 {
-        self
     }
 
     /// Finds the first window's ranked value and initializes its pivot state.
