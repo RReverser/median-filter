@@ -1019,8 +1019,8 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     /// How the sort keeps track of which pixel values a tile uses.
     type SeenValues: SeenValues;
 
-    /// Required output-block-width multiple: 32 bytes for SIMD friendliness.
-    const TILE_WIDTH_ALIGNMENT: usize = 32 / size_of::<Self>();
+    /// Most rows or columns of an input tile this ordinal encoding can number.
+    const MAX_INPUT_SIDE: usize = (Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt();
 
     /// Number of low-order bits discarded by this ordinal encoding.
     const ORDINAL_SHIFT: usize = 0;
@@ -1075,21 +1075,23 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     /// to bytes, which leaves less room for tiles but makes pivots smaller.
     const MAXIMUM_QUANTIZED_RADIUS: usize;
 
-    /// Selects the output tile height for a tile width and kernel radius.
-    ///
-    /// Quantized `u8` ordinal tiles are limited to 16,384 input pixels.
-    fn out_tile_size_y(x: usize, _kernel: &CircularKernel) -> usize {
-        x
-    }
+    /// Smallest output tile side worth sorting a tile of this pixel type for,
+    /// since each tile pays for its table of pixel values.
+    const MIN_TILE_SIDE: usize;
 }
 
 impl OrdinalType for u8 {
     const ORDINAL_SHIFT: usize = 6;
 
-    // The widest kernel whose input tile, a target-sized output tile and
-    // the kernel's diameter on each side, still fits the byte ordinals.
-    const MAXIMUM_QUANTIZED_RADIUS: usize =
-        ((Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt() - MedianFilter::TARGET_TILE_SIDE) / 2;
+    // Measured: byte ordinals were ahead by 2 to 5% up to radius 32 (by 6% at
+    // four threads over radii 29 to 32), and behind from 33, by 3 to 4% up to
+    // 36 and 26% at 48, as the tiles they allow shrink below what the radius
+    // wants.
+    const MAXIMUM_QUANTIZED_RADIUS: usize = 32;
+
+    // Measured, not derived: a tile costs about 1.7 microseconds for its
+    // 256-entry table, and the best side at radii 4 and 8 was 24 to 32.
+    const MIN_TILE_SIDE: usize = 32;
 
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
@@ -1177,25 +1179,16 @@ impl OrdinalType for u8 {
             },
         }
     }
-
-    /// Limits tile height for the quantized `u8` ordinal image.
-    ///
-    /// Each input tile can contain at most 16,384 pixels.
-    fn out_tile_size_y(x: usize, kernel: &CircularKernel) -> usize {
-        // As many rows as the tile's quantized ordinals can number, with an
-        // empirical restriction to near-square.
-        let max_tile_pixels = Self::PIXEL_VALUES << Self::ORDINAL_SHIFT;
-        min(
-            max_tile_pixels / (x + kernel.diameter()) - kernel.diameter(),
-            x + 16,
-        )
-    }
 }
 
 impl OrdinalType for u16 {
     // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
     // measured, 4 to 48, by 1% to 48%.
     const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
+
+    // Measured, not derived: a tile costs about 7.9 microseconds for its
+    // 65,536-entry table, and the best side at radii 4 and 8 was 40 to 48.
+    const MIN_TILE_SIDE: usize = 48;
 
     #[inline]
     fn truncate(value: u16) -> Self {
@@ -1592,26 +1585,41 @@ struct MedianFilter {
 
 /// Output tile and block dimensions chosen for a kernel and ordinal type.
 struct TileLayout {
-    /// Width of one column of output tiles.
-    tile_cols: usize,
-    /// Number of output rows one tile solves, including the one it may
-    /// forward to the next tile instead of writing.
-    tile_rows: usize,
+    /// Width of one column of output tiles, and the number of output rows
+    /// one tile solves, including the one it may forward to the next tile
+    /// instead of writing.
+    tile_side: usize,
     /// Number of output rows covered by one block of vertically adjacent tiles.
     block_rows: usize,
 }
 
 impl MedianFilter {
-    /// Output tiles are squares of this side where the kernel leaves room
-    /// for them, and no tile is wider.
-    const TARGET_TILE_SIDE: usize = 64;
+    /// Output tile sides are multiples of this.
+    const TILE_SIDE_ALIGNMENT: usize = 8;
 
-    /// Most columns an output tile can have.
-    const MAX_OUTPUT_TILE_COLS: usize = Self::TARGET_TILE_SIDE;
+    /// Scale of the output tile side, which grows as this times the
+    /// two-thirds power of the radius.
+    ///
+    /// Sorting an input tile costs per output pixel in proportion to its
+    /// overlap with its neighbours, `(x + d)² / x²` for a square output tile
+    /// of side `x` and a kernel of diameter `d`, which favours big tiles.
+    /// Searching the tile's blocks of ordinals for each pixel's median costs
+    /// in proportion to the tile's pixel count over the radius, `(x + d)² / r`,
+    /// which favours small ones. The sum is smallest at
+    /// `x³ = 2·a·r² / c`, where `a` and `c` are the costs per unit of the two
+    /// terms. Fitting them to counts of the work gave `x ≈ 7.2·r^(2/3)` for
+    /// byte pixels and `8.8·r^(2/3)` for 16-bit pixels, and the cost is flat
+    /// around the minimum, so one value serves both: timed against 6, 7 and 9
+    /// on both pixel types, 8 was as good as any.
+    const TILE_SIDE_SCALE: usize = 8;
 
-    /// Target number of output pixels processed in one Rayon block: sixteen
-    /// full tiles.
-    const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = 16 * Self::TARGET_TILE_SIDE.pow(2);
+    /// Most columns an output tile can have: those a radius of one leaves.
+    const MAX_OUTPUT_TILE_COLS: usize =
+        (MAX_TILE_SIDE - 2) / Self::TILE_SIDE_ALIGNMENT * Self::TILE_SIDE_ALIGNMENT;
+
+    /// Target number of output pixels processed in one Rayon block: as many
+    /// as the largest input tile has pixels.
+    const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = MAX_TILE_PIXELS;
 
     /// Creates a filter configured for `radius`.
     fn new(radius: usize) -> Self {
@@ -1620,32 +1628,33 @@ impl MedianFilter {
         }
     }
 
-    /// Selects tile and block dimensions for ordinal type `O`.
-    fn tile_layout<O: OrdinalType>(&self) -> TileLayout {
+    /// Selects tile and block dimensions for ordinal type `O` and pixel type `C`.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn tile_layout<O: OrdinalType, C: OrdinalType>(&self) -> TileLayout {
         debug_assert!(self.kernel.radius <= MAX_RADIUS as usize);
 
-        // Determine optimal output tile size
-        // As large as the target, unless the input tile would then outgrow
-        // its coordinates.
-        let target_tile_size = min(
-            Self::TARGET_TILE_SIDE,
-            MAX_TILE_SIDE - self.kernel.diameter(),
-        );
-        let tile_rows = O::out_tile_size_y(target_tile_size, &self.kernel);
-        let tile_cols = target_tile_size - target_tile_size % O::TILE_WIDTH_ALIGNMENT;
+        // Output tiles are squares: everything that depends on their shape
+        // is symmetric in rows and columns, bar the one row each leaves to
+        // the next. Their side is as the balance of sorting and searching
+        // sets it, but not below what a tile's fixed cost needs, nor above
+        // what the input tile's ordinals and coordinates can number.
+        let balanced = Self::TILE_SIDE_SCALE as f64 * (self.kernel.radius as f64).powf(2.0 / 3.0);
+        let side = max(balanced.round() as usize, C::MIN_TILE_SIDE);
+        let side = min(side, O::MAX_INPUT_SIDE - self.kernel.diameter());
+        let tile_side = side - side % Self::TILE_SIDE_ALIGNMENT;
 
         // Blocks are stacks of tiles rather than entire columns. (The finer
         // granularity helps load-balance the work across threads.)
-        let tiles_per_block = max(
-            1,
-            Self::TARGET_OUTPUT_PIXELS_PER_BLOCK / (tile_cols * tile_rows),
-        );
+        let tiles_per_block = max(1, Self::TARGET_OUTPUT_PIXELS_PER_BLOCK / tile_side.pow(2));
         // Each tile leaves its last row to the next, which starts from it.
-        let block_rows = tiles_per_block * (tile_rows - 1);
+        let block_rows = tiles_per_block * (tile_side - 1);
 
         TileLayout {
-            tile_cols,
-            tile_rows,
+            tile_side,
             block_rows,
         }
     }
@@ -1658,7 +1667,7 @@ impl MedianFilter {
     fn process_block<O: OrdinalType, C: OrdinalType>(
         &self,
         input_block: View<C>,
-        tile_rows: usize,
+        tile_side: usize,
         output_rows: &mut [&mut [C]],
         scratch: &mut BlockScratch<O, C>,
     ) {
@@ -1668,7 +1677,7 @@ impl MedianFilter {
         // Steps down the column of tiles, processing them sequentially. A
         // tile also solves the first row of the tile below it, which starts
         // from those solutions instead of from scratch.
-        let written_rows = tile_rows - 1;
+        let written_rows = tile_side - 1;
         let block_rows = output_rows.len();
         for (top, output_tile) in zip(
             (0..).step_by(written_rows),
@@ -1703,10 +1712,9 @@ impl MedianFilter {
         debug_assert_eq!(output.len(), (input.rows - diameter) * cols);
 
         let TileLayout {
-            tile_cols,
-            tile_rows,
+            tile_side,
             block_rows,
-        } = self.tile_layout::<O>();
+        } = self.tile_layout::<O, C>();
 
         output
             .par_chunks_mut(block_rows * cols)
@@ -1720,9 +1728,9 @@ impl MedianFilter {
                     let rows = output_band.len() / cols;
 
                     pieces.clear();
-                    pieces.resize_with(cols.div_ceil(tile_cols) * rows, Default::default);
+                    pieces.resize_with(cols.div_ceil(tile_side) * rows, Default::default);
                     for (row, output_row) in output_band.chunks_exact_mut(cols).enumerate() {
-                        for (block, piece) in output_row.chunks_mut(tile_cols).enumerate() {
+                        for (block, piece) in output_row.chunks_mut(tile_side).enumerate() {
                             pieces[block * rows + row] = piece;
                         }
                     }
@@ -1730,15 +1738,15 @@ impl MedianFilter {
                     pieces.par_chunks_mut(rows).enumerate().for_each_init(
                         bytemuck::zeroed_box::<BlockScratch<O, C>>,
                         |scratch, (block, output_rows)| {
-                            let left = block * tile_cols;
+                            let left = block * tile_side;
                             // Every output region reads the same region of the
                             // padded input, extended by the kernel diameter.
-                            let width = min(tile_cols, cols - left);
+                            let width = min(tile_side, cols - left);
                             let input_block = input
                                 .sub(top..top + rows + diameter, left..left + width + diameter);
                             self.process_block::<O, C>(
                                 input_block,
-                                tile_rows,
+                                tile_side,
                                 output_rows,
                                 scratch,
                             );
@@ -1796,7 +1804,7 @@ impl MedianFilter {
 /// beside the window's diameter, the narrowest output tile, and windows this
 /// large always use 16-bit ordinals.
 #[expect(clippy::cast_possible_truncation)]
-pub const MAX_RADIUS: u32 = (MAX_TILE_SIDE - <u16 as OrdinalType>::TILE_WIDTH_ALIGNMENT) as u32 / 2;
+pub const MAX_RADIUS: u32 = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
 
 /// The error for a radius above [`MAX_RADIUS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
