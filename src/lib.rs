@@ -39,7 +39,7 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
-use bytemuck::{Pod, TransparentWrapper, Zeroable};
+use bytemuck::{Pod, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;
 use rayon::prelude::*;
@@ -49,7 +49,7 @@ use std::error::Error;
 use std::fmt::{self, Debug};
 use std::iter::{once, zip};
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
-use wide::{i8x64, i16x16, i32x8, u32x8};
+use wide::u16x32;
 
 #[expect(clippy::cast_possible_truncation)]
 const fn count_ones(x: u64) -> u16 {
@@ -424,8 +424,11 @@ struct BlockScratch<O, C: OrdinalType> {
 struct TileScratch<O, C: OrdinalType> {
     /// The current tile's ordinal image, row by row.
     ordinal_image: [O; MAX_TILE_PIXELS],
-    /// The current tile's omnigram.
-    omnigram: [OmnigramItemBlock; MAX_TILE_PIXELS / OmnigramItemBlock::LEN],
+    /// The current tile's pixels in ordinal order, each with its source
+    /// coordinate.
+    items: [OmnigramItem; MAX_TILE_PIXELS],
+    /// The same coordinates on their own, in the blocks searches scan.
+    coords: [CoordBlock; MAX_TILE_PIXELS / CoordBlock::LEN],
     /// For each pixel value, first how many pixels of the tile being sorted
     /// have it, then the next free position for it. Kept zero between sorts.
     sort_positions: C::PerValue<u32>,
@@ -541,16 +544,16 @@ struct OmnigramItem {
     coord: TileCoord,
 }
 
-/// Stores one SIMD-sized range of ordinal items.
+/// The coordinates of one SIMD-sized range of ordinals, two bytes each.
 #[derive(Clone, Copy, Zeroable, Pod)]
-#[repr(C, align(256))]
+#[repr(C, align(128))]
 #[expect(
     clippy::use_self,
     reason = "the derives repeat the field type where `Self` means nothing"
 )]
-struct OmnigramItemBlock([OmnigramItem; OmnigramItemBlock::LEN]);
+struct CoordBlock([TileCoord; CoordBlock::LEN]);
 
-impl OmnigramItemBlock {
+impl CoordBlock {
     /// Number of items, and so of consecutive ordinals, in each block.
     const LEN: usize = 64;
 
@@ -558,61 +561,79 @@ impl OmnigramItemBlock {
     #[expect(clippy::cast_possible_truncation)]
     const LEN_U16: u16 = Self::LEN as u16;
 
+    /// The coordinates as 16-bit lanes, each `x | y << 8`.
+    #[inline]
+    const fn lanes(&self) -> [u16x32; 2] {
+        bytemuck::must_cast(self.0)
+    }
+
     /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
     #[inline]
-    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_truncation)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
-        let arr = self.0.map(|item| item.coord.0.map(i16::from).0);
-        let arr: [i16x16; (Self::LEN * 2) / 16] = bytemuck::must_cast(arr);
-
-        let Vec2([col, row]) = region.center.0.map(u32::from);
-        let center = u32x8::splat((row << 16) | col);
-        let center = i16x16::from_ne_bytes(center.to_ne_bytes());
-
-        let diffs = arr.map(|vec| vec - center);
-        let dist_sqs = diffs.map(|vec| vec.dot(vec));
-
-        // SIMD has greater-than but not less-than, so we do greater-than in
-        // the vector here and bulk-invert all bits below. Each group of
-        // eight items compares into the bits of its own mask, lowest items
-        // first: narrowing all the comparisons to bytes first costs more
-        // shuffles than the eight masks cost shifts, on Intel cores.
-        let threshold = i32x8::splat(region.kernel.threshold as i32);
-        let outside = dist_sqs.iter().rev().fold(0, |mask, dist_sqs| {
-            mask << 8 | u64::from(dist_sqs.simd_gt(threshold).to_bitmask())
-        });
-        !outside
+        let Vec2([col, row]) = region.center.0.map(|axis| u16x32::splat(axis.into()));
+        let threshold = u16x32::splat(region.kernel.threshold as u16);
+        // Each coordinate is a byte, so its difference from the center
+        // squares into 16 bits even where the subtraction wraps; the sum
+        // saturates, which only matters far outside any window.
+        Self::bitmask(self.lanes().map(|coords| {
+            let dx = (coords & u16x32::splat(0xFF)) - col;
+            let dy = (coords >> 8) - row;
+            let dist_sq = (dx * dx).saturating_add(dy * dy);
+            dist_sq.simd_le(threshold)
+        }))
     }
 
     /// Returns the position of the item located at `target`, if any.
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
     fn position(&self, target: TileCoord) -> Option<u16> {
-        let matches = Self::bitmask(self.0.map(|item| item.coord == target));
+        let target = u16x32::splat(bytemuck::must_cast(target));
+        let matches = Self::bitmask(self.lanes().map(|coords| coords.simd_eq(target)));
         (matches != 0).then(|| matches.trailing_zeros() as u16)
     }
 
-    /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
+    /// Packs per-item lane masks, all ones or all zeros, into a bitmask with
+    /// bit `i` set for item `i`.
     #[inline]
-    fn bitmask(flags: [bool; Self::LEN]) -> u64 {
-        // This weird-looking pattern is to trigger autovectorized simd
-        // comparison which produces -1 for true and 0 for false.
-        // If we just did i8::from(bool), then extra instruction would
-        // be generated to convert -1 / 0xFF to 1.
-        let flags = flags.map(|flag| -i8::from(flag));
-
-        // As far as I can tell, there's no autovectorization support for
-        // movemasks, so we'll have to do some manual SIMD here.
-        i8x64::from_ne_bytes(bytemuck::must_cast(flags)).to_bitmask()
+    fn bitmask(flags: [u16x32; 2]) -> u64 {
+        // AVX2 has no movemask for 16-bit lanes, and narrowing each half
+        // on its own takes a cross-lane extract per 16 items. Packing two
+        // halves into bytes at once and putting the 64-bit quarters back in
+        // order needs one shuffle of each kind per 32 items.
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        ))]
+        let [low, high] = flags.map(|flags| {
+            use std::arch::x86_64::{
+                _mm256_movemask_epi8, _mm256_packs_epi16, _mm256_permute4x64_epi64,
+            };
+            let [first, second]: [wide::u16x16; 2] = bytemuck::must_cast(flags);
+            // SAFETY: only compiled where the target enables AVX2.
+            let bits = unsafe {
+                let bytes = _mm256_packs_epi16(first.into(), second.into());
+                _mm256_movemask_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
+            };
+            u64::from(bits.cast_unsigned())
+        });
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        )))]
+        let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        low | high << 32
     }
 }
 
 /// Where an ordinal sits in the omnigram.
 struct OrdinalInBlock<'a> {
     /// The block holding the ordinal.
-    block: &'a OmnigramItemBlock,
+    block: &'a CoordBlock,
     /// The ordinal of the block's first item.
     block_start: u16,
     /// The ordinal's position within the block.
@@ -622,36 +643,34 @@ struct OrdinalInBlock<'a> {
 /// A tile in ordinal form.
 struct OrdinalTile<'s, O> {
     /// Maps ordinals back to pixel values and coordinates.
-    omnigram: &'s Omnigram,
+    omnigram: Omnigram<'s>,
     /// The tile's pixels replaced by their ordinals.
     image: View<'s, O>,
 }
 
-/// Stores cardinal pixels in sorted ordinal blocks with inverse coordinates.
-#[derive(TransparentWrapper)]
-#[repr(transparent)]
-struct Omnigram([OmnigramItemBlock]);
+/// Stores cardinal pixels in ordinal order with inverse coordinates.
+#[derive(Clone, Copy)]
+struct Omnigram<'s> {
+    /// Each ordinal's pixel and coordinate, in whole blocks.
+    items: &'s [OmnigramItem],
+    /// The coordinates alone, in the blocks searches scan.
+    blocks: &'s [CoordBlock],
+}
 
-impl Omnigram {
-    /// Views the block storage as a contiguous slice of ordinal items.
-    #[inline]
-    const fn flat(&self) -> &[OmnigramItem] {
-        bytemuck::must_cast_slice(&self.0)
-    }
-
+impl Omnigram<'_> {
     /// Splits the blocks into those below `ordinal` and those from its block on.
     #[inline]
-    const fn split_at_ordinal(&self, ordinal: u16) -> (&[OmnigramItemBlock], &[OmnigramItemBlock]) {
-        self.0
-            .split_at((ordinal / OmnigramItemBlock::LEN_U16) as usize)
+    const fn split_at_ordinal(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
+        self.blocks
+            .split_at((ordinal / CoordBlock::LEN_U16) as usize)
     }
 
     /// Returns the block holding `ordinal` and the ordinal's position within it.
     #[inline]
     fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
-        let index = ordinal % OmnigramItemBlock::LEN_U16;
+        let index = ordinal % CoordBlock::LEN_U16;
         OrdinalInBlock {
-            block: &self.0[usize::from(ordinal / OmnigramItemBlock::LEN_U16)],
+            block: &self.blocks[usize::from(ordinal / CoordBlock::LEN_U16)],
             block_start: ordinal - index,
             index,
         }
@@ -659,13 +678,13 @@ impl Omnigram {
 
     /// Maps an encoded ordinal back to its cardinal pixel value.
     fn pixel<C: OrdinalType, O: OrdinalType>(&self, ordinal: O) -> C {
-        C::from_pixel_value(self.flat()[ordinal.cast_to_usize()].pixel)
+        C::from_pixel_value(self.items[ordinal.cast_to_usize()].pixel)
     }
 
     /// Returns the source coordinate associated with an exact ordinal.
     #[inline]
     fn coord(&self, ordinal: u16) -> TileCoord {
-        self.flat()[usize::from(ordinal)].coord
+        self.items[usize::from(ordinal)].coord
     }
 
     /// Finds `target` in the ordinal blocks starting at `ordinal`'s block.
@@ -675,7 +694,7 @@ impl Omnigram {
     #[inline]
     fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_>> {
         let (_, blocks) = self.split_at_ordinal(ordinal);
-        let block_starts = (ordinal..=u16::MAX).step_by(OmnigramItemBlock::LEN);
+        let block_starts = (ordinal..=u16::MAX).step_by(CoordBlock::LEN);
 
         zip(block_starts, blocks).find_map(|(block_start, block)| {
             Some(OrdinalInBlock {
@@ -703,7 +722,8 @@ impl Omnigram {
 
         let TileScratch {
             ordinal_image,
-            omnigram,
+            items,
+            coords,
             sort_positions: positions,
         } = scratch;
 
@@ -714,8 +734,8 @@ impl Omnigram {
         // the padding takes part in window tests, and the tile's corner lies
         // outside every window. Tiles differ in size, so stale items may sit
         // there; the rest is overwritten below.
-        let omnigram = &mut omnigram[..len.div_ceil(OmnigramItemBlock::LEN)];
-        let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem>(omnigram);
+        let blocks = len.div_ceil(CoordBlock::LEN);
+        let tuples = &mut items[..blocks * CoordBlock::LEN];
         bytemuck::fill_zeroes(&mut tuples[len..]);
 
         // Sorts by counting: tallies every pixel value, turns the tallies
@@ -773,8 +793,18 @@ impl Omnigram {
         // Leaves the table zeroed for the next tile.
         bytemuck::fill_zeroes(&mut positions[seen]);
 
+        // Copies the coordinates out for the searches, which read nothing
+        // else and so scan half the bytes.
+        let coords = &mut coords[..blocks];
+        for (block, items) in zip(&mut *coords, tuples.as_chunks::<{ CoordBlock::LEN }>().0) {
+            block.0 = items.map(|item| item.coord);
+        }
+
         OrdinalTile {
-            omnigram: Self::wrap_ref(omnigram),
+            omnigram: Omnigram {
+                items: tuples,
+                blocks: coords,
+            },
             image: View::new(ordinal_image, cols),
         }
     }
@@ -924,7 +954,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
         let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
 
-        debug_assert!(pivot_val.is_multiple_of(OmnigramItemBlock::LEN_U16));
+        debug_assert!(pivot_val.is_multiple_of(CoordBlock::LEN_U16));
 
         let (lo, hi) = omnigram.split_at_ordinal(pivot_val);
 
@@ -944,7 +974,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                         - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
                 }
 
-                pivot_val -= OmnigramItemBlock::LEN_U16;
+                pivot_val -= CoordBlock::LEN_U16;
                 count_val -= cmp_count;
             }
         } else {
@@ -962,7 +992,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
                 }
 
-                pivot_val += OmnigramItemBlock::LEN_U16;
+                pivot_val += CoordBlock::LEN_U16;
                 count_val += cmp_count;
             }
         }
@@ -1045,7 +1075,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self>;
@@ -1059,7 +1089,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
         solution: Self,
         target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self>;
 
@@ -1077,8 +1107,8 @@ impl OrdinalType for u8 {
     // bits are zero and a byte can name a pivot by its block; no more bits
     // can be dropped without losing a pivot's position.
     const ORDINAL_SHIFT: usize = {
-        assert!(OmnigramItemBlock::LEN.is_power_of_two());
-        OmnigramItemBlock::LEN.ilog2() as usize
+        assert!(CoordBlock::LEN.is_power_of_two());
+        CoordBlock::LEN.ilog2() as usize
     };
 
     // Measured: byte ordinals were ahead by 2 to 5% up to radius 32 (by 6% at
@@ -1110,7 +1140,7 @@ impl OrdinalType for u8 {
     fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self> {
@@ -1150,7 +1180,7 @@ impl OrdinalType for u8 {
         solution: Self,
         target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self> {
         // The quantized ordinal is already a block-aligned pivot, but only
@@ -1208,7 +1238,7 @@ impl OrdinalType for u16 {
     fn solve_first_pixel(
         ordinal_input: View<Self>,
         rank: u16,
-        _omnigram: &Omnigram,
+        _omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
     ) -> SolvedColumn<Self> {
@@ -1227,7 +1257,7 @@ impl OrdinalType for u16 {
         let ordinal_output = pivot;
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
-        let pivot_val = pivot - pivot % OmnigramItemBlock::LEN_U16;
+        let pivot_val = pivot - pivot % CoordBlock::LEN_U16;
 
         // Counts the number of pixels in the top left circular ROI that are below
         // the aligned pivot.
@@ -1252,7 +1282,7 @@ impl OrdinalType for u16 {
         solution: Self,
         _target: TileCoord,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self> {
         // The ordinal is exact, so it is the solution; all that's left is to
@@ -1289,7 +1319,7 @@ struct OrdinalFilter<'a> {
     /// One-based position of the requested value within the window support.
     rank: u16,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
-    omnigram: &'a Omnigram,
+    omnigram: &'a Omnigram<'a>,
 }
 
 impl<'a> OrdinalFilter<'a> {
@@ -1683,7 +1713,7 @@ impl MedianFilter {
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
             let tile = Omnigram::transform(input_tile, &mut scratch.tile);
 
-            OrdinalFilter::new(&self.kernel, 0.5, tile.omnigram).apply::<O, C>(
+            OrdinalFilter::new(&self.kernel, 0.5, &tile.omnigram).apply::<O, C>(
                 tile.image,
                 top > 0,
                 has_next_tile,
