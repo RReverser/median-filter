@@ -279,6 +279,128 @@ impl SeenValues for RangeInclusive<usize> {
     }
 }
 
+/// The counting sort's placement pass over sixteen pixels at a time.
+///
+/// Pixels with the same value contend for the same table entry, so each
+/// lane first counts the lower lanes holding its value and behaves as if
+/// those had already had their turn.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd",
+    target_feature = "avx512vpopcntdq"
+))]
+mod conflict_sort {
+    use super::{OmnigramItem, OrdinalType};
+    use std::arch::x86_64::{
+        __m512i, _mm512_conflict_epi32, _mm512_i32gather_epi32, _mm512_i32scatter_epi32,
+        _mm512_popcnt_epi32,
+    };
+    use wide::u32x16;
+
+    /// Builds a vector from its lanes.
+    #[inline]
+    const fn from_lanes(lanes: [u32; 16]) -> u32x16 {
+        u32x16::from_ne_bytes(bytemuck::must_cast(lanes))
+    }
+
+    /// Returns the lanes of a vector.
+    #[inline]
+    const fn to_lanes(vector: u32x16) -> [u32; 16] {
+        bytemuck::must_cast(vector.to_ne_bytes())
+    }
+
+    /// Reads `table[index]` for every lane.
+    ///
+    /// # Safety
+    ///
+    /// Every index must be within `table`: all lanes are enabled, and the
+    /// instruction only skips the faults of lanes a mask disables, so an
+    /// index outside reads whatever lies there, or faults.
+    #[inline]
+    unsafe fn gather(table: &[u32], indices: u32x16) -> u32x16 {
+        debug_assert!(
+            to_lanes(indices)
+                .iter()
+                .all(|&index| (index as usize) < table.len())
+        );
+        // SAFETY: the caller keeps every index within the table.
+        unsafe { _mm512_i32gather_epi32::<4>(indices.into(), table.as_ptr().cast()) }.into()
+    }
+
+    /// Writes `table[index] = value` lane by lane, lowest lane first.
+    ///
+    /// # Safety
+    ///
+    /// Every index must be within `table`: all lanes are enabled, and the
+    /// instruction only skips the faults of lanes a mask disables, so an
+    /// index outside overwrites whatever lies there, or faults.
+    #[inline]
+    unsafe fn scatter(table: &mut [u32], indices: u32x16, values: u32x16) {
+        debug_assert!(
+            to_lanes(indices)
+                .iter()
+                .all(|&index| (index as usize) < table.len())
+        );
+        // SAFETY: the caller keeps every index within the table.
+        unsafe {
+            _mm512_i32scatter_epi32::<4>(table.as_mut_ptr().cast(), indices.into(), values.into());
+        }
+    }
+
+    /// Returns, for each lane, how many lower lanes hold the same value.
+    #[inline]
+    fn earlier_equal(values: u32x16) -> u32x16 {
+        let values = __m512i::from(values);
+        // SAFETY: this module is only compiled with these instructions enabled.
+        unsafe { _mm512_popcnt_epi32(_mm512_conflict_epi32(values)) }.into()
+    }
+
+    /// Spreads sixteen pixels' values over the lanes.
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn widen<C: OrdinalType>(pixels: &[C; 16]) -> u32x16 {
+        from_lanes(pixels.map(|pixel| pixel.pixel_value() as u32))
+    }
+
+    /// Places the leading whole vectors of row `y`'s `pixels`, and returns
+    /// the pixels and ordinals left over.
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    pub fn place<'p, 'o, C: OrdinalType, O: OrdinalType>(
+        pixels: &'p [C],
+        ordinals: &'o mut [O],
+        y: usize,
+        positions: &mut [u32],
+        items: &mut [OmnigramItem],
+    ) -> (&'p [C], &'o mut [O]) {
+        assert!(positions.len() >= C::PIXEL_VALUES);
+        // An item is its pixel value followed by its `x` and `y`, a byte each.
+        let items: &mut [u32] = bytemuck::cast_slice_mut(items);
+        let (pixel_chunks, pixels) = pixels.as_chunks();
+        let (ordinal_chunks, ordinals) = ordinals.as_chunks_mut();
+        let lanes = from_lanes(std::array::from_fn(|lane| lane as u32));
+        let mut coords = u32x16::splat((y as u32) << 24) | lanes << 16;
+        for (chunk, ordinals) in std::iter::zip(pixel_chunks, ordinal_chunks) {
+            let values = widen(chunk);
+            // SAFETY: pixel values are below `PIXEL_VALUES`, checked above
+            // to fit the table. The positions come from the counts of this
+            // tile's pixels, and `items` holds one item per pixel.
+            let position = unsafe {
+                let position = gather(positions, values) + earlier_equal(values);
+                scatter(items, position, values | coords);
+                // The highest lane of each value is written last, and it has
+                // the highest position.
+                scatter(positions, values, position + u32x16::ONE);
+                position
+            };
+            *ordinals = to_lanes(position).map(|position| O::cast_from_u16(position as u16));
+            coords += u32x16::splat(16 << 16);
+        }
+        (pixels, ordinals)
+    }
+}
+
 /// Most rows or columns an input tile can have: its pixels' coordinates are
 /// bytes.
 const MAX_TILE_SIDE: usize = 1 << u8::BITS;
@@ -634,7 +756,17 @@ impl Omnigram {
         for (y, (pixels, ordinals)) in
             zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
-            for (x, (&pixel, ordinal)) in zip(pixels, ordinals).enumerate() {
+            // Whole vectors of the row first, where the target has the
+            // instructions for it; the loop below places what is left.
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512cd",
+                target_feature = "avx512vpopcntdq"
+            ))]
+            let (pixels, ordinals) =
+                conflict_sort::place(pixels, ordinals, y, positions.as_mut(), tuples);
+            for (x, (&pixel, ordinal)) in zip(cols - pixels.len().., zip(pixels, ordinals)) {
                 let next = &mut positions[pixel.pixel_value()];
                 let position = *next;
                 *next += 1;
@@ -885,7 +1017,8 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     /// An array with one `T` per possible pixel value.
     type PerValue<T: Zeroable>: Zeroable
         + IndexMut<usize, Output = T>
-        + IndexMut<Self::SeenValues, Output = [T]>;
+        + IndexMut<Self::SeenValues, Output = [T]>
+        + AsMut<[T]>;
 
     /// How the sort keeps track of which pixel values a tile uses.
     type SeenValues: SeenValues;
