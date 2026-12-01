@@ -300,7 +300,7 @@ struct TileScratch<O, C: OrdinalType> {
     /// The current tile's ordinal image, row by row.
     ordinal_image: [O; MAX_TILE_PIXELS],
     /// The current tile's omnigram.
-    omnigram: [OmnigramItemBlock; MAX_TILE_PIXELS / OrdinalBlockLayout::BLOCK_LEN],
+    omnigram: [OmnigramItemBlock; MAX_TILE_PIXELS / OmnigramItemBlock::LEN],
     /// For each pixel value, first how many pixels of the tile being sorted
     /// have it, then the next free position for it. Kept zero between sorts.
     sort_positions: C::PerValue<u32>,
@@ -416,23 +416,23 @@ struct OmnigramItem {
     coord: TileCoord,
 }
 
-/// Defines the fixed layout shared by ordinal item blocks and pivot searches.
-struct OrdinalBlockLayout;
-
-impl OrdinalBlockLayout {
-    /// Number of ordinal values stored in each block.
-    const ORDINALS_PER_BLOCK: u16 = 64;
-
-    /// Number of items stored in each block.
-    const BLOCK_LEN: usize = Self::ORDINALS_PER_BLOCK as usize;
-}
-
 /// Stores one SIMD-sized range of ordinal items.
 #[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C, align(256))]
-struct OmnigramItemBlock([OmnigramItem; OrdinalBlockLayout::BLOCK_LEN]);
+#[expect(
+    clippy::use_self,
+    reason = "the derives repeat the field type where `Self` means nothing"
+)]
+struct OmnigramItemBlock([OmnigramItem; OmnigramItemBlock::LEN]);
 
 impl OmnigramItemBlock {
+    /// Number of items, and so of consecutive ordinals, in each block.
+    const LEN: usize = 64;
+
+    /// `LEN` as an ordinal distance.
+    #[expect(clippy::cast_possible_truncation)]
+    const LEN_U16: u16 = Self::LEN as u16;
+
     /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
@@ -440,7 +440,7 @@ impl OmnigramItemBlock {
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
         let arr = self.0.map(|item| item.coord.0.map(i16::from).0);
-        let arr: [i16x16; (OrdinalBlockLayout::BLOCK_LEN * 2) / 16] = bytemuck::must_cast(arr);
+        let arr: [i16x16; (Self::LEN * 2) / 16] = bytemuck::must_cast(arr);
 
         let Vec2([col, row]) = region.center.0.map(u32::from);
         let center = u32x8::splat((row << 16) | col);
@@ -463,7 +463,7 @@ impl OmnigramItemBlock {
         } else {
             // Without them, it is cheaper to narrow all the comparisons to
             // bytes and take two 32-bit masks than eight 8-bit ones.
-            let dist_sqs: [i32; OrdinalBlockLayout::BLOCK_LEN] = bytemuck::must_cast(dist_sqs);
+            let dist_sqs: [i32; Self::LEN] = bytemuck::must_cast(dist_sqs);
             Self::bitmask(dist_sqs.map(|dist_sq| dist_sq > threshold))
         };
         !outside
@@ -479,7 +479,7 @@ impl OmnigramItemBlock {
 
     /// Packs per-item flags into a bitmask with bit `i` set when `flags[i]` is.
     #[inline]
-    fn bitmask(flags: [bool; OrdinalBlockLayout::BLOCK_LEN]) -> u64 {
+    fn bitmask(flags: [bool; Self::LEN]) -> u64 {
         // This weird-looking pattern is to trigger autovectorized simd
         // comparison which produces -1 for true and 0 for false.
         // If we just did i8::from(bool), then extra instruction would
@@ -526,15 +526,15 @@ impl Omnigram {
     #[inline]
     const fn split_at_ordinal(&self, ordinal: u16) -> (&[OmnigramItemBlock], &[OmnigramItemBlock]) {
         self.0
-            .split_at((ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK) as usize)
+            .split_at((ordinal / OmnigramItemBlock::LEN_U16) as usize)
     }
 
     /// Returns the block holding `ordinal` and the ordinal's position within it.
     #[inline]
     fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
-        let index = ordinal % OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+        let index = ordinal % OmnigramItemBlock::LEN_U16;
         OrdinalInBlock {
-            block: &self.0[usize::from(ordinal / OrdinalBlockLayout::ORDINALS_PER_BLOCK)],
+            block: &self.0[usize::from(ordinal / OmnigramItemBlock::LEN_U16)],
             block_start: ordinal - index,
             index,
         }
@@ -558,7 +558,7 @@ impl Omnigram {
     #[inline]
     fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_>> {
         let (_, blocks) = self.split_at_ordinal(ordinal);
-        let block_starts = (ordinal..=u16::MAX).step_by(OrdinalBlockLayout::BLOCK_LEN);
+        let block_starts = (ordinal..=u16::MAX).step_by(OmnigramItemBlock::LEN);
 
         zip(block_starts, blocks).find_map(|(block_start, block)| {
             Some(OrdinalInBlock {
@@ -597,7 +597,7 @@ impl Omnigram {
         // the padding takes part in window tests, and the tile's corner lies
         // outside every window. Tiles differ in size, so stale items may sit
         // there; the rest is overwritten below.
-        let omnigram = &mut omnigram[..len.div_ceil(OrdinalBlockLayout::BLOCK_LEN)];
+        let omnigram = &mut omnigram[..len.div_ceil(OmnigramItemBlock::LEN)];
         let tuples = bytemuck::must_cast_slice_mut::<_, OmnigramItem>(omnigram);
         bytemuck::fill_zeroes(&mut tuples[len..]);
 
@@ -811,7 +811,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
             SearchDirection::Downward
         };
 
-        debug_assert!(pivot_val.is_multiple_of(OrdinalBlockLayout::ORDINALS_PER_BLOCK));
+        debug_assert!(pivot_val.is_multiple_of(OmnigramItemBlock::LEN_U16));
 
         let (lo, hi) = omnigram.split_at_ordinal(pivot_val);
 
@@ -832,7 +832,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                             - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
                     }
 
-                    pivot_val -= OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+                    pivot_val -= OmnigramItemBlock::LEN_U16;
                     count_val -= cmp_count;
                 }
             }
@@ -851,7 +851,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                         return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
                     }
 
-                    pivot_val += OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+                    pivot_val += OmnigramItemBlock::LEN_U16;
                     count_val += cmp_count;
                 }
             }
@@ -1096,7 +1096,7 @@ impl OrdinalType for u16 {
         let ordinal_output = pivot;
 
         // Rounds down to multiple of 64 for SIMD-friendliness.
-        let pivot_val = pivot - pivot % OrdinalBlockLayout::ORDINALS_PER_BLOCK;
+        let pivot_val = pivot - pivot % OmnigramItemBlock::LEN_U16;
 
         // Counts the number of pixels in the top left circular ROI that are below
         // the aligned pivot.
@@ -1139,7 +1139,7 @@ impl OrdinalType for u16 {
             // Upward: aligns to the next block, taking in the solution and
             // the window values above it in this block.
             Pivot {
-                value: block_start + OrdinalBlockLayout::ORDINALS_PER_BLOCK,
+                value: block_start + OmnigramItemBlock::LEN_U16,
                 count: below_solution + count_ones(members & from_solution),
             }
         } else {
