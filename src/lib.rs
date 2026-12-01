@@ -47,7 +47,7 @@ use std::any::type_name;
 use std::cmp::{max, min};
 use std::fmt::Debug;
 use std::iter::{once, zip};
-use std::ops::{Add, IndexMut, Range, RangeInclusive, Sub};
+use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
 use wide::{i8x64, i16x16, i32x8, u32x8};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -249,10 +249,32 @@ struct KernelSpan {
     extent: RangeInclusive<usize>,
 }
 
-/// Returns the smallest range covering both.
-#[inline]
-fn merge_ranges(a: &RangeInclusive<usize>, b: &RangeInclusive<usize>) -> RangeInclusive<usize> {
-    min(*a.start(), *b.start())..=max(*a.end(), *b.end())
+/// A range of a per-value table that covers the pixel values seen so far.
+trait SeenValues: Clone {
+    /// The range before any value is seen.
+    const NONE: Self;
+
+    /// Widens the range to cover `value`.
+    fn insert(&mut self, value: usize);
+}
+
+/// Every value counts as seen from the start, so nothing is tracked.
+impl SeenValues for RangeFull {
+    const NONE: Self = ..;
+
+    #[inline]
+    fn insert(&mut self, _value: usize) {}
+}
+
+/// Runs from the lowest value seen to the highest.
+impl SeenValues for RangeInclusive<usize> {
+    // Empty, and widens to the first value inserted.
+    const NONE: Self = Self::new(usize::MAX, 0);
+
+    #[inline]
+    fn insert(&mut self, value: usize) {
+        *self = min(*self.start(), value)..=max(*self.end(), value);
+    }
 }
 
 /// Most pixels an input tile can have: each needs its own 16-bit ordinal.
@@ -585,11 +607,12 @@ impl Omnigram {
 
         // Counts the pixels with each value, noting which values occur at all
         // where the type finds that worthwhile.
-        let mut seen = C::UNSEEN_VALUES;
+        let mut seen = C::SeenValues::NONE;
         for pixels in cardinal_input.rows() {
             for &pixel in pixels {
-                positions[pixel.pixel_value()] += 1;
-                pixel.mark_seen(&mut seen);
+                let value = pixel.pixel_value();
+                positions[value] += 1;
+                seen.insert(value);
             }
         }
 
@@ -872,15 +895,10 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     /// An array with one `T` per possible pixel value.
     type PerValue<T: Zeroable>: Zeroable
         + IndexMut<usize, Output = T>
-        + IndexMut<RangeInclusive<usize>, Output = [T]>;
+        + IndexMut<Self::SeenValues, Output = [T]>;
 
-    /// The pixel values a tile is taken to use before any pixel is seen:
-    /// none for a type that tracks them with `mark_seen`, all for a type
-    /// with too few values for that to pay off.
-    const UNSEEN_VALUES: RangeInclusive<usize>;
-
-    /// Widens `seen` to include this pixel value, if this type tracks them.
-    fn mark_seen(self, seen: &mut RangeInclusive<usize>);
+    /// How the sort keeps track of which pixel values a tile uses.
+    type SeenValues: SeenValues;
 
     /// Required output-block-width multiple: 32 bytes for SIMD friendliness.
     const TILE_WIDTH_ALIGNMENT: usize = 32 / size_of::<Self>();
@@ -953,10 +971,8 @@ impl OrdinalType for u8 {
 
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
-    const UNSEEN_VALUES: RangeInclusive<usize> = 0..=Self::PIXEL_VALUES - 1;
-
-    #[inline]
-    fn mark_seen(self, _seen: &mut RangeInclusive<usize>) {}
+    // Too few values for tracking them to pay off.
+    type SeenValues = RangeFull;
 
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
@@ -1051,14 +1067,7 @@ impl OrdinalType for u16 {
 
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
-    // Empty, and widens to the first value merged into it.
-    const UNSEEN_VALUES: RangeInclusive<usize> = RangeInclusive::new(usize::MAX, 0);
-
-    #[inline]
-    fn mark_seen(self, seen: &mut RangeInclusive<usize>) {
-        let value = self.pixel_value();
-        *seen = merge_ranges(seen, &(value..=value));
-    }
+    type SeenValues = RangeInclusive<usize>;
 
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
