@@ -1071,6 +1071,10 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
         region: CircularRegion<'_>,
     ) -> SolvedColumn<Self>;
 
+    /// Largest radius at which filtering this pixel type compresses ordinals
+    /// to bytes, which leaves less room for tiles but makes pivots smaller.
+    const MAXIMUM_QUANTIZED_RADIUS: usize;
+
     /// Selects the output tile height for a tile width and kernel radius.
     ///
     /// Quantized `u8` ordinal tiles are limited to 16,384 input pixels.
@@ -1081,6 +1085,11 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
 
 impl OrdinalType for u8 {
     const ORDINAL_SHIFT: usize = 6;
+
+    // The widest kernel whose input tile, a target-sized output tile and
+    // the kernel's diameter on each side, still fits the byte ordinals.
+    const MAXIMUM_QUANTIZED_RADIUS: usize =
+        ((Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt() - MedianFilter::TARGET_TILE_SIDE) / 2;
 
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
@@ -1184,6 +1193,10 @@ impl OrdinalType for u8 {
 }
 
 impl OrdinalType for u16 {
+    // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
+    // measured, 4 to 48, by 1% to 48%.
+    const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
+
     #[inline]
     fn truncate(value: u16) -> Self {
         value
@@ -1589,9 +1602,6 @@ struct TileLayout {
 }
 
 impl MedianFilter {
-    /// Empirical threshold for switching between quantized 8-bit and full 16-bit ordinal images.
-    const MAXIMUM_QUANTIZED_RADIUS: usize = 32;
-
     /// Output tiles are squares of this side where the kernel leaves room
     /// for them, and no tile is wider.
     const TARGET_TILE_SIDE: usize = 64;
@@ -1741,7 +1751,7 @@ impl MedianFilter {
     /// Chooses the compact or exact ordinal representation for the image radius.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
     fn apply_array<C: OrdinalType>(&self, input: View<C>, output: &mut [C]) {
-        if self.kernel.radius <= Self::MAXIMUM_QUANTIZED_RADIUS {
+        if self.kernel.radius <= C::MAXIMUM_QUANTIZED_RADIUS {
             self.apply_array_impl::<u8, _>(input, output);
         } else {
             self.apply_array_impl::<u16, _>(input, output);
