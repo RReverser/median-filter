@@ -5,6 +5,11 @@ on:
   pull_request:
   # Runs the benchmarks, which take too long for every push.
   workflow_dispatch:
+    inputs:
+      bench:
+        description: Criterion filter for the benchmarks to run
+        # Leaves out imageproc, whose large radii take minutes per radius.
+        default: rust|cpp
 
 env:
   CARGO_TERM_COLOR: always
@@ -174,8 +179,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: lscpu || sysctl -n machdep.cpu.brand_string
-      # Leaves out imageproc, whose large radii take minutes per sample.
-      - run: cargo bench --bench median_bench -- 'rust|cpp'
+      - run: cargo bench --bench median_bench -- "$BENCH"
+        env:
+          BENCH: ${{ inputs.bench }}
       - uses: actions/upload-artifact@v4
         with:
           name: criterion-${{ matrix.os }}
