@@ -713,6 +713,283 @@ fn place_zeros<O: OrdinalType>(
     }
 }
 
+/// Sorts a tile by counting, with one table.
+///
+/// Tallies every pixel value, turns the tallies into the position of the
+/// first item with each value, then places the items in raster order, so
+/// equal pixels stay in raster order. Uses the table's entries within
+/// `seen`, and leaves them zero for the next tile.
+fn sort_in_one<C: OrdinalType, O: OrdinalType>(
+    padded_input: PaddedView<C>,
+    seen: &C::SeenValues,
+    table: &mut C::PerValue<SortPosition>,
+    ordinal_image: &mut [O],
+    tuples: &mut [OmnigramItem],
+) {
+    let cols = padded_input.cols;
+
+    // Counts the pixels with each value. The border's zeros are counted
+    // together, after the image's pixels.
+    let mut pixels = 0;
+    for row in padded_input.rows() {
+        pixels += row.pixels.len();
+        for &pixel in row.pixels {
+            // Wraps to zero only when all 2^16 pixels of the largest tile
+            // have this value; see `SortPosition`.
+            let count = &mut table[pixel.pixel_value()];
+            *count = count.wrapping_add(1);
+        }
+    }
+    // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "wrapping is intended, as `SortPosition` describes"
+    )]
+    {
+        table[0] = table[0].wrapping_add((padded_input.rows * cols - pixels) as SortPosition);
+    }
+
+    // Turns the count of each value that may occur into the position of its
+    // first item. Sums modulo the entry's range: every position they give is
+    // below 2^16 and so exact, even after a count that wrapped to zero.
+    let mut position: SortPosition = 0;
+    for entry in &mut table[seen.clone()] {
+        position = position.wrapping_add(std::mem::replace(entry, position));
+    }
+
+    // Places the items, writing the ordinal image along the way.
+    for (y, (row, ordinals)) in
+        zip(padded_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
+    {
+        place_row(row, ordinals, y, table, tuples);
+    }
+
+    // Leaves the table zeroed for the next tile.
+    bytemuck::fill_zeroes(&mut table[seen.clone()]);
+}
+
+/// Sorts a tile as `sort_in_one` does, its rows split into `K` bands with a
+/// table each, which it counts and places side by side.
+///
+/// Each band's items with a value follow those of the bands above, so equal
+/// pixels still end up in raster order. See `U8_SORT_BANDS` for when this
+/// pays.
+fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
+    padded_input: PaddedView<C>,
+    seen: &C::SeenValues,
+    tables: &mut [C::PerValue<SortPosition>; K],
+    ordinal_image: &mut [O],
+    tuples: &mut [OmnigramItem],
+) {
+    let cols = padded_input.cols;
+    // Splits the rows into bands, each sorted against its own table.
+    let band_rows = padded_input.rows.div_ceil(K);
+    let bands: [PaddedView<C>; K] = std::array::from_fn(|band| {
+        let top = min(band * band_rows, padded_input.rows);
+        let bottom = min(top + band_rows, padded_input.rows);
+        padded_input.sub(top..bottom, 0..cols)
+    });
+
+    count_in_bands(&bands, band_rows, tables);
+
+    // Turns the counts into each band's position of its first item with
+    // each value: after every band's items with lower values, and after
+    // the earlier bands' items with the same value.
+    // Sums modulo the entry's range, exact as positions below 2^16.
+    let mut position: SortPosition = 0;
+    let mut entries = tables
+        .each_mut()
+        .map(|table| table[seen.clone()].iter_mut());
+    while let Some(first) = entries[0].next() {
+        position = position.wrapping_add(std::mem::replace(first, position));
+        for entries in &mut entries[1..] {
+            let entry = entries.next().unwrap();
+            position = position.wrapping_add(std::mem::replace(entry, position));
+        }
+    }
+
+    // Places the items, writing the ordinal image along the way. Each
+    // row's zeros before and after the image are placed around its
+    // pixels, keeping equal pixels in raster order.
+    let mut band_iters = bands.map(PaddedView::rows);
+    let mut ordinal_rows = {
+        let mut rest = &mut *ordinal_image;
+        std::array::from_fn::<_, K, _>(|band| {
+            let (this, next) = std::mem::take(&mut rest).split_at_mut(bands[band].rows * cols);
+            rest = next;
+            this.chunks_exact_mut(cols)
+        })
+    };
+    for step in 0..band_rows {
+        let rows = band_iters.each_mut().map(Iterator::next);
+        let mut ordinals = ordinal_rows.each_mut().map(Iterator::next);
+        let ys: [usize; K] = std::array::from_fn(|band| band * band_rows + step);
+        if let Some(pixels) = same_shape(&rows) {
+            let before = rows[0].as_ref().unwrap().before;
+            for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
+                let ordinals = ordinals.as_deref_mut().unwrap();
+                place_zeros(&mut ordinals[..before], 0, y, &mut table[0], tuples);
+            }
+            for x in 0..pixels {
+                for (((table, row), ordinals), &y) in
+                    zip(zip(zip(&mut *tables, &rows), &mut ordinals), &ys)
+                {
+                    let pixel = row.as_ref().unwrap().pixels[x];
+                    let ordinal = &mut ordinals.as_deref_mut().unwrap()[before + x];
+                    place_pixel(
+                        pixel,
+                        ordinal,
+                        before + x,
+                        y,
+                        &mut table[pixel.pixel_value()],
+                        tuples,
+                    );
+                }
+            }
+            for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
+                let ordinals = ordinals.as_deref_mut().unwrap();
+                place_zeros(
+                    &mut ordinals[before + pixels..],
+                    before + pixels,
+                    y,
+                    &mut table[0],
+                    tuples,
+                );
+            }
+        } else {
+            for (((table, row), ordinals), &y) in zip(zip(zip(&mut *tables, rows), ordinals), &ys) {
+                if let (Some(row), Some(ordinals)) = (row, ordinals) {
+                    place_row(row, ordinals, y, table, tuples);
+                }
+            }
+        }
+    }
+
+    // Leaves the tables zeroed for the next tile.
+    for table in &mut *tables {
+        bytemuck::fill_zeroes(&mut table[seen.clone()]);
+    }
+}
+
+/// Counts each band's pixels with each value in its table, side by side.
+/// The border's zeros are counted together, after the image's pixels.
+fn count_in_bands<C: OrdinalType, const K: usize>(
+    bands: &[PaddedView<C>; K],
+    band_rows: usize,
+    tables: &mut [C::PerValue<SortPosition>; K],
+) {
+    let mut band_iters = bands.map(PaddedView::rows);
+    for _ in 0..band_rows {
+        let rows = band_iters.each_mut().map(Iterator::next);
+        if let Some(pixels) = same_shape(&rows) {
+            for x in 0..pixels {
+                for (table, row) in zip(&mut *tables, &rows) {
+                    let row = row.as_ref().unwrap();
+                    let count = &mut table[row.pixels[x].pixel_value()];
+                    // Wraps only for a tile of one value; see `SortPosition`.
+                    *count = count.wrapping_add(1);
+                }
+            }
+        } else {
+            for (table, row) in zip(&mut *tables, &rows) {
+                for &pixel in row.iter().flat_map(|row| row.pixels) {
+                    let count = &mut table[pixel.pixel_value()];
+                    // Wraps only for a tile of one value; see `SortPosition`.
+                    *count = count.wrapping_add(1);
+                }
+            }
+        }
+    }
+    for (table, band) in zip(&mut *tables, bands) {
+        let pixels = band.rows().map(|row| row.pixels.len()).sum::<usize>();
+        // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "wrapping is intended, as `SortPosition` describes"
+        )]
+        {
+            table[0] = table[0].wrapping_add((band.rows * band.cols - pixels) as SortPosition);
+        }
+    }
+}
+
+/// The number of image pixels in each of `rows`, if every band has a row
+/// and the rows share their layout, so they can be sorted side by side.
+fn same_shape<C>(rows: &[Option<PaddedRow<C>>]) -> Option<usize> {
+    let first = rows[0].as_ref()?;
+    rows.iter()
+        .all(|row| {
+            row.as_ref().is_some_and(|row| {
+                row.before == first.before && row.pixels.len() == first.pixels.len()
+            })
+        })
+        .then_some(first.pixels.len())
+}
+
+/// Places one pixel at column `x` of row `y`, taking its position from `next`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "positions and coordinates fit their types"
+)]
+fn place_pixel<C: OrdinalType, O: OrdinalType>(
+    pixel: C,
+    ordinal: &mut O,
+    x: usize,
+    y: usize,
+    next: &mut SortPosition,
+    items: &mut [OmnigramItem],
+) {
+    let position = *next;
+    // Past this value's last pixel the entry may wrap to zero, but it is
+    // not read again before the table is cleared.
+    *next = next.wrapping_add(1);
+    let coord = TileCoord(Vec2([x, y]).to_bytes());
+    items[position as usize] = OmnigramItem {
+        pixel: pixel.pixel_value() as u16,
+        coord,
+    };
+    *ordinal = O::cast_from_u16(sort_position_u16(position));
+}
+
+/// Places row `y` of the tile, zeros, pixels and zeros, against `table`.
+#[inline]
+fn place_row<C: OrdinalType, O: OrdinalType>(
+    row: PaddedRow<C>,
+    ordinals: &mut [O],
+    y: usize,
+    table: &mut C::PerValue<SortPosition>,
+    items: &mut [OmnigramItem],
+) {
+    let (zeros_before, rest) = ordinals.split_at_mut(row.before);
+    let (ordinals, zeros_after) = rest.split_at_mut(row.pixels.len());
+    place_zeros(zeros_before, 0, y, &mut table[0], items);
+    let after_pixels = row.before + row.pixels.len();
+
+    // Whole vectors of the row first, where the target has the instructions
+    // for it; the loop below places what is left.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512cd",
+        target_feature = "avx512vpopcntdq"
+    ))]
+    let (pixels, ordinals) =
+        conflict_sort::place(row.pixels, ordinals, row.before, y, table.as_mut(), items);
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512cd",
+        target_feature = "avx512vpopcntdq"
+    )))]
+    let pixels = row.pixels;
+    for (x, (&pixel, ordinal)) in zip(after_pixels - pixels.len().., zip(pixels, ordinals)) {
+        place_pixel(pixel, ordinal, x, y, &mut table[pixel.pixel_value()], items);
+    }
+
+    place_zeros(zeros_after, after_pixels, y, &mut table[0], items);
+}
+
 /// Most rows or columns an input tile can have: its pixels' coordinates are
 /// bytes.
 const MAX_TILE_SIDE: usize = 1 << u8::BITS;
@@ -745,9 +1022,8 @@ struct TileScratch<O, C: OrdinalType> {
     items: [OmnigramItem; MAX_TILE_PIXELS],
     /// The same coordinates on their own, in the blocks searches scan.
     coords: [CoordBlock; MAX_TILE_PIXELS / CoordBlock::LEN],
-    /// For each pixel value, first how many pixels of the tile being sorted
-    /// have it, then the next free position for it. Kept zero between sorts.
-    sort_positions: C::PerValue<SortPosition>,
+    /// The tile sort's tables, kept zero between sorts.
+    sort_tables: C::SortTables,
 }
 
 /// An entry of the tile sort's table: a count of pixels, then a position.
@@ -1131,7 +1407,7 @@ impl Omnigram<'_> {
             ordinal_image,
             items,
             coords,
-            sort_positions: positions,
+            sort_tables: tables,
         } = scratch;
 
         // Every pixel gets an ordinal below, so stale contents don't matter.
@@ -1150,96 +1426,13 @@ impl Omnigram<'_> {
         // the items in raster order. Equal pixels thus stay in raster order.
 
         // Notes which pixel values occur at all, where the type finds that
-        // worthwhile, then counts the pixels with each value.
-        // The border's zeros are counted together, after the image's pixels.
-        let border_zeros = len
-            - padded_input
-                .rows()
-                .map(|row| row.pixels.len())
-                .sum::<usize>();
+        // worthwhile, including the border's zeros.
         let zero = [C::default()];
-        let border = (border_zeros > 0).then_some(&zero[..]);
+        let has_border = padded_input.rows().any(|row| row.pixels.len() < cols);
+        let border = has_border.then_some(&zero[..]);
         let seen = C::SeenValues::covering(padded_input.rows().map(|row| row.pixels).chain(border));
-        for row in padded_input.rows() {
-            for &pixel in row.pixels {
-                // Wraps to zero only when all 2^16 pixels of the largest
-                // tile have this value; see `SortPosition`.
-                let count = &mut positions[pixel.pixel_value()];
-                *count = count.wrapping_add(1);
-            }
-        }
-        // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "wrapping is intended, as `SortPosition` describes"
-        )]
-        {
-            positions[0] = positions[0].wrapping_add(border_zeros as SortPosition);
-        }
 
-        // Turns the count of each value that may occur into the position of
-        // its first item.
-        // Sums modulo the entry's range: every position they give is below
-        // 2^16 and so exact, even after a count that wrapped to zero.
-        let mut position: SortPosition = 0;
-        for entry in &mut positions[seen.clone()] {
-            position = position.wrapping_add(std::mem::replace(entry, position));
-        }
-
-        // Places the items, writing the ordinal image along the way. Each
-        // row's zeros before and after the image are placed around its
-        // pixels, keeping equal pixels in raster order.
-        for (y, (row, ordinals)) in
-            zip(padded_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
-        {
-            let (zeros_before, rest) = ordinals.split_at_mut(row.before);
-            let (ordinals, zeros_after) = rest.split_at_mut(row.pixels.len());
-            place_zeros(zeros_before, 0, y, &mut positions[0], tuples);
-            let after_pixels = row.before + row.pixels.len();
-
-            // Whole vectors of the row first, where the target has the
-            // instructions for it; the loop below places what is left.
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512cd",
-                target_feature = "avx512vpopcntdq"
-            ))]
-            let (pixels, ordinals) = conflict_sort::place(
-                row.pixels,
-                ordinals,
-                row.before,
-                y,
-                positions.as_mut(),
-                tuples,
-            );
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512cd",
-                target_feature = "avx512vpopcntdq"
-            )))]
-            let pixels = row.pixels;
-            for (x, (&pixel, ordinal)) in zip(after_pixels - pixels.len().., zip(pixels, ordinals))
-            {
-                let next = &mut positions[pixel.pixel_value()];
-                let position = *next;
-                // Past this value's last pixel the entry may wrap to zero,
-                // but it is not read again before the table is cleared.
-                *next = next.wrapping_add(1);
-
-                let coord = TileCoord(Vec2([x, y]).to_bytes());
-                #[expect(clippy::cast_possible_truncation)]
-                let pixel = pixel.pixel_value() as u16;
-                tuples[position as usize] = OmnigramItem { pixel, coord };
-                *ordinal = O::cast_from_u16(sort_position_u16(position));
-            }
-
-            place_zeros(zeros_after, after_pixels, y, &mut positions[0], tuples);
-        }
-
-        // Leaves the table zeroed for the next tile.
-        bytemuck::fill_zeroes(&mut positions[seen]);
+        C::sort_tile(padded_input, &seen, tables, ordinal_image, tuples);
 
         // Copies the coordinates out for the searches, which read nothing
         // else and so scan half the bytes.
@@ -1628,6 +1821,21 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     /// How the sort keeps track of which pixel values a tile uses.
     type SeenValues: SeenValues;
 
+    /// The tables `sort_tile` counts pixel values in, zero between sorts.
+    type SortTables: Zeroable;
+
+    /// Sorts a tile's pixels by counting, placing each with its coordinate
+    /// in `items` and writing its position to `ordinal_image`.
+    ///
+    /// `seen` covers every pixel value of the tile, its border's zeros too.
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    );
+
     /// Most rows or columns of an input tile this ordinal encoding can number.
     const MAX_INPUT_SIDE: usize = (Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt();
 
@@ -1689,6 +1897,29 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
     const MIN_TILE_SIDE: usize;
 }
 
+/// Bands of rows the sort of an 8-bit tile counts and places side by side.
+///
+/// A pixel equal to the one before it in its band has to wait for that
+/// one's table update: loaded, incremented, stored, and the store forwarded
+/// to the next load. With 256 values, neighbouring pixels are often equal.
+/// The counting loop does one store per pixel, and forwarding takes about
+/// four times as long as a core takes to issue a store, so with four bands
+/// each band's update has the time it needs before its next pixel. Each band
+/// adds a pass over its table, which for 8-bit pixels is at most 256
+/// entries, little next to any tile.
+///
+/// AVX-512 places whole vectors of a row at once instead, with one table.
+const U8_SORT_BANDS: usize = if cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd",
+    target_feature = "avx512vpopcntdq"
+)) {
+    1
+} else {
+    4
+};
+
 impl OrdinalType for u8 {
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
     // bits are zero and a byte can name a pivot by its block; no more bits
@@ -1718,6 +1949,24 @@ impl OrdinalType for u8 {
 
     // Too few values for tracking them to pay off.
     type SeenValues = RangeFull;
+
+    type SortTables = [Self::PerValue<SortPosition>; U8_SORT_BANDS];
+
+    /// Sorts in `U8_SORT_BANDS` bands of rows, each with its own table.
+    #[inline]
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    ) {
+        if U8_SORT_BANDS == 1 {
+            sort_in_one(padded_input, seen, &mut tables[0], ordinal_image, items);
+        } else {
+            sort_in_bands(padded_input, seen, tables, ordinal_image, items);
+        }
+    }
 
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
@@ -1816,6 +2065,28 @@ impl OrdinalType for u16 {
     type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
 
     type SeenValues = RangeInclusive<usize>;
+
+    #[allow(
+        clippy::use_self,
+        reason = "`SortPosition` is `Self` only on some targets"
+    )]
+    type SortTables = Self::PerValue<SortPosition>;
+
+    /// Sorts with one table, unlike bytes. Each band would add a pass over
+    /// its own table, as long as the tile's value range, which for 16-bit
+    /// pixels compares with the tile's pixel count. And 16-bit data is
+    /// rarely quantised coarsely enough for neighbouring pixels to be equal
+    /// often, so bands would have little to overlap.
+    #[inline]
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    ) {
+        sort_in_one(padded_input, seen, tables, ordinal_image, items);
+    }
 
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
