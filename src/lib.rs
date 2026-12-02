@@ -1,4 +1,8 @@
+// Copyright 2025-2026 Ingvar Stepanyan
 // Copyright 2025 Google LLC
+//
+// Ported to Rust from Google's C++ implementation and modified by
+// Ingvar Stepanyan.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.

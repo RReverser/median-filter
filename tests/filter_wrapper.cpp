@@ -1,4 +1,4 @@
-// Copyright 2025 Google LLC
+// Copyright 2025-2026 Ingvar Stepanyan
 //
 // Minimal C-compatible wrapper around the Fast Isotropic Median Filter
 // so it can be built into a static object and linked from Rust.
