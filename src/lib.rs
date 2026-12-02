@@ -249,29 +249,34 @@ struct KernelSpan {
 
 /// A range of a per-value table that covers the pixel values seen so far.
 trait SeenValues: Clone {
-    /// The range before any value is seen.
-    const NONE: Self;
-
-    /// Widens the range to cover `value`.
-    fn insert(&mut self, value: usize);
+    /// The range covering every pixel value among `rows`.
+    fn covering<'a, C: Copy + Into<u16> + 'a>(rows: impl Iterator<Item = &'a [C]>) -> Self;
 }
 
 /// Every value counts as seen from the start, so nothing is tracked.
 impl SeenValues for RangeFull {
-    const NONE: Self = ..;
-
     #[inline]
-    fn insert(&mut self, _value: usize) {}
+    fn covering<'a, C: Copy + Into<u16> + 'a>(_rows: impl Iterator<Item = &'a [C]>) -> Self {
+        ..
+    }
 }
 
 /// Runs from the lowest value seen to the highest.
 impl SeenValues for RangeInclusive<usize> {
-    // Empty, and widens to the first value inserted.
-    const NONE: Self = Self::new(usize::MAX, 0);
-
+    /// Takes a pass of its own: a smallest and largest value over a row
+    /// vectorise, while tracking them per pixel in the counting loop, which
+    /// can't vectorise, costs a compare and select each.
+    ///
+    /// No rows, or only empty ones, give an empty range.
     #[inline]
-    fn insert(&mut self, value: usize) {
-        *self = min(*self.start(), value)..=max(*self.end(), value);
+    fn covering<'a, C: Copy + Into<u16> + 'a>(rows: impl Iterator<Item = &'a [C]>) -> Self {
+        let (lowest, highest) = rows.fold((u16::MAX, 0), |(lowest, highest), row| {
+            row.iter().fold((lowest, highest), |(lowest, highest), &pixel| {
+                let value = pixel.into();
+                (min(lowest, value), max(highest, value))
+            })
+        });
+        usize::from(lowest)..=usize::from(highest)
     }
 }
 
@@ -796,14 +801,12 @@ impl Omnigram<'_> {
         // into the position of the first item with each value, then places
         // the items in raster order. Equal pixels thus stay in raster order.
 
-        // Counts the pixels with each value, noting which values occur at all
-        // where the type finds that worthwhile.
-        let mut seen = C::SeenValues::NONE;
+        // Notes which pixel values occur at all, where the type finds that
+        // worthwhile, then counts the pixels with each value.
+        let seen = C::SeenValues::covering(cardinal_input.rows());
         for pixels in cardinal_input.rows() {
             for &pixel in pixels {
-                let value = pixel.pixel_value();
-                positions[value] += 1;
-                seen.insert(value);
+                positions[pixel.pixel_value()] += 1;
             }
         }
 
