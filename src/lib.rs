@@ -1385,7 +1385,7 @@ impl CoordBlock {
         // `MAX_RADIUS`).
         let limit = u8x64::splat(i8::MAX.cast_unsigned());
         let inside = |coords: u8x64| -> u16x32 {
-            let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
+            let diff = abs_diff_bytes(coords, center).min(limit);
             let distance: i16x32 = bytemuck::must_cast(square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
         };
@@ -1429,13 +1429,64 @@ impl CoordBlock {
             };
             u64::from(bits.cast_unsigned())
         });
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(target_feature = "avx512bw")
+        #[cfg(not(any(
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512bw")
+            ),
+            all(target_arch = "aarch64", target_feature = "neon")
         )))]
         let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        // NEON has no movemask. Narrowing pairs of vectors to bytes and
+        // weighting each byte by its bit, three rounds of pairwise adds sum
+        // eight bytes into each of the mask's bytes; `to_bitmask` instead
+        // sums each eight lanes across a register and merges the results.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let (low, high) = {
+            use std::arch::aarch64::{
+                uint16x8_t, vandq_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8, vreinterpretq_u8_u16,
+                vreinterpretq_u64_u8, vuzp1q_u8,
+            };
+            let vectors: [uint16x8_t; 8] = bytemuck::must_cast(flags);
+            let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            // SAFETY: only compiled where the target enables NEON.
+            let mask = unsafe {
+                let weights = vld1q_u8(weights.as_ptr());
+                let bytes = |pair: usize| {
+                    let [first, second] = [vectors[2 * pair], vectors[2 * pair + 1]];
+                    let bytes =
+                        vuzp1q_u8(vreinterpretq_u8_u16(first), vreinterpretq_u8_u16(second));
+                    vandq_u8(bytes, weights)
+                };
+                let halves = [vpaddq_u8(bytes(0), bytes(1)), vpaddq_u8(bytes(2), bytes(3))];
+                let quarters = vpaddq_u8(halves[0], halves[1]);
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quarters, quarters)))
+            };
+            (mask, 0)
+        };
         low | high << 32
+    }
+}
+
+/// Returns each byte's distance from the same byte of `other`.
+#[inline]
+fn abs_diff_bytes(bytes: u8x64, other: u8x64) -> u8x64 {
+    // NEON has an absolute difference, which LLVM doesn't form from the two
+    // saturating subtractions below.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{uint8x16_t, vabdq_u8};
+        let (bytes, other): ([uint8x16_t; 4], [uint8x16_t; 4]) =
+            (bytemuck::must_cast(bytes), bytemuck::must_cast(other));
+        // SAFETY: only compiled where the target enables NEON.
+        let diffs: [uint8x16_t; 4] =
+            std::array::from_fn(|i| unsafe { vabdq_u8(bytes[i], other[i]) });
+        bytemuck::must_cast(diffs)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        bytes.saturating_sub(other) | other.saturating_sub(bytes)
     }
 }
 
@@ -1481,7 +1532,24 @@ fn square_pairs(diff: u8x64) -> u16x32 {
         });
         bytemuck::must_cast(sums)
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    // NEON squares bytes into 16-bit lanes with a widening multiply, which
+    // LLVM doesn't form from the plain code below, and adds each item's two
+    // squares with one pairwise add.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{uint8x16_t, vget_low_u8, vmull_high_u8, vmull_u8, vpaddq_u16};
+        let quarters: [uint8x16_t; 4] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables NEON.
+        let sums = quarters.map(|diff| unsafe {
+            let low = vget_low_u8(diff);
+            vpaddq_u16(vmull_u8(low, low), vmull_high_u8(diff, diff))
+        });
+        bytemuck::must_cast(sums)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "ssse3"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         let pairs: u16x32 = bytemuck::must_cast(diff);
         let (x, y) = (pairs & u16x32::splat(0xFF), pairs >> 8);
