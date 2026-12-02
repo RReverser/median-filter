@@ -380,10 +380,13 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                 let cmp_count = count_ones(cmp);
 
                 if cmp_count > count_val - rank {
-                    // The solution is in this chunk, store the aligned pivot and iterate through elements.
-
-                    *self.value = O::cast_from_u16(pivot_val);
-                    *self.count = count_val;
+                    // The solution is in this chunk: keep the chunk's start
+                    // and the count below it, as the upward search does.
+                    // From there the next search takes the chunk itself
+                    // first if it goes up, and the one below if it goes
+                    // down, rather than this chunk again.
+                    *self.value = O::cast_from_u16(pivot_val - CoordBlock::LEN_U16);
+                    *self.count = count_val - cmp_count;
 
                     // The `count_val - rank + 1`th item from the block's top,
                     // counted from its bottom instead: no bits to reverse.
