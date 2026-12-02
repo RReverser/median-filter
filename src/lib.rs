@@ -48,7 +48,9 @@ use std::cmp::{max, min};
 use std::error::Error;
 use std::fmt::{self, Debug};
 use std::iter::{once, zip};
+use std::marker::PhantomData;
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
+use std::ptr::NonNull;
 use wide::{u8x64, u16x8, u16x16, u16x32};
 
 #[expect(clippy::cast_possible_truncation)]
@@ -83,7 +85,9 @@ fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
 /// Borrows a rectangle of a row-major image, each row of which is a slice.
 #[derive(Clone, Copy)]
 struct View<'a, T> {
-    /// The image's pixels from the rectangle's first one onwards.
+    /// The image's pixels from the rectangle's first one to its last: empty
+    /// without rows, and otherwise `(rows - 1) * stride + cols` long, with
+    /// `cols <= stride`. Every row below `rows` therefore lies within it.
     data: &'a [T],
     /// Distance in `data` between the starts of consecutive rows.
     stride: usize,
@@ -93,37 +97,39 @@ struct View<'a, T> {
 
 impl<'a, T: Copy> View<'a, T> {
     /// Views all of `data` as rows of `cols` pixels.
-    const fn new(data: &'a [T], cols: usize) -> Self {
+    fn new(data: &'a [T], cols: usize) -> Self {
+        let rows = data.len() / cols;
         Self {
-            data,
+            data: &data[..rows * cols],
             stride: cols,
-            rows: data.len() / cols,
+            rows,
             cols,
         }
     }
 
     /// Returns row `y` of the rectangle.
     fn row(self, y: usize) -> &'a [T] {
-        debug_assert!(y < self.rows);
+        assert!(y < self.rows);
         let start = y * self.stride;
-        &self.data[start..start + self.cols]
+        // SAFETY: `data` holds every row below `rows` in full.
+        unsafe { self.data.get_unchecked(start..start + self.cols) }
     }
 
     /// Iterates over the rectangle's rows from top to bottom.
-    fn rows(self) -> impl Iterator<Item = &'a [T]> {
-        // Not `chunks_exact`: the last row's chunk ends with the image, which
-        // is short of a full stride when the rectangle starts mid-row.
-        self.data
-            .chunks(self.stride)
-            .take(self.rows)
-            .map(move |row| &row[..self.cols])
+    fn rows(self) -> impl ExactSizeIterator<Item = &'a [T]> {
+        (0..self.rows).map(move |y| self.row(y))
     }
 
     /// Narrows the view to the given rows and columns.
     fn sub(self, rows: Range<usize>, cols: Range<usize>) -> Self {
-        assert!(rows.end <= self.rows && cols.end <= self.cols);
+        assert!(rows.start <= rows.end);
+        assert!(rows.end <= self.rows);
+        assert!(cols.start <= cols.end);
+        assert!(cols.end <= self.cols);
+        let start = rows.start * self.stride + cols.start;
+        let len = if rows.is_empty() { 0 } else { (rows.len() - 1) * self.stride + cols.len() };
         Self {
-            data: &self.data[rows.start * self.stride + cols.start..],
+            data: &self.data[start..][..len],
             stride: self.stride,
             rows: rows.len(),
             cols: cols.len(),
@@ -133,6 +139,132 @@ impl<'a, T: Copy> View<'a, T> {
     /// Iterates over every run of `rows` consecutive rows, from top to bottom.
     fn row_windows(self, rows: usize) -> impl Iterator<Item = Self> {
         (rows..=self.rows).map(move |end| self.sub(end - rows..end, 0..self.cols))
+    }
+}
+
+/// Mutably borrows a rectangle of a row-major image, as `View` does.
+///
+/// Splits into disjoint bands of rows, blocks of columns and single rows,
+/// in parallel where useful, without collecting their slices.
+struct ViewMut<'a, T> {
+    /// The rectangle's first pixel. Rows start `stride` apart and hold
+    /// `cols <= stride` pixels each, all borrowed for `'a`.
+    first: NonNull<T>,
+    stride: usize,
+    rows: usize,
+    cols: usize,
+    data: PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: a `ViewMut` is a borrow of disjoint parts of a `&mut [T]`.
+unsafe impl<T: Send> Send for ViewMut<'_, T> {}
+
+impl<'a, T> ViewMut<'a, T> {
+    /// Views all of `data` as rows of `cols` pixels.
+    fn new(data: &'a mut [T], cols: usize) -> Self {
+        assert!(cols > 0);
+        let rows = data.len() / cols;
+        Self {
+            first: NonNull::from(data).cast(),
+            stride: cols,
+            rows,
+            cols,
+            data: PhantomData,
+        }
+    }
+
+    /// Narrows the view to the given rows and columns.
+    ///
+    /// # Safety
+    ///
+    /// The ranges must lie within the view's rows and columns, and nothing
+    /// else may access the narrowed part while it is in use.
+    unsafe fn sub_unchecked(&self, rows: Range<usize>, cols: Range<usize>) -> Self {
+        debug_assert!(rows.start <= rows.end);
+        debug_assert!(rows.end <= self.rows);
+        debug_assert!(cols.start <= cols.end);
+        debug_assert!(cols.end <= self.cols);
+        Self {
+            // SAFETY: within the view, as the caller guarantees.
+            first: unsafe { self.first.add(rows.start * self.stride + cols.start) },
+            stride: self.stride,
+            rows: rows.len(),
+            cols: cols.len(),
+            data: PhantomData,
+        }
+    }
+
+    /// Splits the view into bands of `rows` rows from top to bottom, the
+    /// last possibly shorter, to process in parallel.
+    fn par_bands(self, rows: usize) -> impl IndexedParallelIterator<Item = Self>
+    where
+        T: Send,
+    {
+        assert!(rows > 0);
+        let (all_rows, all_cols) = (self.rows, self.cols);
+        let whole = Disjoint(self);
+        (0..all_rows.div_ceil(rows)).into_par_iter().map(move |band| {
+            let top = band * rows;
+            let bottom = min(top + rows, all_rows);
+            // SAFETY: within the view, and each band is taken once.
+            unsafe { whole.sub_unchecked(top..bottom, 0..all_cols) }
+        })
+    }
+
+    /// Splits the view into blocks of `cols` columns from left to right, the
+    /// last possibly narrower, to process in parallel.
+    fn par_blocks(self, cols: usize) -> impl IndexedParallelIterator<Item = Self>
+    where
+        T: Send,
+    {
+        assert!(cols > 0);
+        let (all_rows, all_cols) = (self.rows, self.cols);
+        let whole = Disjoint(self);
+        (0..all_cols.div_ceil(cols)).into_par_iter().map(move |block| {
+            let left = block * cols;
+            let right = min(left + cols, all_cols);
+            // SAFETY: within the view, and each block is taken once.
+            unsafe { whole.sub_unchecked(0..all_rows, left..right) }
+        })
+    }
+
+    /// Splits the view into bands of `rows` rows from top to bottom, the
+    /// last possibly shorter.
+    fn bands(self, rows: usize) -> impl Iterator<Item = Self> {
+        assert!(rows > 0);
+        (0..self.rows).step_by(rows).map(move |top| {
+            let bottom = min(top + rows, self.rows);
+            // SAFETY: within the view, and the bands are disjoint.
+            unsafe { self.sub_unchecked(top..bottom, 0..self.cols) }
+        })
+    }
+
+    /// Iterates over the rectangle's rows from top to bottom.
+    fn into_rows(self) -> impl ExactSizeIterator<Item = &'a mut [T]> {
+        (0..self.rows).map(move |y| {
+            // SAFETY: each row lies within the view, rows do not overlap as
+            // `cols <= stride`, and each is handed out once.
+            unsafe { std::slice::from_raw_parts_mut(self.first.add(y * self.stride).as_ptr(), self.cols) }
+        })
+    }
+}
+
+/// A `ViewMut` shared between threads that each take a distinct part of it.
+struct Disjoint<'a, T>(ViewMut<'a, T>);
+
+// SAFETY: the parts are taken only through `sub_unchecked`, whose callers
+// take each part once, so no two threads reach the same pixel.
+unsafe impl<T: Send> Sync for Disjoint<'_, T> {}
+
+impl<'a, T> Disjoint<'a, T> {
+    /// Takes a part of the view, as `ViewMut::sub_unchecked`.
+    ///
+    /// # Safety
+    ///
+    /// As for `ViewMut::sub_unchecked`.
+    unsafe fn sub_unchecked(&self, rows: Range<usize>, cols: Range<usize>) -> ViewMut<'a, T> {
+        // SAFETY: as the caller guarantees.
+        unsafe { self.0.sub_unchecked(rows, cols) }
     }
 }
 
@@ -1705,18 +1837,18 @@ impl<'a> OrdinalFilter<'a> {
         ordinal_input: View<O>,
         has_previous_tile: bool,
         has_next_tile: bool,
-        cardinal_output: &mut [&mut [C]],
+        cardinal_output: ViewMut<C>,
         scratch: &mut FilterScratch<O>,
     ) {
         let output_width = ordinal_input.cols - self.kernel.diameter();
         // Consistency checks.
         debug_assert_eq!(
             ordinal_input.rows,
-            cardinal_output.len() + usize::from(has_next_tile) + self.kernel.diameter()
+            cardinal_output.rows + usize::from(has_next_tile) + self.kernel.diameter()
         );
         debug_assert!(output_width <= MedianFilter::MAX_OUTPUT_TILE_COLS);
 
-        let mut output_rows = cardinal_output.iter_mut().map(|row| &mut **row);
+        let mut output_rows = cardinal_output.into_rows();
         let first_output_row = output_rows.next().expect("output tile is empty");
         debug_assert_eq!(first_output_row.len(), output_width);
 
@@ -1878,23 +2010,20 @@ impl MedianFilter {
         &self,
         input_block: View<C>,
         tile_side: usize,
-        output_rows: &mut [&mut [C]],
+        output_rows: ViewMut<C>,
         scratch: &mut BlockScratch<O, C>,
     ) {
         let diameter = self.kernel.diameter();
-        debug_assert_eq!(input_block.rows, output_rows.len() + diameter);
+        debug_assert_eq!(input_block.rows, output_rows.rows + diameter);
 
         // Steps down the column of tiles, processing them sequentially. A
         // tile also solves the first row of the tile below it, which starts
         // from those solutions instead of from scratch.
         let written_rows = tile_side - 1;
-        let block_rows = output_rows.len();
-        for (top, output_tile) in zip(
-            (0..).step_by(written_rows),
-            output_rows.chunks_mut(written_rows),
-        ) {
+        let block_rows = output_rows.rows;
+        for (top, output_tile) in zip((0..).step_by(written_rows), output_rows.bands(written_rows)) {
             let has_next_tile = top + written_rows < block_rows;
-            let solved_rows = output_tile.len() + usize::from(has_next_tile);
+            let solved_rows = output_tile.rows + usize::from(has_next_tile);
 
             let input_tile =
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
@@ -1926,44 +2055,24 @@ impl MedianFilter {
             block_rows,
         } = self.tile_layout::<O, C>();
 
-        output
-            .par_chunks_mut(block_rows * cols)
+        ViewMut::new(output, cols)
+            .par_bands(block_rows)
             .enumerate()
-            .for_each_init(
-                // Each block's piece of every row in a band, block after
-                // block; kept between bands for its allocation.
-                Vec::<&mut [C]>::new,
-                |pieces, (band, output_band)| {
-                    let top = band * block_rows;
-                    let rows = output_band.len() / cols;
-
-                    pieces.clear();
-                    pieces.resize_with(cols.div_ceil(tile_side) * rows, Default::default);
-                    for (row, output_row) in output_band.chunks_exact_mut(cols).enumerate() {
-                        for (block, piece) in output_row.chunks_mut(tile_side).enumerate() {
-                            pieces[block * rows + row] = piece;
-                        }
-                    }
-
-                    pieces.par_chunks_mut(rows).enumerate().for_each_init(
-                        bytemuck::zeroed_box::<BlockScratch<O, C>>,
-                        |scratch, (block, output_rows)| {
-                            let left = block * tile_side;
-                            // Every output region reads the same region of the
-                            // padded input, extended by the kernel diameter.
-                            let width = min(tile_side, cols - left);
-                            let input_block = input
-                                .sub(top..top + rows + diameter, left..left + width + diameter);
-                            self.process_block::<O, C>(
-                                input_block,
-                                tile_side,
-                                output_rows,
-                                scratch,
-                            );
-                        },
-                    );
-                },
-            );
+            .for_each(|(band, output_band)| {
+                let top = band * block_rows;
+                let rows = output_band.rows;
+                output_band.par_blocks(tile_side).enumerate().for_each_init(
+                    bytemuck::zeroed_box::<BlockScratch<O, C>>,
+                    |scratch, (block, output_block)| {
+                        let left = block * tile_side;
+                        // Every output region reads the same region of the
+                        // padded input, extended by the kernel diameter.
+                        let input_block = input
+                            .sub(top..top + rows + diameter, left..left + output_block.cols + diameter);
+                        self.process_block::<O, C>(input_block, tile_side, output_block, scratch);
+                    },
+                );
+            });
     }
 
     /// Chooses the compact or exact ordinal representation for the image radius.
