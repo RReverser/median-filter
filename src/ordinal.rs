@@ -20,6 +20,16 @@ pub trait OrdinalType:
     /// Number of distinct values of this type when it holds a pixel.
     const PIXEL_VALUES: usize = 1 << (8 * size_of::<Self>());
 
+    /// Whether count updates compare these ordinals as bytes, twice as many
+    /// to a vector as 16-bit lanes.
+    const BYTES: bool = false;
+
+    /// These ordinals as bytes, where `BYTES`.
+    #[inline]
+    fn as_bytes<const N: usize>(_ordinals: &[Self; N]) -> &[u8; N] {
+        unreachable!("only byte ordinals are compared as bytes")
+    }
+
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
     #[inline]
     fn pixel_value(self) -> usize {
@@ -135,6 +145,13 @@ pub trait OrdinalType:
 pub const U8_SORT_BANDS: usize = 4;
 
 impl OrdinalType for u8 {
+    const BYTES: bool = true;
+
+    #[inline]
+    fn as_bytes<const N: usize>(ordinals: &[Self; N]) -> &[u8; N] {
+        ordinals
+    }
+
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
     // bits are zero and a byte can name a pivot by its block; no more bits
     // can be dropped without losing a pivot's position.

@@ -233,10 +233,22 @@ trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self
     fn to_array(self) -> [u16; N];
     /// All ones in each lane where `self` is less than `rhs`, zero elsewhere.
     fn simd_lt(self, rhs: Self) -> Self;
+
+    /// Like `add_span_lanes` for byte ordinals. Compared in 16-bit lanes
+    /// unless the vector has a byte form.
+    #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
+    #[inline(always)]
+    fn add_byte_spans<const K: usize>(
+        count: &mut [u16; N],
+        value: &[u8; N],
+        spans: [(&[u8; N], &[u8; N]); K],
+    ) {
+        add_wide_lanes::<Self, u8, N, K>(count, value, spans);
+    }
 }
 
 macro_rules! count_vector {
-    ($($vector:ident: $lanes:literal),*) => {$(
+    ($($vector:ident: $lanes:literal $(, bytes $bytes:ident, $deltas:ident, $wide_deltas:ident)?;)*) => {$(
         impl CountVector<$lanes> for wide::$vector {
             #[inline]
             fn new(lanes: [u16; $lanes]) -> Self {
@@ -250,11 +262,43 @@ macro_rules! count_vector {
             fn simd_lt(self, rhs: Self) -> Self {
                 self.simd_lt(rhs)
             }
+            $(
+                /// Compares bytes, a whole vector's columns in half the
+                /// width, and sums each column's changes in a byte, as at
+                /// most `SPANS_PER_PASS` of them fit, before widening the
+                /// sum once to add it to the count.
+                #[inline(always)]
+                fn add_byte_spans<const K: usize>(
+                    count: &mut [u16; $lanes],
+                    value: &[u8; $lanes],
+                    spans: [(&[u8; $lanes], &[u8; $lanes]); K],
+                ) {
+                    const { assert!(K <= i8::MAX as usize) };
+                    let value = wide::$bytes::new(*value);
+                    let lower = |pixels: &[u8; $lanes]| -> wide::$deltas {
+                        bytemuck::must_cast(wide::$bytes::new(*pixels).simd_lt(value))
+                    };
+                    // A true comparison is all ones, or -1, as for 16-bit
+                    // lanes, so the count goes down by the entering pixels'
+                    // comparisons and up by the leaving ones'.
+                    let change = spans
+                        .iter()
+                        .fold(wide::$deltas::ZERO, |change, (leaving, entering)| {
+                            change + lower(entering) - lower(leaving)
+                        });
+                    let change: [u16; $lanes] = bytemuck::must_cast(wide::$wide_deltas::from(change));
+                    *count = (Self::new(*count) - Self::new(change)).to_array();
+                }
+            )?
         }
     )*};
 }
 
-count_vector!(u16x32: 32, u16x16: 16, u16x8: 8);
+count_vector! {
+    u16x32: 32, bytes u8x32, i8x32, i16x32;
+    u16x16: 16, bytes u8x16, i8x16, i16x16;
+    u16x8: 8;
+}
 
 /// Adds to a vector of columns' counts the change from `K` spans' leaving and
 /// entering pixels.
@@ -270,6 +314,22 @@ count_vector!(u16x32: 32, u16x16: 16, u16x8: 8);
 #[expect(clippy::inline_always, reason = "measured: see above")]
 #[inline(always)]
 fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
+    count: &mut [u16; N],
+    value: &[O; N],
+    spans: [(&[O; N], &[O; N]); K],
+) {
+    if O::BYTES {
+        let spans = spans.map(|(leaving, entering)| (O::as_bytes(leaving), O::as_bytes(entering)));
+        V::add_byte_spans(count, O::as_bytes(value), spans);
+    } else {
+        add_wide_lanes::<V, O, N, K>(count, value, spans);
+    }
+}
+
+/// `add_span_lanes` with the ordinals widened to the counts' 16-bit lanes.
+#[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
+#[inline(always)]
+fn add_wide_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
     count: &mut [u16; N],
     value: &[O; N],
     spans: [(&[O; N], &[O; N]); K],
