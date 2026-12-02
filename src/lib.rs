@@ -304,6 +304,21 @@ impl<'a, T: Copy> PaddedView<'a, T> {
         }
     }
 
+    /// How many of the rectangle's pixels lie in the image; the rest are the
+    /// border's zeros.
+    ///
+    /// Counted from the rectangle's position rather than over its rows,
+    /// which leaves the compiler a loop of row bounds checks to vectorise.
+    fn image_pixels(self) -> usize {
+        // How much of `start..start + len` lies in the image's `extent`.
+        let overlap = |start: usize, len: usize, extent: usize| {
+            let image = self.border..self.border + extent;
+            min(start + len, image.end).saturating_sub(max(start, image.start))
+        };
+        overlap(self.top, self.rows, self.image.rows)
+            * overlap(self.left, self.cols, self.image.cols)
+    }
+
     /// Iterates over the rectangle's rows from top to bottom.
     fn rows(self) -> impl Iterator<Item = PaddedRow<'a, T>> {
         // The image's columns within the rectangle, if any.
@@ -315,9 +330,11 @@ impl<'a, T: Copy> PaddedView<'a, T> {
             (self.cols, 0..0)
         };
         let image_rows = self.border..self.border + self.image.rows;
+        // Narrowed once to those columns, so that rows need no slicing each.
+        let image = self.image.sub(0..self.image.rows, columns);
         (self.top..self.top + self.rows).map(move |y| {
             if image_rows.contains(&y) {
-                let pixels = &self.image.row(y - self.border)[columns.clone()];
+                let pixels = image.row(y - self.border);
                 PaddedRow { before, pixels }
             } else {
                 PaddedRow {
@@ -841,9 +858,7 @@ fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 
     // Counts the pixels with each value. The border's zeros are counted
     // together, after the image's pixels.
-    let mut pixels = 0;
     for row in padded_input.rows() {
-        pixels += row.pixels.len();
         for &pixel in row.pixels {
             // Wraps to zero only when all 2^16 pixels of the largest tile
             // have this value; see `SortPosition`.
@@ -857,7 +872,8 @@ fn sort_in_one<C: OrdinalType, O: OrdinalType>(
         reason = "wrapping is intended, as `SortPosition` describes"
     )]
     {
-        table[0] = table[0].wrapping_add((padded_input.rows * cols - pixels) as SortPosition);
+        let zeros = padded_input.rows * cols - padded_input.image_pixels();
+        table[0] = table[0].wrapping_add(zeros as SortPosition);
     }
 
     // Turns the count of each value that may occur into the position of its
@@ -1012,14 +1028,14 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
         }
     }
     for (table, band) in zip(&mut *tables, bands) {
-        let pixels = band.rows().map(|row| row.pixels.len()).sum::<usize>();
+        let zeros = band.rows * band.cols - band.image_pixels();
         // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
         #[allow(
             clippy::cast_possible_truncation,
             reason = "wrapping is intended, as `SortPosition` describes"
         )]
         {
-            table[0] = table[0].wrapping_add((band.rows * band.cols - pixels) as SortPosition);
+            table[0] = table[0].wrapping_add(zeros as SortPosition);
         }
     }
 }
@@ -1109,6 +1125,9 @@ const MAX_TILE_SIDE: usize = 1 << u8::BITS;
 /// ordinal can tell apart.
 const MAX_TILE_PIXELS: usize = MAX_TILE_SIDE.pow(2);
 
+/// Most blocks of ordinals an input tile can fill.
+const MAX_TILE_BLOCKS: usize = MAX_TILE_PIXELS / CoordBlock::LEN;
+
 /// Buffers a worker thread reuses from block to block.
 ///
 /// All of them are arrays, so their lengths are part of the type, and they
@@ -1132,7 +1151,7 @@ struct TileScratch<O, C: OrdinalType> {
     /// coordinate.
     items: [OmnigramItem; MAX_TILE_PIXELS],
     /// The same coordinates on their own, in the blocks searches scan.
-    coords: [CoordBlock; MAX_TILE_PIXELS / CoordBlock::LEN],
+    coords: [CoordBlock; MAX_TILE_BLOCKS],
     /// The tile sort's tables, kept zero between sorts.
     sort_tables: C::SortTables,
 }
@@ -1454,19 +1473,24 @@ struct OrdinalTile<'s, O> {
 
 /// Stores cardinal pixels in ordinal order with inverse coordinates.
 #[derive(Clone, Copy)]
+///
+/// Its tables are the whole scratch arrays, of which a tile uses the first
+/// `blocks` blocks: indexed by an ordinal, which is below their length by
+/// its type, they need no bounds checks.
 struct Omnigram<'s> {
-    /// Each ordinal's pixel and coordinate, in whole blocks.
-    items: &'s [OmnigramItem],
+    /// Each ordinal's pixel and coordinate.
+    items: &'s [OmnigramItem; MAX_TILE_PIXELS],
     /// The coordinates alone, in the blocks searches scan.
-    blocks: &'s [CoordBlock],
+    coords: &'s [CoordBlock; MAX_TILE_BLOCKS],
+    /// How many blocks the tile fills, the last padded with zeros.
+    blocks: usize,
 }
 
 impl Omnigram<'_> {
     /// Splits the blocks into those below `ordinal` and those from its block on.
     #[inline]
-    const fn split_at_ordinal(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
-        self.blocks
-            .split_at((ordinal / CoordBlock::LEN_U16) as usize)
+    fn split_at_ordinal(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
+        self.coords[..self.blocks].split_at((ordinal / CoordBlock::LEN_U16) as usize)
     }
 
     /// Returns the block holding `ordinal` and the ordinal's position within it.
@@ -1474,7 +1498,7 @@ impl Omnigram<'_> {
     fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
         let index = ordinal % CoordBlock::LEN_U16;
         OrdinalInBlock {
-            block: &self.blocks[usize::from(ordinal / CoordBlock::LEN_U16)],
+            block: &self.coords[usize::from(ordinal / CoordBlock::LEN_U16)],
             block_start: ordinal - index,
             index,
         }
@@ -1549,7 +1573,7 @@ impl Omnigram<'_> {
         // Notes which pixel values occur at all, where the type finds that
         // worthwhile, including the border's zeros.
         let zero = [C::default()];
-        let has_border = padded_input.rows().any(|row| row.pixels.len() < cols);
+        let has_border = padded_input.image_pixels() < len;
         let border = has_border.then_some(&zero[..]);
         let seen = C::SeenValues::covering(padded_input.rows().map(|row| row.pixels).chain(border));
 
@@ -1557,15 +1581,18 @@ impl Omnigram<'_> {
 
         // Copies the coordinates out for the searches, which read nothing
         // else and so scan half the bytes.
-        let coords = &mut coords[..blocks];
-        for (block, items) in zip(&mut *coords, tuples.as_chunks::<{ CoordBlock::LEN }>().0) {
+        for (block, items) in zip(
+            &mut coords[..blocks],
+            tuples.as_chunks::<{ CoordBlock::LEN }>().0,
+        ) {
             block.0 = items.map(|item| item.coord);
         }
 
         OrdinalTile {
             omnigram: Omnigram {
-                items: tuples,
-                blocks: coords,
+                items,
+                coords,
+                blocks,
             },
             image: View::new(ordinal_image, cols),
         }
