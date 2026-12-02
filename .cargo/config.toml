@@ -4,7 +4,9 @@ rustflags = ["-C", "target-cpu=native"]
 # Threads, which the JavaScript bindings run the filter on, need atomics and
 # a memory the module imports and shares with its workers, up to the most a
 # 32-bit module can address, with each thread's own storage exported for
-# wasm-bindgen to set up; see `src/wasm.rs`.
+# wasm-bindgen to set up; see `src/wasm.rs`. Adding `+relaxed-simd` to the
+# target features squares coordinate differences in one instruction per eight
+# items, for engines that support relaxed SIMD.
 [target.wasm32-unknown-unknown]
 rustflags = [
     "-C", "target-feature=+atomics,+bulk-memory,+simd128",

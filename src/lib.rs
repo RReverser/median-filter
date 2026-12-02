@@ -1564,9 +1564,19 @@ fn square_pairs(diff: u8x64) -> u16x32 {
         });
         bytemuck::must_cast(sums)
     }
+    // Relaxed Wasm SIMD's dot product of signed and 7-bit bytes is
+    // `pmaddubsw` for bytes up to 127, which these are.
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        use std::arch::wasm32::{i16x8_relaxed_dot_i8x16_i7x16, v128};
+        let quarters: [v128; 4] = bytemuck::must_cast(diff);
+        let sums = quarters.map(|diff| i16x8_relaxed_dot_i8x16_i7x16(diff, diff));
+        bytemuck::must_cast(sums)
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "ssse3"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "relaxed-simd")
     )))]
     {
         let pairs: u16x32 = bytemuck::must_cast(diff);
