@@ -1439,9 +1439,23 @@ impl CoordBlock {
                 target_feature = "avx2",
                 not(target_feature = "avx512bw")
             ),
-            all(target_arch = "aarch64", target_feature = "neon")
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
+        // narrowing and a byte mask each; narrowing two vectors at once
+        // first gives one byte mask per 16 items instead of two.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (low, high) = {
+            use std::arch::wasm32::{i8x16_bitmask, i8x16_narrow_i16x8, v128};
+            let vectors: [v128; 8] = bytemuck::must_cast(flags);
+            let mask = (0..4).fold(0, |mask, pair| {
+                let bytes = i8x16_narrow_i16x8(vectors[2 * pair], vectors[2 * pair + 1]);
+                mask | u64::from(i8x16_bitmask(bytes)) << (16 * pair)
+            });
+            (mask, 0)
+        };
         // NEON has no movemask. Narrowing pairs of vectors to bytes and
         // weighting each byte by its bit, three rounds of pairwise adds sum
         // eight bytes into each of the mask's bytes; `to_bitmask` instead
