@@ -58,28 +58,135 @@ const fn count_ones(x: u64) -> u16 {
     x.count_ones() as u16
 }
 
-/// Returns the bit position of the one-based `n`th set bit in `mask`.
-// TODO: use https://crates.io/crates/has_fast_pdep to skip on AMD.
-#[inline]
-#[cfg(target_feature = "bmi2")]
-#[expect(clippy::cast_possible_truncation)]
-fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
-    unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) }.trailing_zeros() as u16
+/// How to find the position of a mask's `n`th set bit on this processor.
+///
+/// One `pdep` where the processor has a fast one. Zen 1 and 2 report BMI2,
+/// but run `pdep` in microcode for up to hundreds of cycles, so they, and
+/// targets without BMI2, take `nth_bit_pos_broadword` instead. The
+/// processor is asked once per filter, and the answer passed down by value.
+#[derive(Clone, Copy)]
+struct BitSelect {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    fast_pdep: bool,
 }
 
-/// Returns the bit position of the one-based `n`th set bit in `mask`.
-// TODO: replace with better polyfill, look at https://github.com/zwegner/zp7.
-#[inline]
-#[cfg(not(target_feature = "bmi2"))]
-fn nth_bit_pos_pdep(mask: u64, n: u16) -> u16 {
-    let mut count = n;
-    for i in 0..64 {
-        count -= ((mask >> i) & 1) as u16;
-        if count == 0 {
-            return i;
+impl BitSelect {
+    /// Asks the processor which way is faster.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "bmi2")),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "there is nothing to ask without BMI2"
+        )
+    )]
+    fn detect() -> Self {
+        Self {
+            #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+            fast_pdep: Self::has_fast_pdep(),
         }
     }
-    0
+
+    /// Whether this processor runs `pdep` in hardware rather than microcode.
+    ///
+    /// Microcode runs it on AMD's family 17h, which is Zen, Zen+ and Zen 2,
+    /// and on Hygon's family 18h, Dhyana, which licenses Zen. AMD's later
+    /// families and every other vendor's processors with BMI2 run it in
+    /// hardware.
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    fn has_fast_pdep() -> bool {
+        use std::arch::x86_64::__cpuid;
+
+        // Leaf 0 names the vendor in `ebx`, `edx` and `ecx`, in that order.
+        let leaf = __cpuid(0);
+        let vendor: [u8; 12] = bytemuck::must_cast([leaf.ebx, leaf.edx, leaf.ecx]);
+        let microcoded = match &vendor {
+            b"AuthenticAMD" => 0x17,
+            b"HygonGenuine" => 0x18,
+            _ => return true,
+        };
+
+        // Leaf 1 gives the family in `eax`: bits 8 to 11, plus bits 20 to 27
+        // when bits 8 to 11 read 0xF, as on every AMD and Hygon processor
+        // since family 0Fh.
+        let signature = __cpuid(1).eax;
+        let base = signature >> 8 & 0xF;
+        let family = if base == 0xF {
+            base + (signature >> 20 & 0xFF)
+        } else {
+            base
+        };
+        family != microcoded
+    }
+
+    /// Returns the bit position of the one-based `n`th set bit in `mask`.
+    #[inline]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "bmi2")),
+        allow(clippy::unused_self, reason = "there is only one way without BMI2")
+    )]
+    fn nth(self, mask: u64, n: u16) -> u16 {
+        debug_assert!((1..=mask.count_ones()).contains(&u32::from(n)));
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        if self.fast_pdep {
+            // SAFETY: the `cfg` above guarantees BMI2.
+            let bit = unsafe { std::arch::x86_64::_pdep_u64(1 << (n - 1), mask) };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a bit position is below 64"
+            )]
+            return bit.trailing_zeros() as u16;
+        }
+        nth_bit_pos_broadword(mask, n)
+    }
+}
+
+/// Returns the bit position of the one-based `n`th set bit in `mask`,
+/// without `pdep` or a population count instruction, and without branches.
+///
+/// Vigna's broadword select ("Broadword implementation of rank/select
+/// queries", 2008): adds up the set bits of each byte, and of each byte
+/// with those below it, in one register; finds the byte holding the bit by
+/// comparing all eight sums at once; then looks the bit up within it.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "positions are below 64")]
+const fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
+    /// One in every byte.
+    const BYTE_ONES: u64 = u64::from_ne_bytes([1; 8]);
+    /// For each byte value and each rank below 8, the position of the set
+    /// bit with that rank, counting from zero.
+    const IN_BYTE: [[u8; 8]; 256] = {
+        let mut table = [[0; 8]; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut rank = 0;
+            let mut bit: u8 = 0;
+            while bit < 8 {
+                if byte >> bit & 1 == 1 {
+                    table[byte][rank] = bit;
+                    rank += 1;
+                }
+                bit += 1;
+            }
+            byte += 1;
+        }
+        table
+    };
+
+    let rank = n as u64 - 1;
+    // Set bits per pair, nibble and byte of `mask`.
+    let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
+    let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
+    let bytes = (nibbles + (nibbles >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    // Byte `i` of this holds the set bits of bytes `0..=i`.
+    let sums = bytes.wrapping_mul(BYTE_ONES);
+    // The top bit of byte `i` is set where those number at most `rank`: the
+    // bytes wholly below the one sought.
+    let below = (((rank * BYTE_ONES) | (BYTE_ONES << 7)) - sums) & (BYTE_ONES << 7);
+    // Eight times how many there are: the sought byte's first bit.
+    let shift = ((below >> 7).wrapping_mul(BYTE_ONES) >> 53) & !7;
+    // The rank within that byte, below 8 since the byte holds the bit.
+    let in_byte = rank - ((sums << 8) >> shift & 0xFF);
+    shift as u16 + IN_BYTE[(mask >> shift & 0xFF) as usize][in_byte as usize & 7] as u16
 }
 
 /// Borrows a rectangle of a row-major image, each row of which is a slice.
@@ -1730,7 +1837,13 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     /// Searches whole blocks in the required direction, updating the cached
     /// aligned pivot and count when it finds the block containing the result.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn search_up_down(self, region: CircularRegion<'_>, rank: u16, omnigram: &Omnigram) -> u16 {
+    fn search_up_down(
+        self,
+        region: CircularRegion<'_>,
+        rank: u16,
+        omnigram: &Omnigram,
+        select: BitSelect,
+    ) -> u16 {
         let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
 
@@ -1753,7 +1866,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     // The `count_val - rank + 1`th item from the block's top,
                     // counted from its bottom instead: no bits to reverse.
                     return pivot_val - CoordBlock::LEN_U16
-                        + nth_bit_pos_pdep(cmp, cmp_count - (count_val - rank));
+                        + select.nth(cmp, cmp_count - (count_val - rank));
                 }
 
                 pivot_val -= CoordBlock::LEN_U16;
@@ -1771,7 +1884,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     *self.value = O::cast_from_u16(pivot_val);
                     *self.count = count_val;
 
-                    return pivot_val + nth_bit_pos_pdep(cmp, rank - count_val);
+                    return pivot_val + select.nth(cmp, rank - count_val);
                 }
 
                 pivot_val += CoordBlock::LEN_U16;
@@ -1875,6 +1988,7 @@ trait OrdinalType: 'static + Pod + Default + image::Primitive + Into<u16> + Sync
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        select: BitSelect,
     ) -> SolvedColumn<Self>;
 
     /// Rebuilds a column's solution and pivot state from a forwarded pixel.
@@ -1981,6 +2095,7 @@ impl OrdinalType for u8 {
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        select: BitSelect,
     ) -> SolvedColumn<Self> {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
@@ -2004,7 +2119,7 @@ impl OrdinalType for u8 {
         let OrdinalInBlock {
             block, block_start, ..
         } = omnigram.block_of(pivot.value.cast_to_u16());
-        let ordinal = block_start + nth_bit_pos_pdep(block.cmp(region), rank - pivot.count);
+        let ordinal = block_start + select.nth(block.cmp(region), rank - pivot.count);
 
         SolvedColumn { ordinal, pivot }
     }
@@ -2101,6 +2216,7 @@ impl OrdinalType for u16 {
         _omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        _select: BitSelect,
     ) -> SolvedColumn<Self> {
         // Gathers pixels from the top left circular ROI.
         let pixels = region.rows(ordinal_input).flatten();
@@ -2180,6 +2296,8 @@ struct OrdinalFilter<'a> {
     rank: u16,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
     omnigram: &'a Omnigram<'a>,
+    /// How to find a set bit by its rank on this processor.
+    select: BitSelect,
 }
 
 impl<'a> OrdinalFilter<'a> {
@@ -2274,6 +2392,7 @@ impl<'a> OrdinalFilter<'a> {
             self.omnigram,
             first_region,
             first_window,
+            self.select,
         );
 
         *first_output = self.omnigram.pixel(ordinal_output);
@@ -2295,10 +2414,12 @@ impl<'a> OrdinalFilter<'a> {
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
                 let region = self.kernel.region_at_output(Vec2([col, 0]));
-                let ordinal_output =
-                    cur_pivot
-                        .as_mut()
-                        .search_up_down(region, self.rank, self.omnigram);
+                let ordinal_output = cur_pivot.as_mut().search_up_down(
+                    region,
+                    self.rank,
+                    self.omnigram,
+                    self.select,
+                );
 
                 *cardinal_output = self.omnigram.pixel(ordinal_output);
 
@@ -2346,7 +2467,12 @@ impl<'a> OrdinalFilter<'a> {
     /// Creates scan state for the requested percentile of the kernel support.
     ///
     /// Converts the percentile into a one-based rank within the circular window.
-    fn new(kernel: &'a CircularKernel, percentile: f32, omnigram: &'a Omnigram) -> Self {
+    fn new(
+        kernel: &'a CircularKernel,
+        percentile: f32,
+        omnigram: &'a Omnigram,
+        select: BitSelect,
+    ) -> Self {
         debug_assert!((0.0..=1.0).contains(&percentile));
 
         #[expect(
@@ -2360,6 +2486,7 @@ impl<'a> OrdinalFilter<'a> {
             kernel,
             rank,
             omnigram,
+            select,
         }
     }
 
@@ -2455,7 +2582,7 @@ impl<'a> OrdinalFilter<'a> {
             let region = self.kernel.region_at_output(Vec2([col, row]));
             SolvedPixel {
                 region,
-                ordinal: pivot.search_up_down(region, self.rank, self.omnigram),
+                ordinal: pivot.search_up_down(region, self.rank, self.omnigram, self.select),
             }
         })
     }
@@ -2464,6 +2591,8 @@ impl<'a> OrdinalFilter<'a> {
 /// Applies the median filter using shared circular-kernel geometry.
 struct MedianFilter {
     kernel: CircularKernel,
+    /// How to find a set bit by its rank on this processor.
+    select: BitSelect,
 }
 
 /// Output tile and block dimensions chosen for a kernel and ordinal type.
@@ -2508,6 +2637,7 @@ impl MedianFilter {
     fn new(radius: usize) -> Self {
         Self {
             kernel: CircularKernel::new(radius),
+            select: BitSelect::detect(),
         }
     }
 
@@ -2571,7 +2701,7 @@ impl MedianFilter {
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
             let tile = Omnigram::transform(input_tile, &mut scratch.tile);
 
-            OrdinalFilter::new(&self.kernel, 0.5, &tile.omnigram).apply::<O, C>(
+            OrdinalFilter::new(&self.kernel, 0.5, &tile.omnigram, self.select).apply::<O, C>(
                 tile.image,
                 top > 0,
                 has_next_tile,
@@ -2709,4 +2839,40 @@ pub fn median_filter<O: OrdinalType>(
     }
 
     Ok(MedianFilter::new(radius as usize).apply(img))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nth_bit_pos_broadword;
+
+    /// The broadword select agrees with counting bits one at a time, for
+    /// every set bit of masks from a fixed pseudo-random sequence and of
+    /// masks with a single run of set bits.
+    #[test]
+    fn broadword_select() {
+        let reference = |mask: u64, n: u16| {
+            (0..64)
+                .filter(|&bit| mask >> bit & 1 == 1)
+                .nth(usize::from(n) - 1)
+                .unwrap()
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let random = std::iter::from_fn(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            Some(state)
+        });
+        let runs = (0..64)
+            .flat_map(|start| (1..=64 - start).map(move |len| u64::MAX >> (64 - len) << start));
+        for mask in random.take(10_000).chain(runs).chain([u64::MAX]) {
+            for n in 1..=u16::try_from(mask.count_ones()).unwrap() {
+                assert_eq!(
+                    nth_bit_pos_broadword(mask, n),
+                    reference(mask, n),
+                    "mask {mask:#x}, n {n}"
+                );
+            }
+        }
+    }
 }
