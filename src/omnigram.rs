@@ -208,7 +208,18 @@ impl CoordBlock {
             let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
             // SAFETY: only compiled where the target enables NEON.
             let mask = unsafe {
-                let weights = std::hint::black_box(vld1q_u8(weights.as_ptr()));
+                let mut weights = vld1q_u8(weights.as_ptr());
+                // Hidden from LLVM, which otherwise sees that the weighted
+                // bytes have no bits in common and splits each pairwise add
+                // into two unzips and an OR. An empty, pure `asm!` hides
+                // the value without touching memory, so the weights stay
+                // in a register across blocks, where `black_box` would
+                // store and reload them, and everything else, every block.
+                std::arch::asm!(
+                    "/* {weights:v} */",
+                    weights = inout(vreg) weights,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
                 let bytes = |pair: usize| {
                     let [first, second] = [vectors[2 * pair], vectors[2 * pair + 1]];
                     let bytes =
