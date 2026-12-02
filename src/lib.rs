@@ -980,26 +980,52 @@ impl<O: OrdinalType> Pivots<'_, O> {
         let pivot_len = self.values.len();
 
         // The circle is symmetric, so its row spans double as column spans.
-        for KernelSpan {
-            offset: col,
-            extent,
-        } in kernel.row_spans()
-        {
-            // Sliced to the pivots' exact length in a step of its own: with
-            // the length spelled out last, the checks and vector setup for
-            // the loop below are done once rather than for every span.
-            let leaving = &ordinal_input.row(*extent.start())[col..][..pivot_len];
-            let entering = &ordinal_input.row(*extent.end() + 1)[col..][..pivot_len];
+        // Sliced to the pivots' exact length so that the loops over them
+        // need no checks.
+        let mut spans = kernel.row_spans().map(|KernelSpan { offset, extent }| {
+            let leaving = &ordinal_input.row(*extent.start())[offset..][..pivot_len];
+            let entering = &ordinal_input.row(*extent.end() + 1)[offset..][..pivot_len];
+            (leaving, entering)
+        });
 
-            for (count, value, leaving, entering) in
-                izip!(&mut *self.counts, &*self.values, leaving, entering)
-            {
-                *count = count
-                    .wrapping_add_signed(i16::from(entering < value) - i16::from(leaving < value));
+        // Several spans per pass over the columns: each column's count and
+        // pivot are then loaded and stored once per group rather than once
+        // per span, which is what the loop spent its time on.
+        loop {
+            let mut group = [(&[][..], &[][..]); SPANS_PER_PASS];
+            let filled = zip(&mut group, &mut spans)
+                .map(|(slot, span)| *slot = span)
+                .count();
+            if filled < SPANS_PER_PASS {
+                for &span in &group[..filled] {
+                    self.add_spans([span]);
+                }
+                break;
             }
+            self.add_spans(group);
+        }
+    }
+
+    /// Adds to each column's count the change from `K` spans' leaving and
+    /// entering pixels.
+    #[inline]
+    fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
+        let len = self.counts.len();
+        assert!(spans.iter().all(|(leaving, entering)| leaving.len() == len && entering.len() == len));
+        for (column, (count, &value)) in zip(&mut *self.counts, &*self.values).enumerate() {
+            let change: i16 = spans
+                .iter()
+                .map(|(leaving, entering)| {
+                    i16::from(entering[column] < value) - i16::from(leaving[column] < value)
+                })
+                .sum();
+            *count = count.wrapping_add_signed(change);
         }
     }
 }
+
+/// Spans of the kernel folded into each pass over a row of counts.
+const SPANS_PER_PASS: usize = 4;
 
 impl<O: OrdinalType> PivotMut<'_, O> {
     /// Moves the pivot toward `rank` and returns the matching ordinal value.
