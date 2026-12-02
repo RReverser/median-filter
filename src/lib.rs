@@ -127,7 +127,11 @@ impl<'a, T: Copy> View<'a, T> {
         assert!(cols.start <= cols.end);
         assert!(cols.end <= self.cols);
         let start = rows.start * self.stride + cols.start;
-        let len = if rows.is_empty() { 0 } else { (rows.len() - 1) * self.stride + cols.len() };
+        let len = if rows.is_empty() {
+            0
+        } else {
+            (rows.len() - 1) * self.stride + cols.len()
+        };
         Self {
             data: &self.data[start..][..len],
             stride: self.stride,
@@ -139,6 +143,82 @@ impl<'a, T: Copy> View<'a, T> {
     /// Iterates over every run of `rows` consecutive rows, from top to bottom.
     fn row_windows(self, rows: usize) -> impl Iterator<Item = Self> {
         (rows..=self.rows).map(move |end| self.sub(end - rows..end, 0..self.cols))
+    }
+}
+
+/// A rectangle of an image surrounded by a border of zeros, as if the image
+/// had been copied into the middle of a larger zeroed one.
+///
+/// Positions are those in that larger image.
+#[derive(Clone, Copy)]
+struct PaddedView<'a, T> {
+    image: View<'a, T>,
+    /// Width of the zero border on every side.
+    border: usize,
+    top: usize,
+    left: usize,
+    rows: usize,
+    cols: usize,
+}
+
+/// A row of a `PaddedView`: `before` zeros, then pixels of the image, then
+/// zeros up to the rectangle's width.
+#[derive(Clone, Copy)]
+struct PaddedRow<'a, T> {
+    before: usize,
+    pixels: &'a [T],
+}
+
+impl<'a, T: Copy> PaddedView<'a, T> {
+    /// Views all of `image` with a border of `border` zeros.
+    const fn new(image: View<'a, T>, border: usize) -> Self {
+        Self {
+            image,
+            border,
+            top: 0,
+            left: 0,
+            rows: image.rows + 2 * border,
+            cols: image.cols + 2 * border,
+        }
+    }
+
+    /// Narrows the view to the given rows and columns.
+    fn sub(self, rows: Range<usize>, cols: Range<usize>) -> Self {
+        assert!(rows.start <= rows.end);
+        assert!(rows.end <= self.rows);
+        assert!(cols.start <= cols.end);
+        assert!(cols.end <= self.cols);
+        Self {
+            top: self.top + rows.start,
+            left: self.left + cols.start,
+            rows: rows.len(),
+            cols: cols.len(),
+            ..self
+        }
+    }
+
+    /// Iterates over the rectangle's rows from top to bottom.
+    fn rows(self) -> impl Iterator<Item = PaddedRow<'a, T>> {
+        // The image's columns within the rectangle, if any.
+        let start = max(self.left, self.border);
+        let end = min(self.left + self.cols, self.border + self.image.cols);
+        let (before, columns) = if start < end {
+            (start - self.left, start - self.border..end - self.border)
+        } else {
+            (self.cols, 0..0)
+        };
+        let image_rows = self.border..self.border + self.image.rows;
+        (self.top..self.top + self.rows).map(move |y| {
+            if image_rows.contains(&y) {
+                let pixels = &self.image.row(y - self.border)[columns.clone()];
+                PaddedRow { before, pixels }
+            } else {
+                PaddedRow {
+                    before: self.cols,
+                    pixels: &[],
+                }
+            }
+        })
     }
 }
 
@@ -203,12 +283,14 @@ impl<'a, T> ViewMut<'a, T> {
         assert!(rows > 0);
         let (all_rows, all_cols) = (self.rows, self.cols);
         let whole = Disjoint(self);
-        (0..all_rows.div_ceil(rows)).into_par_iter().map(move |band| {
-            let top = band * rows;
-            let bottom = min(top + rows, all_rows);
-            // SAFETY: within the view, and each band is taken once.
-            unsafe { whole.sub_unchecked(top..bottom, 0..all_cols) }
-        })
+        (0..all_rows.div_ceil(rows))
+            .into_par_iter()
+            .map(move |band| {
+                let top = band * rows;
+                let bottom = min(top + rows, all_rows);
+                // SAFETY: within the view, and each band is taken once.
+                unsafe { whole.sub_unchecked(top..bottom, 0..all_cols) }
+            })
     }
 
     /// Splits the view into blocks of `cols` columns from left to right, the
@@ -220,12 +302,14 @@ impl<'a, T> ViewMut<'a, T> {
         assert!(cols > 0);
         let (all_rows, all_cols) = (self.rows, self.cols);
         let whole = Disjoint(self);
-        (0..all_cols.div_ceil(cols)).into_par_iter().map(move |block| {
-            let left = block * cols;
-            let right = min(left + cols, all_cols);
-            // SAFETY: within the view, and each block is taken once.
-            unsafe { whole.sub_unchecked(0..all_rows, left..right) }
-        })
+        (0..all_cols.div_ceil(cols))
+            .into_par_iter()
+            .map(move |block| {
+                let left = block * cols;
+                let right = min(left + cols, all_cols);
+                // SAFETY: within the view, and each block is taken once.
+                unsafe { whole.sub_unchecked(0..all_rows, left..right) }
+            })
     }
 
     /// Splits the view into bands of `rows` rows from top to bottom, the
@@ -244,7 +328,9 @@ impl<'a, T> ViewMut<'a, T> {
         (0..self.rows).map(move |y| {
             // SAFETY: each row lies within the view, rows do not overlap as
             // `cols <= stride`, and each is handed out once.
-            unsafe { std::slice::from_raw_parts_mut(self.first.add(y * self.stride).as_ptr(), self.cols) }
+            unsafe {
+                std::slice::from_raw_parts_mut(self.first.add(y * self.stride).as_ptr(), self.cols)
+            }
         })
     }
 }
@@ -403,10 +489,11 @@ impl SeenValues for RangeInclusive<usize> {
     #[inline]
     fn covering<'a, C: Copy + Into<u16> + 'a>(rows: impl Iterator<Item = &'a [C]>) -> Self {
         let (lowest, highest) = rows.fold((u16::MAX, 0), |(lowest, highest), row| {
-            row.iter().fold((lowest, highest), |(lowest, highest), &pixel| {
-                let value = pixel.into();
-                (min(lowest, value), max(highest, value))
-            })
+            row.iter()
+                .fold((lowest, highest), |(lowest, highest), &pixel| {
+                    let value = pixel.into();
+                    (min(lowest, value), max(highest, value))
+                })
         });
         usize::from(lowest)..=usize::from(highest)
     }
@@ -496,13 +583,14 @@ mod conflict_sort {
         from_lanes(pixels.map(|pixel| pixel.pixel_value() as u32))
     }
 
-    /// Places the leading whole vectors of row `y`'s `pixels`, and returns
-    /// the pixels and ordinals left over.
+    /// Places the leading whole vectors of `pixels`, which start at column
+    /// `x` of row `y`, and returns the pixels and ordinals left over.
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
     pub fn place<'p, 'o, C: OrdinalType, O: OrdinalType>(
         pixels: &'p [C],
         ordinals: &'o mut [O],
+        x: usize,
         y: usize,
         positions: &mut [u32],
         items: &mut [OmnigramItem],
@@ -513,7 +601,7 @@ mod conflict_sort {
         let (pixel_chunks, pixels) = pixels.as_chunks();
         let (ordinal_chunks, ordinals) = ordinals.as_chunks_mut();
         let lanes = from_lanes(std::array::from_fn(|lane| lane as u32));
-        let mut coords = u32x16::splat((y as u32) << 24) | lanes << 16;
+        let mut coords = u32x16::splat((y as u32) << 24 | (x as u32) << 16) + (lanes << 16);
         for (chunk, ordinals) in std::iter::zip(pixel_chunks, ordinal_chunks) {
             let values = widen(chunk);
             // SAFETY: pixel values are below `PIXEL_VALUES`, checked above
@@ -531,6 +619,35 @@ mod conflict_sort {
             coords += u32x16::splat(16 << 16);
         }
         (pixels, ordinals)
+    }
+}
+
+/// Places a run of zeros of the tile's border, from column `x` of row `y`,
+/// taking the next positions from `next`.
+///
+/// Their positions and coordinates are consecutive, so this is a plain fill
+/// that vectorises.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "positions and coordinates fit their types"
+)]
+fn place_zeros<O: OrdinalType>(
+    ordinals: &mut [O],
+    x: usize,
+    y: usize,
+    next: &mut u32,
+    items: &mut [OmnigramItem],
+) {
+    let start = *next as usize;
+    *next += ordinals.len() as u32;
+    let items = &mut items[start..][..ordinals.len()];
+    for (offset, (ordinal, item)) in zip(ordinals, items).enumerate() {
+        *item = OmnigramItem {
+            pixel: 0,
+            coord: TileCoord(Vec2([x + offset, y]).to_bytes()),
+        };
+        *ordinal = O::cast_from_u16((start + offset) as u16);
     }
 }
 
@@ -904,11 +1021,11 @@ impl Omnigram<'_> {
     /// the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn transform<'s, C: OrdinalType, O: OrdinalType>(
-        cardinal_input: View<C>,
+        padded_input: PaddedView<C>,
         scratch: &'s mut TileScratch<O, C>,
     ) -> OrdinalTile<'s, O> {
-        let cols = cardinal_input.cols;
-        let len = cardinal_input.rows * cols;
+        let cols = padded_input.cols;
+        let len = padded_input.rows * cols;
         debug_assert!(len <= usize::from(u16::MAX) + 1);
 
         let TileScratch {
@@ -935,11 +1052,26 @@ impl Omnigram<'_> {
 
         // Notes which pixel values occur at all, where the type finds that
         // worthwhile, then counts the pixels with each value.
-        let seen = C::SeenValues::covering(cardinal_input.rows());
-        for pixels in cardinal_input.rows() {
-            for &pixel in pixels {
+        // The border's zeros are counted together, after the image's pixels.
+        let border_zeros = len
+            - padded_input
+                .rows()
+                .map(|row| row.pixels.len())
+                .sum::<usize>();
+        let zero = [C::default()];
+        let border = (border_zeros > 0).then_some(&zero[..]);
+        let seen = C::SeenValues::covering(padded_input.rows().map(|row| row.pixels).chain(border));
+        for row in padded_input.rows() {
+            for &pixel in row.pixels {
                 positions[pixel.pixel_value()] += 1;
             }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a tile has at most 2^16 pixels"
+        )]
+        {
+            positions[0] += border_zeros as u32;
         }
 
         // Turns the count of each value that may occur into the position of
@@ -949,10 +1081,17 @@ impl Omnigram<'_> {
             position += std::mem::replace(entry, position);
         }
 
-        // Places the items, writing the ordinal image along the way.
-        for (y, (pixels, ordinals)) in
-            zip(cardinal_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
+        // Places the items, writing the ordinal image along the way. Each
+        // row's zeros before and after the image are placed around its
+        // pixels, keeping equal pixels in raster order.
+        for (y, (row, ordinals)) in
+            zip(padded_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
         {
+            let (zeros_before, rest) = ordinals.split_at_mut(row.before);
+            let (ordinals, zeros_after) = rest.split_at_mut(row.pixels.len());
+            place_zeros(zeros_before, 0, y, &mut positions[0], tuples);
+            let after_pixels = row.before + row.pixels.len();
+
             // Whole vectors of the row first, where the target has the
             // instructions for it; the loop below places what is left.
             #[cfg(all(
@@ -961,9 +1100,23 @@ impl Omnigram<'_> {
                 target_feature = "avx512cd",
                 target_feature = "avx512vpopcntdq"
             ))]
-            let (pixels, ordinals) =
-                conflict_sort::place(pixels, ordinals, y, positions.as_mut(), tuples);
-            for (x, (&pixel, ordinal)) in zip(cols - pixels.len().., zip(pixels, ordinals)) {
+            let (pixels, ordinals) = conflict_sort::place(
+                row.pixels,
+                ordinals,
+                row.before,
+                y,
+                positions.as_mut(),
+                tuples,
+            );
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512cd",
+                target_feature = "avx512vpopcntdq"
+            )))]
+            let pixels = row.pixels;
+            for (x, (&pixel, ordinal)) in zip(after_pixels - pixels.len().., zip(pixels, ordinals))
+            {
                 let next = &mut positions[pixel.pixel_value()];
                 let position = *next;
                 *next += 1;
@@ -977,6 +1130,8 @@ impl Omnigram<'_> {
                     *ordinal = O::cast_from_u16(position as u16);
                 }
             }
+
+            place_zeros(zeros_after, after_pixels, y, &mut positions[0], tuples);
         }
 
         // Leaves the table zeroed for the next tile.
@@ -1148,7 +1303,11 @@ impl<O: OrdinalType> Pivots<'_, O> {
     #[inline]
     fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
         let len = self.counts.len();
-        assert!(spans.iter().all(|(leaving, entering)| leaving.len() == len && entering.len() == len));
+        assert!(
+            spans
+                .iter()
+                .all(|(leaving, entering)| leaving.len() == len && entering.len() == len)
+        );
 
         let (counts, _) = self.counts.as_chunks_mut::<COUNT_LANES>();
         let (values, _) = self.values.as_chunks::<COUNT_LANES>();
@@ -1159,7 +1318,8 @@ impl<O: OrdinalType> Pivots<'_, O> {
             (leaving, entering)
         });
         for (vector, (count, value)) in zip(counts, values).enumerate() {
-            let spans = vector_spans.map(|(leaving, entering)| (&leaving[vector], &entering[vector]));
+            let spans =
+                vector_spans.map(|(leaving, entering)| (&leaving[vector], &entering[vector]));
             add_span_lanes::<u16x32, O, COUNT_LANES, K>(count, value, spans);
         }
 
@@ -1192,7 +1352,10 @@ impl<O: OrdinalType> Pivots<'_, O> {
         };
         let values = self.values[start..].first_chunk().unwrap();
         let spans = spans.map(|(leaving, entering)| -> (&[O; N], &[O; N]) {
-            (leaving[start..].first_chunk().unwrap(), entering[start..].first_chunk().unwrap())
+            (
+                leaving[start..].first_chunk().unwrap(),
+                entering[start..].first_chunk().unwrap(),
+            )
         });
         add_span_lanes::<V, O, N, K>(counts, values, spans);
         start + N
@@ -1201,7 +1364,6 @@ impl<O: OrdinalType> Pivots<'_, O> {
 
 /// Columns updated together by `add_span_lanes`.
 const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
-
 
 /// Vectors of `N` counts, for `add_span_lanes`.
 trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self> {
@@ -1254,9 +1416,11 @@ fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
 
     // A true comparison is all ones, or -1, so subtracting an entering pixel's
     // comparison adds it to the count and adding a leaving one removes it.
-    let updated = spans.iter().fold(V::new(*count), |count, (leaving, entering)| {
-        count - lanes(entering).simd_lt(value) + lanes(leaving).simd_lt(value)
-    });
+    let updated = spans
+        .iter()
+        .fold(V::new(*count), |count, (leaving, entering)| {
+            count - lanes(entering).simd_lt(value) + lanes(leaving).simd_lt(value)
+        });
     *count = updated.to_array();
 }
 
@@ -2008,7 +2172,7 @@ impl MedianFilter {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn process_block<O: OrdinalType, C: OrdinalType>(
         &self,
-        input_block: View<C>,
+        input_block: PaddedView<C>,
         tile_side: usize,
         output_rows: ViewMut<C>,
         scratch: &mut BlockScratch<O, C>,
@@ -2021,7 +2185,8 @@ impl MedianFilter {
         // from those solutions instead of from scratch.
         let written_rows = tile_side - 1;
         let block_rows = output_rows.rows;
-        for (top, output_tile) in zip((0..).step_by(written_rows), output_rows.bands(written_rows)) {
+        for (top, output_tile) in zip((0..).step_by(written_rows), output_rows.bands(written_rows))
+        {
             let has_next_tile = top + written_rows < block_rows;
             let solved_rows = output_tile.rows + usize::from(has_next_tile);
 
@@ -2045,7 +2210,11 @@ impl MedianFilter {
     /// tiles side by side. Both levels run in parallel, and every block
     /// writes straight into its part of the output.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn apply_array_impl<O: OrdinalType, C: OrdinalType>(&self, input: View<C>, output: &mut [C]) {
+    fn apply_array_impl<O: OrdinalType, C: OrdinalType>(
+        &self,
+        input: PaddedView<C>,
+        output: &mut [C],
+    ) {
         let diameter = self.kernel.diameter();
         let cols = input.cols - diameter;
         debug_assert_eq!(output.len(), (input.rows - diameter) * cols);
@@ -2067,8 +2236,10 @@ impl MedianFilter {
                         let left = block * tile_side;
                         // Every output region reads the same region of the
                         // padded input, extended by the kernel diameter.
-                        let input_block = input
-                            .sub(top..top + rows + diameter, left..left + output_block.cols + diameter);
+                        let input_block = input.sub(
+                            top..top + rows + diameter,
+                            left..left + output_block.cols + diameter,
+                        );
                         self.process_block::<O, C>(input_block, tile_side, output_block, scratch);
                     },
                 );
@@ -2077,7 +2248,7 @@ impl MedianFilter {
 
     /// Chooses the compact or exact ordinal representation for the image radius.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
-    fn apply_array<C: OrdinalType>(&self, input: View<C>, output: &mut [C]) {
+    fn apply_array<C: OrdinalType>(&self, input: PaddedView<C>, output: &mut [C]) {
         if self.kernel.radius <= C::MAXIMUM_QUANTIZED_RADIUS {
             self.apply_array_impl::<u8, _>(input, output);
         } else {
@@ -2085,9 +2256,10 @@ impl MedianFilter {
         }
     }
 
-    /// Pads an image, applies the filter, and returns an image of the original size.
+    /// Applies the filter and returns an image of the original size.
     ///
-    /// Uses a zero-filled border and the 0.5 percentile to select the median.
+    /// Treats the image as surrounded by zeros, without copying it into a
+    /// padded one, and uses the 0.5 percentile to select the median.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     fn apply<O: OrdinalType>(
         &self,
@@ -2103,17 +2275,7 @@ impl MedianFilter {
             return out;
         }
 
-        // Copy the image into the center of a zero-padded input array.
-        let input_cols = w + self.kernel.diameter();
-        let mut input_padded = bytemuck::zeroed_vec((h + self.kernel.diameter()) * input_cols);
-        for (src, dst) in zip(
-            img.chunks_exact(w),
-            input_padded.chunks_exact_mut(input_cols).skip(radius),
-        ) {
-            dst[radius..radius + w].copy_from_slice(src);
-        }
-
-        self.apply_array(View::new(&input_padded, input_cols), &mut out);
+        self.apply_array(PaddedView::new(View::new(img, w), radius), &mut out);
 
         out
     }
@@ -2131,7 +2293,11 @@ impl MedianFilter {
 pub const MAX_RADIUS: u32 = {
     let tiles = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
     let window_test = i8::MAX as u32 - 1;
-    if tiles < window_test { tiles } else { window_test }
+    if tiles < window_test {
+        tiles
+    } else {
+        window_test
+    }
 };
 
 /// The error for a radius above [`MAX_RADIUS`].
