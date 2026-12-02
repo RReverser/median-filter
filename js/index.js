@@ -1,15 +1,20 @@
 // A median filter for `ImageData`, run on a Web Worker. The page must be
 // cross-origin isolated, as the filter's threads share memory.
-import { relaxedSimd } from 'wasm-feature-detect';
+import * as detect from 'wasm-feature-detect';
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-await new Promise((resolve, reject) => {
-  worker.addEventListener('message', resolve, { once: true });
+const ready = await new Promise((resolve, reject) => {
+  worker.addEventListener('message', ({ data }) => resolve(data), { once: true });
   worker.addEventListener('error', reject, { once: true });
   // Detected here rather than in the worker, which can't use the page's
   // import map to find `wasm-feature-detect`.
-  relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), reject);
+  detect.relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), reject);
 });
+
+/** The largest radius `medianFilter` accepts. */
+export const { maxRadius } = ready;
+/** Whether the build in use has relaxed SIMD, which this engine supports. */
+export const { relaxed: relaxedSimd } = ready;
 
 const pending = new Map();
 let nextId = 0;

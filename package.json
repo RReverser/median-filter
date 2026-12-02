@@ -5,12 +5,14 @@
   "exports": "./js/index.js",
   "scripts": {
     "build": "js/build.sh",
+    "demo": "serve --config demo/serve.json",
     "test": "cargo run --release --example wasm_cases -- target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases --no-relaxed-simd"
   },
   "dependencies": {
     "wasm-feature-detect": "^1.10.1"
   },
   "devDependencies": {
-    "playwright": "1.63.0"
+    "playwright": "1.63.0",
+    "serve": "^14.2.8"
   }
 }

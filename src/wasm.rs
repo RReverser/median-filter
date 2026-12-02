@@ -7,7 +7,7 @@
 //! need cross-origin isolation. `js/build.sh` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
-use crate::median_filter;
+use crate::{MAX_RADIUS, median_filter};
 use image::GrayImage;
 use js_sys::Uint8ClampedArray;
 use rayon::prelude::*;
@@ -16,6 +16,17 @@ use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::ImageData;
 
 pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// The largest radius `medianFilter` accepts.
+#[wasm_bindgen(js_name = maxRadius)]
+#[must_use]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "`wasm_bindgen` can't export a `const fn`"
+)]
+pub fn max_radius() -> u32 {
+    MAX_RADIUS
+}
 
 /// Applies a circular-window median filter of `radius` to the red, green and
 /// blue of `image`, each on its own with zeros beyond the edges, and keeps

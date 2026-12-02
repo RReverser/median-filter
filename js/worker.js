@@ -22,4 +22,4 @@ self.onmessage = ({ data: { id, image, radius } }) => {
     self.postMessage({ id, error });
   }
 };
-self.postMessage('ready');
+self.postMessage({ maxRadius: filter.maxRadius(), relaxed });
