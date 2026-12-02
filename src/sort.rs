@@ -108,12 +108,8 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
     }
 
     // Turns the count of each value that may occur into the position of its
-    // first item. Sums modulo the entry's range: every position they give is
-    // below 2^16 and so exact, even after a count that wrapped to zero.
-    let mut position: SortPosition = 0;
-    for entry in &mut table[seen.clone()] {
-        position = position.wrapping_add(std::mem::replace(entry, position));
-    }
+    // first item.
+    counts_to_positions(&mut table[seen.clone()]);
 
     // Places the items, writing the ordinal image along the way.
     for (y, (row, ordinals)) in
@@ -124,6 +120,60 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 
     // Leaves the table zeroed for the next tile.
     bytemuck::fill_zeroes(&mut table[seen.clone()]);
+}
+
+/// Replaces each count in `entries` with the sum of those before it.
+///
+/// Sums modulo the entry's range: every position they give is below 2^16
+/// and so exact, even after a count that wrapped to zero.
+///
+/// Sixteen entries at a time in a vector, as two halves of eight: adding
+/// each half shifted up by one, two and four lanes gives each entry the sum
+/// of itself and those before it in its half, and adding the first half's
+/// last sum to the second half extends that to the sixteen. Shifts that stay
+/// within halves are single instructions for 128-bit vectors and for each
+/// 128-bit lane of AVX2's, where shifting across halves goes through memory
+/// without AVX2. In explicit vectors with constant shuffles: LLVM turns the
+/// same shifts written over arrays into scalar loads and inserts, or, for
+/// sums done in 64-bit words, into scalar multiplies.
+#[inline]
+fn counts_to_positions(entries: &mut [SortPosition]) {
+    use wide::u16x16;
+
+    /// Lanes of each half.
+    const HALF: u16 = 8;
+
+    /// Shuffles each lane from `lane(index)`, or zeros it where that is
+    /// `None`.
+    #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "lane indices")]
+    fn shuffle(sums: u16x16, lane: impl Fn(u16) -> Option<u16>) -> u16x16 {
+        let lanes = std::array::from_fn(|index| lane(index as u16).unwrap_or(u16::MAX));
+        sums.shuffle_zeroing(u16x16::new(lanes))
+    }
+
+    /// Each half shifted up by `S` lanes, zeros shifted in.
+    #[inline]
+    fn shifted_up<const S: u16>(sums: u16x16) -> u16x16 {
+        shuffle(sums, |lane| (lane % HALF >= S).then(|| lane - S))
+    }
+
+    let (rows, rest) = entries.as_chunks_mut::<16>();
+    // The position of the row's first entry, in every lane.
+    let mut position = u16x16::ZERO;
+    for row in rows {
+        let counts = u16x16::new(*row);
+        let mut sums = counts + shifted_up::<1>(counts);
+        sums += shifted_up::<2>(sums);
+        sums += shifted_up::<4>(sums);
+        sums += shuffle(sums, |lane| (lane >= HALF).then_some(HALF - 1));
+        *row = (position + sums - counts).to_array();
+        position += shuffle(sums, |_| Some(2 * HALF - 1));
+    }
+    let mut position = position.to_array()[0];
+    for entry in rest {
+        position = position.wrapping_add(std::mem::replace(entry, position));
+    }
 }
 
 /// Sorts a tile as `sort_in_one` does, its rows split into `K` bands with a
