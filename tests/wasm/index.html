@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Median filter: JavaScript bindings</title>
+<script type="module">
+  // Checks every case in `?cases=` against its native result through the
+  // public wrapper, and times the photo cases; see `run.cjs`.
+  try {
+    const cases = new URLSearchParams(location.search).get('cases');
+    const { medianFilter } = await import('/js/index.js');
+    const bytes = async (path) => new Uint8ClampedArray(await (await fetch(path)).arrayBuffer());
+    const results = [];
+    for (const c of await (await fetch(`${cases}/manifest.json`)).json()) {
+      const input = new ImageData(await bytes(`${cases}/${c.name}.in`), c.width, c.height);
+      const expected = await bytes(`${cases}/${c.name}.out`);
+      const output = await medianFilter(input, c.radius);
+      const ok = output.data.length === expected.length && output.data.every((v, i) => v === expected[i]);
+      let ms = null;
+      if (c.name.startsWith('photo')) {
+        const times = [];
+        for (let i = 0; i < 3; i++) {
+          const start = performance.now();
+          await medianFilter(input, c.radius);
+          times.push(performance.now() - start);
+        }
+        ms = Math.min(...times);
+      }
+      results.push({ name: c.name, ok, ms });
+    }
+    window.results = { isolated: crossOriginIsolated, threads: navigator.hardwareConcurrency, results };
+  } catch (error) {
+    window.results = { error: String(error?.stack ?? error) };
+  }
+</script>
