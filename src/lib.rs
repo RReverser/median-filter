@@ -618,6 +618,67 @@ mod conflict_sort {
             *ordinals = to_lanes(position).map(|position| O::cast_from_u16(position as u16));
             coords += u32x16::splat(16 << 16);
         }
+        #[cfg(target_feature = "avx512vl")]
+        let (pixels, ordinals) = {
+            let placed = pixel_chunks.len() * 16;
+            place_half(pixels, ordinals, x + placed, y, positions, items)
+        };
+        (pixels, ordinals)
+    }
+
+    /// Places eight more of `pixels` with 256-bit vectors, if there are that
+    /// many, and returns the pixels and ordinals left over.
+    ///
+    /// As `place`, for the end of a row too short for another whole vector.
+    #[cfg(target_feature = "avx512vl")]
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn place_half<'p, 'o, C: OrdinalType, O: OrdinalType>(
+        pixels: &'p [C],
+        ordinals: &'o mut [O],
+        x: usize,
+        y: usize,
+        positions: &mut [u32],
+        items: &mut [u32],
+    ) -> (&'p [C], &'o mut [O]) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_add_epi32, _mm256_conflict_epi32, _mm256_i32gather_epi32,
+            _mm256_i32scatter_epi32, _mm256_or_si256, _mm256_popcnt_epi32, _mm256_set1_epi32,
+        };
+        let Some((chunk, pixels)) = pixels.split_first_chunk::<8>() else {
+            return (pixels, ordinals);
+        };
+        let (ordinal_chunk, ordinals) = ordinals.split_first_chunk_mut::<8>().unwrap();
+        debug_assert!(
+            chunk
+                .iter()
+                .all(|pixel| pixel.pixel_value() < positions.len())
+        );
+        let lanes: [u32; 8] =
+            std::array::from_fn(|lane| ((y as u32) << 24) | ((x + lane) as u32) << 16);
+        let values: [u32; 8] = chunk.map(|pixel| pixel.pixel_value() as u32);
+        let (coords, values): (__m256i, __m256i) =
+            (bytemuck::must_cast(lanes), bytemuck::must_cast(values));
+        // SAFETY: as in `place`: the values index the table of positions,
+        // the positions the items, and the instructions are enabled.
+        let position: [u32; 8] = unsafe {
+            let position = _mm256_add_epi32(
+                _mm256_i32gather_epi32::<4>(positions.as_ptr().cast(), values),
+                _mm256_popcnt_epi32(_mm256_conflict_epi32(values)),
+            );
+            _mm256_i32scatter_epi32::<4>(
+                items.as_mut_ptr().cast(),
+                position,
+                _mm256_or_si256(values, coords),
+            );
+            _mm256_i32scatter_epi32::<4>(
+                positions.as_mut_ptr().cast(),
+                values,
+                _mm256_add_epi32(position, _mm256_set1_epi32(1)),
+            );
+            bytemuck::must_cast(position)
+        };
+        *ordinal_chunk = position.map(|position| O::cast_from_u16(position as u16));
         (pixels, ordinals)
     }
 }
