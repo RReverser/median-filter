@@ -763,7 +763,10 @@ mod conflict_sort {
         );
         let lanes: [u32; 8] =
             std::array::from_fn(|lane| ((y as u32) << 24) | ((x + lane) as u32) << 16);
-        let values: [u32; 8] = chunk.map(|pixel| pixel.pixel_value() as u32);
+        // Indexed rather than `chunk.map(...)`: LLVM moves an eight-element
+        // array by value through a general register and widens it a lane at
+        // a time, where indexing gives one zero-extending load.
+        let values: [u32; 8] = std::array::from_fn(|lane| chunk[lane].pixel_value() as u32);
         let (coords, values): (__m256i, __m256i) =
             (bytemuck::must_cast(lanes), bytemuck::must_cast(values));
         // SAFETY: as in `place`: the values index the table of positions,
@@ -785,7 +788,8 @@ mod conflict_sort {
             );
             bytemuck::must_cast(position)
         };
-        *ordinal_chunk = position.map(|position| O::cast_from_u16(position as u16));
+        // Indexed for the same reason, to narrow the positions in one step.
+        *ordinal_chunk = std::array::from_fn(|lane| O::cast_from_u16(position[lane] as u16));
         (pixels, ordinals)
     }
 }
@@ -1825,7 +1829,10 @@ fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
     value: &[O; N],
     spans: [(&[O; N], &[O; N]); K],
 ) {
-    let lanes = |pixels: &[O; N]| V::new(pixels.map(Into::into));
+    // Indexed rather than `pixels.map(...)`: LLVM moves a short array by
+    // value through a general register and widens it a lane at a time,
+    // where indexing gives one zero-extending load.
+    let lanes = |pixels: &[O; N]| V::new(std::array::from_fn(|lane| pixels[lane].into()));
     let value = lanes(value);
 
     // A true comparison is all ones, or -1, so subtracting an entering pixel's
