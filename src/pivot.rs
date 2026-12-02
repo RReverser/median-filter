@@ -397,7 +397,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
 
         debug_assert!(pivot_val.is_multiple_of(CoordBlock::LEN_U16));
 
-        let (lo, hi) = omnigram.split_at_ordinal(pivot_val);
+        let (lo, hi) = omnigram.search_blocks(pivot_val);
 
         if count_val >= rank {
             for chunk in lo.iter().rev() {

@@ -355,6 +355,20 @@ impl Omnigram<'_> {
         self.coords[..self.blocks].split_at((ordinal / CoordBlock::LEN_U16) as usize)
     }
 
+    /// Splits the whole block array into the blocks below `ordinal` and
+    /// those from its block on, for a search for a window's ranked item.
+    ///
+    /// Unlike `split_at_ordinal`, the upper part runs past the tile's
+    /// blocks, which needs no bounds checks, as an ordinal's block is below
+    /// the array's length by its type. A search never reaches past the
+    /// tile's blocks: it stops at the block holding its item, and every
+    /// item of a window is among the tile's.
+    #[inline]
+    pub fn search_blocks(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
+        self.coords
+            .split_at(usize::from(ordinal / CoordBlock::LEN_U16))
+    }
+
     /// Returns the block holding `ordinal` and the ordinal's position within it.
     #[inline]
     pub fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
