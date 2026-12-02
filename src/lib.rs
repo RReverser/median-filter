@@ -697,11 +697,12 @@ fn place_zeros<O: OrdinalType>(
     ordinals: &mut [O],
     x: usize,
     y: usize,
-    next: &mut u32,
+    next: &mut SortPosition,
     items: &mut [OmnigramItem],
 ) {
     let start = *next as usize;
-    *next += ordinals.len() as u32;
+    // As for single pixels, the entry may wrap to zero past the last zero.
+    *next = next.wrapping_add(ordinals.len() as SortPosition);
     let items = &mut items[start..][..ordinals.len()];
     for (offset, (ordinal, item)) in zip(ordinals, items).enumerate() {
         *item = OmnigramItem {
@@ -746,7 +747,44 @@ struct TileScratch<O, C: OrdinalType> {
     coords: [CoordBlock; MAX_TILE_PIXELS / CoordBlock::LEN],
     /// For each pixel value, first how many pixels of the tile being sorted
     /// have it, then the next free position for it. Kept zero between sorts.
-    sort_positions: C::PerValue<u32>,
+    sort_positions: C::PerValue<SortPosition>,
+}
+
+/// An entry of the tile sort's table: a count of pixels, then a position.
+///
+/// A tile has at most 2^16 pixels, so all its positions fit 16 bits. A count
+/// or a position just past the last can reach 2^16 and wrap to zero, but
+/// sums of counts are still exact positions modulo 2^16, and a position
+/// past a value's last pixel is never used. Half the size of `u32`, the
+/// table for 16-bit pixels takes 128 KiB rather than 256.
+///
+/// AVX-512 updates the table with 32-bit gathers and scatters, which have no
+/// 16-bit forms: a 32-bit store would overwrite the next entry.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd",
+    target_feature = "avx512vpopcntdq"
+)))]
+type SortPosition = u16;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd",
+    target_feature = "avx512vpopcntdq"
+))]
+type SortPosition = u32;
+
+/// Returns a position of the tile sort, which is below 2^16.
+#[inline]
+#[allow(
+    trivial_numeric_casts,
+    clippy::unnecessary_cast,
+    clippy::cast_possible_truncation,
+    reason = "`SortPosition` is `u16` or `u32` depending on the target"
+)]
+const fn sort_position_u16(position: SortPosition) -> u16 {
+    position as u16
 }
 
 /// A pair of numbers along the two image axes, as `[x, y]`.
@@ -1124,22 +1162,28 @@ impl Omnigram<'_> {
         let seen = C::SeenValues::covering(padded_input.rows().map(|row| row.pixels).chain(border));
         for row in padded_input.rows() {
             for &pixel in row.pixels {
-                positions[pixel.pixel_value()] += 1;
+                // Wraps to zero only when all 2^16 pixels of the largest
+                // tile have this value; see `SortPosition`.
+                let count = &mut positions[pixel.pixel_value()];
+                *count = count.wrapping_add(1);
             }
         }
-        #[expect(
+        // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
+        #[allow(
             clippy::cast_possible_truncation,
-            reason = "a tile has at most 2^16 pixels"
+            reason = "wrapping is intended, as `SortPosition` describes"
         )]
         {
-            positions[0] += border_zeros as u32;
+            positions[0] = positions[0].wrapping_add(border_zeros as SortPosition);
         }
 
         // Turns the count of each value that may occur into the position of
         // its first item.
-        let mut position = 0;
+        // Sums modulo the entry's range: every position they give is below
+        // 2^16 and so exact, even after a count that wrapped to zero.
+        let mut position: SortPosition = 0;
         for entry in &mut positions[seen.clone()] {
-            position += std::mem::replace(entry, position);
+            position = position.wrapping_add(std::mem::replace(entry, position));
         }
 
         // Places the items, writing the ordinal image along the way. Each
@@ -1180,16 +1224,15 @@ impl Omnigram<'_> {
             {
                 let next = &mut positions[pixel.pixel_value()];
                 let position = *next;
-                *next += 1;
+                // Past this value's last pixel the entry may wrap to zero,
+                // but it is not read again before the table is cleared.
+                *next = next.wrapping_add(1);
 
                 let coord = TileCoord(Vec2([x, y]).to_bytes());
                 #[expect(clippy::cast_possible_truncation)]
                 let pixel = pixel.pixel_value() as u16;
                 tuples[position as usize] = OmnigramItem { pixel, coord };
-                #[expect(clippy::cast_possible_truncation)]
-                {
-                    *ordinal = O::cast_from_u16(position as u16);
-                }
+                *ordinal = O::cast_from_u16(sort_position_u16(position));
             }
 
             place_zeros(zeros_after, after_pixels, y, &mut positions[0], tuples);
