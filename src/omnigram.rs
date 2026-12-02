@@ -2,7 +2,7 @@ use std::any::type_name;
 use std::iter::zip;
 
 use bytemuck::{Pod, Zeroable};
-use wide::{i16x32, u8x64, u16x32};
+use wide::u16x32;
 
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::ordinal::OrdinalType;
@@ -44,7 +44,8 @@ impl CoordBlock {
     }
 
     /// The coordinates as bytes, `x` then `y` for each item.
-    const fn bytes(&self) -> [u8x64; 2] {
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    const fn bytes(&self) -> [wide::u8x64; 2] {
         bytemuck::must_cast(self.0)
     }
 
@@ -52,32 +53,88 @@ impl CoordBlock {
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
     #[inline]
+    pub fn cmp(&self, region: CircularRegion<'_>) -> u64 {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let flags = self.inside_neon(region);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let flags = self.inside(region);
+        Self::bitmask(flags)
+    }
+
+    /// Per-item lane masks of the items inside the window.
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         reason = "the threshold fits 15 bits"
     )]
-    pub fn cmp(&self, region: CircularRegion<'_>) -> u64 {
-        let center = u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
+    fn inside(&self, region: CircularRegion<'_>) -> [u16x32; 2] {
+        let center = wide::u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
         // Compared as signed, as `threshold + 1 > distance`: one instruction,
         // where an unsigned `distance <= threshold` takes two without
         // AVX-512. Both fit 15 bits: a squared distance of clamped
         // differences is at most `2 * i8::MAX²`, and the threshold is below
         // `i8::MAX²` (see `MAX_RADIUS`).
-        let above = i16x32::splat(region.kernel.threshold as i16 + 1);
+        let above = wide::i16x32::splat(region.kernel.threshold as i16 + 1);
         // Clamping the difference keeps it a valid signed byte for the
         // multiply, and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
-        let limit = u8x64::splat(i8::MAX.cast_unsigned());
-        let inside = |coords: u8x64| -> u16x32 {
+        let limit = wide::u8x64::splat(i8::MAX.cast_unsigned());
+        let inside = |coords: wide::u8x64| -> u16x32 {
             let diff = abs_diff_bytes(coords, center).min(limit);
-            let distance: i16x32 = bytemuck::must_cast(square_pairs(diff));
+            let distance: wide::i16x32 = bytemuck::must_cast(square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
         };
         // Two calls rather than `array::map`, which AArch64 builds leave out
         // of line, calling the closure through a loop per half.
         let [first, second] = self.bytes();
-        Self::bitmask([inside(first), inside(second)])
+        [inside(first), inside(second)]
+    }
+
+    /// The largest coordinate difference whose square, twice, fits 16 bits.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const NEON_MAX_DIFF: usize = (u16::MAX as usize / 2).isqrt();
+
+    /// Per-item lane masks of the items inside the window, for NEON.
+    ///
+    /// NEON loads the coordinates apart, as `x`s and `y`s, so each item's
+    /// squared distance is a widening multiply and a multiply-accumulate into
+    /// one lane, rather than adjacent bytes squared and then added in pairs.
+    /// It compares unsigned 16-bit lanes directly, so the squares need
+    /// neither the clamp nor the signed compare of the portable path. The
+    /// sum fits 16 bits because NEON tiles keep every difference within
+    /// `NEON_MAX_DIFF`.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the threshold fits 15 bits"
+    )]
+    fn inside_neon(&self, region: CircularRegion<'_>) -> [u16x32; 2] {
+        use std::arch::aarch64::{
+            uint16x8_t, vabdq_u8, vcleq_u16, vdupq_n_u8, vdupq_n_u16, vget_low_u8, vld2q_u8,
+            vmlal_high_u8, vmlal_u8, vmull_high_u8, vmull_u8,
+        };
+        let bytes: &[u8; 2 * Self::LEN] = bytemuck::must_cast_ref(&self.0);
+        let [x, y] = region.center.0.0;
+        let mut flags = [[0; 8]; 8].map(bytemuck::must_cast::<[u16; 8], uint16x8_t>);
+        // SAFETY: only compiled where the target enables NEON, and each load
+        // reads 32 of the block's bytes.
+        unsafe {
+            let (x, y) = (vdupq_n_u8(x), vdupq_n_u8(y));
+            let threshold = vdupq_n_u16(region.kernel.threshold as u16);
+            for (sixteen, flags) in flags.chunks_exact_mut(2).enumerate() {
+                let coords = vld2q_u8(bytes.as_ptr().add(32 * sixteen));
+                let (dx, dy) = (vabdq_u8(coords.0, x), vabdq_u8(coords.1, y));
+                let (low_x, low_y) = (vget_low_u8(dx), vget_low_u8(dy));
+                let low = vmlal_u8(vmull_u8(low_x, low_x), low_y, low_y);
+                let high = vmlal_high_u8(vmull_high_u8(dx, dx), dy, dy);
+                flags[0] = vcleq_u16(low, threshold);
+                flags[1] = vcleq_u16(high, threshold);
+            }
+        }
+        bytemuck::must_cast(flags)
     }
 
     /// Returns the position of the item located at `target`, if any.
@@ -151,7 +208,7 @@ impl CoordBlock {
             let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
             // SAFETY: only compiled where the target enables NEON.
             let mask = unsafe {
-                let weights = vld1q_u8(weights.as_ptr());
+                let weights = std::hint::black_box(vld1q_u8(weights.as_ptr()));
                 let bytes = |pair: usize| {
                     let [first, second] = [vectors[2 * pair], vectors[2 * pair + 1]];
                     let bytes =
@@ -169,30 +226,17 @@ impl CoordBlock {
 }
 
 /// Returns each byte's distance from the same byte of `other`.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline]
-fn abs_diff_bytes(bytes: u8x64, other: u8x64) -> u8x64 {
-    // NEON has an absolute difference, which LLVM doesn't form from the two
-    // saturating subtractions below.
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        use std::arch::aarch64::{uint8x16_t, vabdq_u8};
-        let (bytes, other): ([uint8x16_t; 4], [uint8x16_t; 4]) =
-            (bytemuck::must_cast(bytes), bytemuck::must_cast(other));
-        // SAFETY: only compiled where the target enables NEON.
-        let diffs: [uint8x16_t; 4] =
-            std::array::from_fn(|i| unsafe { vabdq_u8(bytes[i], other[i]) });
-        bytemuck::must_cast(diffs)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-    {
-        bytes.saturating_sub(other) | other.saturating_sub(bytes)
-    }
+fn abs_diff_bytes(bytes: wide::u8x64, other: wide::u8x64) -> wide::u8x64 {
+    bytes.saturating_sub(other) | other.saturating_sub(bytes)
 }
 
 /// Squares each byte of `diff` and adds the two of each item into its 16-bit
 /// lane. Every byte must be at most `i8::MAX`, so that the sum fits.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline]
-fn square_pairs(diff: u8x64) -> u16x32 {
+fn square_pairs(diff: wide::u8x64) -> u16x32 {
     // `pmaddubsw` multiplies unsigned by signed bytes and adds adjacent
     // products, which is exactly this for bytes that are valid either way.
     // It has to be called by name: LLVM only forms it from plain code that
@@ -231,20 +275,6 @@ fn square_pairs(diff: u8x64) -> u16x32 {
         });
         bytemuck::must_cast(sums)
     }
-    // NEON squares bytes into 16-bit lanes with a widening multiply, which
-    // LLVM doesn't form from the plain code below, and adds each item's two
-    // squares with one pairwise add.
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        use std::arch::aarch64::{uint8x16_t, vget_low_u8, vmull_high_u8, vmull_u8, vpaddq_u16};
-        let quarters: [uint8x16_t; 4] = bytemuck::must_cast(diff);
-        // SAFETY: only compiled where the target enables NEON.
-        let sums = quarters.map(|diff| unsafe {
-            let low = vget_low_u8(diff);
-            vpaddq_u16(vmull_u8(low, low), vmull_high_u8(diff, diff))
-        });
-        bytemuck::must_cast(sums)
-    }
     // Relaxed Wasm SIMD's dot product of signed and 7-bit bytes is
     // `pmaddubsw` for bytes up to 127, which these are.
     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
@@ -256,7 +286,6 @@ fn square_pairs(diff: u8x64) -> u16x32 {
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "ssse3"),
-        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "relaxed-simd")
     )))]
     {

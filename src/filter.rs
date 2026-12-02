@@ -88,6 +88,15 @@ impl MedianFilter {
         let balanced = Self::TILE_SIDE_SCALE as f64 * (self.kernel.radius as f64).powf(2.0 / 3.0);
         let side = max(balanced.round() as usize, C::MIN_TILE_SIDE);
         let side = min(side, O::MAX_INPUT_SIDE - self.kernel.diameter());
+        // NEON adds squared coordinate differences in 16 bits without
+        // saturating, so no difference may exceed `NEON_MAX_DIFF`. Window
+        // centers lie a radius into the input tile, so a difference is at
+        // most the side plus the radius, less one.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let side = min(
+            side,
+            crate::omnigram::CoordBlock::NEON_MAX_DIFF + 1 - self.kernel.radius,
+        );
         let tile_side = side - side % Self::TILE_SIDE_ALIGNMENT;
 
         // Blocks are stacks of tiles rather than entire columns. (The finer
