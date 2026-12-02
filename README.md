@@ -1,0 +1,116 @@
+# median-filter
+
+A fast circular-window median filter for 8- and 16-bit grayscale images, in
+Rust, with SIMD on x86-64, AArch64 and WebAssembly and threads everywhere,
+the web included.
+
+A median filter replaces each pixel with the median of the pixels around it.
+It smooths an image while keeping edges sharp, is unaffected by monotonic
+changes such as gamma, and ignores outliers such as specks of noise. Most
+fast median filters use a square window, which leaves streaky cross-hatched
+artifacts; a circular one doesn't, but has been much slower to compute.
+
+This crate implements Ben Weiss's
+[Fast Isotropic Median Filtering](https://doi.org/10.1145/3721238.3730763)
+(SIGGRAPH 2025), which makes circular windows fast at every radius and bit
+depth. It started as a port of the simpler of the two filters in the
+paper's [reference implementation](https://github.com/google/fast-isotropic-median-filter)
+in C++, and is tested against the faster one, pixel for pixel.
+
+Many thanks to Ben Weiss, the paper's author, for helping me out and
+answering my questions about the paper and implementation details.
+
+## Usage
+
+```rust
+use median_filter::median_filter;
+
+let image = image::open("photo.png")?.to_luma8(); // or `to_luma16`
+let filtered = median_filter(&image, 25)?;
+filtered.save("filtered.png")?;
+```
+
+`median_filter` takes an [`image`](https://crates.io/crates/image)
+`ImageBuffer` of `Luma<u8>` or `Luma<u16>` pixels and a radius up to
+`MAX_RADIUS` (124), treats the image as surrounded by zeros, and returns an
+image of the same size. It runs on Rayon's thread pool.
+
+Build with `-C target-cpu=native` (as `.cargo/config.toml` does) or another
+target CPU to use its SIMD instructions; the only check at run time is for
+processors with slow `pdep`.
+
+### JavaScript
+
+The `wasm32` build exports `medianFilter(imageData, radius)` for
+`ImageData`, through `js/index.js`, which runs it on a Web Worker with a
+thread pool. It filters red, green and blue separately and keeps alpha.
+Threads share memory, so the page must be cross-origin isolated: serve it
+with `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`.
+
+`npm run build` builds the module twice, with fixed-width SIMD and with
+relaxed SIMD, and `js/index.js` loads whichever the engine supports. It needs
+nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target, and the
+`wasm-bindgen` CLI at the version in `Cargo.lock`. Then `npm run demo` serves
+the demo locally, and `npm test` checks the module in Chromium.
+
+## Performance
+
+<!-- BENCHMARKS -->
+
+## What's different from the reference implementation
+
+The algorithm is the paper's: tiles of the image are sorted into an
+"ordinal" space where every value is unique, each window's histogram is
+then a bitmask over a sorted list of coordinates, and the median is tracked
+from pixel to pixel by counting how many of those coordinates fall inside
+the window. Most of the speed-ups are in how that work is laid out:
+
+- **Tile size from a cost model.** Output tiles are squares with a side of
+  about 8·r^(2/3), the optimum of a count of the work involved (pixels
+  sorted, tiles, blocks searched) rather than of timings on one machine.
+- **One counting sort per tile.** A tile's pixels are sorted with a
+  single counting pass over a per-value table, restricted to the values the
+  tile contains, which writes ordinals as it goes. The reference sorts
+  (value, coordinate) tuples with a radix sort.
+- **Smaller sort tables.** A tile has at most 2^16 pixels, so the table's
+  positions fit 16 bits with wrapping arithmetic. Without AVX-512, whose
+  gathers and scatters want 32-bit entries, that halves the table for 16-bit
+  pixels to 128 KiB.
+- **8-bit tiles sorted in bands.** Runs of equal pixels make each table
+  update wait on the previous one; sorting four bands of rows with their
+  own tables overlaps those waits.
+- **16-bit ordinals for 16-bit pixels at every radius.**
+- **No padded copy of the image.** The image is read in place, with the
+  zeros around it described rather than stored, and every tile writes
+  straight into its part of the output, so neither the input nor unaligned
+  blocks are copied.
+- **Wider count updates.** Counts are updated with the widest vectors
+  available, several window spans per pass, with shorter vectors for the
+  remainder instead of padding.
+- **Cheaper bit tricks.** The nth set bit of a mask is found with `pdep`
+  where it is fast, and otherwise with Vigna's branch-free broadword select
+  instead of a loop. Window membership is a single signed compare, as both
+  sides fit 15 bits.
+- **One portable code base.** Most hot loops are written for the
+  autovectorizer or with [`wide`](https://crates.io/crates/wide), with
+  explicit intrinsics only where the compiler can't find the right
+  instruction: AVX-512, AVX2, SSSE3, NEON and WebAssembly SIMD for squaring
+  and testing coordinates.
+- **Threads over bands and blocks.** The output is split into bands of
+  rows and each band into blocks of tiles, both in parallel with Rayon, each
+  with scratch memory reused from tile to tile.
+
+## Testing
+
+`cargo test --release` builds the C++ reference from the `tests/cpp`
+submodule and checks that both give the same output, with property tests on
+random 8- and 16-bit images at radii up to 100 and with regression cases.
+The reference's NEON code needs clang rather than GCC on AArch64 (set
+`CC=clang CXX=clang++`). `cargo bench` runs the benchmarks.
+
+## License
+
+Copyright 2025–2026 Ingvar Stepanyan, and 2025 Google LLC, for the reference
+implementation this is derived from. Licensed under the
+[Apache License, Version 2.0](LICENSE).
