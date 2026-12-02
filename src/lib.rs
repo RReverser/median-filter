@@ -1008,18 +1008,47 @@ impl<O: OrdinalType> Pivots<'_, O> {
 
     /// Adds to each column's count the change from `K` spans' leaving and
     /// entering pixels.
+    ///
+    /// Written with full-width vectors because LLVM's default tuning for
+    /// Intel AVX-512 CPUs keeps autovectorised loops at 256 bits, which halves
+    /// the columns each comparison covers; the scalar loop finishes the
+    /// remaining columns.
     #[inline]
     fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
+        const LANES: usize = size_of::<u16x32>() / size_of::<u16>();
+
         let len = self.counts.len();
         assert!(spans.iter().all(|(leaving, entering)| leaving.len() == len && entering.len() == len));
-        for (column, (count, &value)) in zip(&mut *self.counts, &*self.values).enumerate() {
+        let lanes = |pixels: &[O; LANES]| u16x32::new(pixels.map(Into::into));
+
+        let (counts, _) = self.counts.as_chunks_mut::<LANES>();
+        let (values, _) = self.values.as_chunks::<LANES>();
+        let vectors = counts.len();
+        let vector_spans = spans.map(|(leaving, entering)| {
+            let (leaving, entering) = (leaving.as_chunks().0, entering.as_chunks().0);
+            assert!(leaving.len() == vectors && entering.len() == vectors);
+            (leaving, entering)
+        });
+        for (vector, (count, value)) in zip(counts, values).enumerate() {
+            let value = lanes(value);
+            // A true comparison is all ones, or -1, so leaving pixels below the
+            // pivot are added and entering ones subtracted.
+            let updated = vector_spans.iter().fold(u16x32::new(*count), |count, (leaving, entering)| {
+                count - lanes(&entering[vector]).simd_lt(value) + lanes(&leaving[vector]).simd_lt(value)
+            });
+            *count = updated.to_array();
+        }
+
+        let vector_len = vectors * LANES;
+        for column in vector_len..len {
+            let value = self.values[column];
             let change: i16 = spans
                 .iter()
                 .map(|(leaving, entering)| {
                     i16::from(entering[column] < value) - i16::from(leaving[column] < value)
                 })
                 .sum();
-            *count = count.wrapping_add_signed(change);
+            self.counts[column] = self.counts[column].wrapping_add_signed(change);
         }
     }
 }
