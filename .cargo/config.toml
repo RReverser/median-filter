@@ -1,2 +1,18 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# Threads, which the JavaScript bindings run the filter on, need atomics and
+# a memory the module imports and shares with its workers, up to the most a
+# 32-bit module can address, with each thread's own storage exported for
+# wasm-bindgen to set up; see `src/wasm.rs`.
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "target-feature=+atomics,+bulk-memory,+simd128",
+    "-C", "link-arg=--shared-memory",
+    "-C", "link-arg=--import-memory",
+    "-C", "link-arg=--max-memory=4294967296",
+    "-C", "link-arg=--export=__wasm_init_tls",
+    "-C", "link-arg=--export=__tls_size",
+    "-C", "link-arg=--export=__tls_align",
+    "-C", "link-arg=--export=__tls_base",
+]
