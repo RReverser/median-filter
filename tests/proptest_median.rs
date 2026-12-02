@@ -50,7 +50,9 @@ fn init() {
 // Forwarded solution with a 64-aligned ordinal used to over-count a whole block.
 #[test]
 fn regression_aligned_forwarded_pivot_u16() {
-    let rows: Vec<&str> = include_str!("aligned_pivot_74x97_r33.txt").lines().collect();
+    let rows: Vec<&str> = include_str!("aligned_pivot_74x97_r33.txt")
+        .lines()
+        .collect();
     let (width, height) = (rows[0].len() as u32, rows.len() as u32);
     let pixels = rows
         .iter()
