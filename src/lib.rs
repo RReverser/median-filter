@@ -51,7 +51,7 @@ use std::iter::{once, zip};
 use std::marker::PhantomData;
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
 use std::ptr::NonNull;
-use wide::{u8x64, u16x8, u16x16, u16x32};
+use wide::{i16x32, u8x64, u16x8, u16x16, u16x32};
 
 #[expect(clippy::cast_possible_truncation)]
 const fn count_ones(x: u64) -> u16 {
@@ -1312,17 +1312,27 @@ impl CoordBlock {
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
     #[inline]
-    #[expect(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "the threshold fits 15 bits"
+    )]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
         let center = u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
-        let threshold = u16x32::splat(region.kernel.threshold as u16);
+        // Compared as signed, as `threshold + 1 > distance`: one instruction,
+        // where an unsigned `distance <= threshold` takes two without
+        // AVX-512. Both fit 15 bits: a squared distance of clamped
+        // differences is at most `2 * i8::MAX²`, and the threshold is below
+        // `i8::MAX²` (see `MAX_RADIUS`).
+        let above = i16x32::splat(region.kernel.threshold as i16 + 1);
         // Clamping the difference keeps it a valid signed byte for the
         // multiply, and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
         let limit = u8x64::splat(i8::MAX.cast_unsigned());
         Self::bitmask(self.bytes().map(|coords| {
             let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
-            square_pairs(diff).simd_le(threshold)
+            let distance: i16x32 = bytemuck::must_cast(square_pairs(diff));
+            bytemuck::must_cast(above.simd_gt(distance))
         }))
     }
 
