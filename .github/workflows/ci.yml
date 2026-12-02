@@ -52,7 +52,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.cpu }}
-      - run: cargo clippy --release --all-targets
+      # An explicit target keeps `RUSTFLAGS` off build scripts, which run
+      # here and would crash on a runner without the level's instructions.
+      - run: cargo clippy --release --all-targets --target x86_64-unknown-linux-gnu
 
   test:
     # Tests compare against the C++ reference, built from the submodules,
