@@ -83,7 +83,7 @@ mod sort;
 mod tile;
 mod view;
 
-/// Largest radius [`median_filter`] accepts.
+/// Largest radius [`median_filter`] and [`percentile_filter`] accept.
 ///
 /// An input tile must still fit, beside the window's diameter, the narrowest
 /// output tile, and windows this large always use 16-bit ordinals. The window
@@ -102,35 +102,66 @@ pub const MAX_RADIUS: u32 = {
     }
 };
 
-/// The error for a radius above [`MAX_RADIUS`].
+/// Why a filter's arguments were rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RadiusTooLarge;
+pub enum FilterError {
+    /// The radius is above [`MAX_RADIUS`].
+    RadiusTooLarge,
+    /// The percentile is outside `0.0..=1.0`, or NaN.
+    InvalidPercentile,
+}
 
-impl fmt::Display for RadiusTooLarge {
+impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "median filter radius is above {MAX_RADIUS}")
+        match self {
+            Self::RadiusTooLarge => write!(f, "filter radius is above {MAX_RADIUS}"),
+            Self::InvalidPercentile => write!(f, "filter percentile is outside 0 to 1"),
+        }
     }
 }
 
-impl Error for RadiusTooLarge {}
+impl Error for FilterError {}
 
 /// Applies a circular-window median filter with zero padding at image edges.
+///
+/// The same as [`percentile_filter`] at the 0.5 percentile.
+///
+/// # Errors
+///
+/// Returns [`FilterError::RadiusTooLarge`] if `radius` is above
+/// [`MAX_RADIUS`].
+pub fn median_filter<O: OrdinalType>(
+    img: &ImageBuffer<Luma<O>, Vec<O>>,
+    radius: u32,
+) -> Result<ImageBuffer<Luma<O>, Vec<O>>, FilterError> {
+    percentile_filter(img, radius, 0.5)
+}
+
+/// Replaces each pixel with the value at `percentile` among those in the
+/// circle of `radius` around it, with zero padding at image edges: 0.0 for
+/// the smallest, 0.5 for the median and 1.0 for the largest.
 ///
 /// A `radius` of zero returns an unchanged copy of the input image.
 ///
 /// # Errors
 ///
-/// Returns [`RadiusTooLarge`] if `radius` is above [`MAX_RADIUS`].
-pub fn median_filter<O: OrdinalType>(
+/// Returns [`FilterError::RadiusTooLarge`] if `radius` is above
+/// [`MAX_RADIUS`], and [`FilterError::InvalidPercentile`] if `percentile` is
+/// outside `0.0..=1.0` or NaN.
+pub fn percentile_filter<O: OrdinalType>(
     img: &ImageBuffer<Luma<O>, Vec<O>>,
     radius: u32,
-) -> Result<ImageBuffer<Luma<O>, Vec<O>>, RadiusTooLarge> {
+    percentile: f32,
+) -> Result<ImageBuffer<Luma<O>, Vec<O>>, FilterError> {
     if radius > MAX_RADIUS {
-        return Err(RadiusTooLarge);
+        return Err(FilterError::RadiusTooLarge);
+    }
+    if !(0.0..=1.0).contains(&percentile) {
+        return Err(FilterError::InvalidPercentile);
     }
     if radius == 0 {
         return Ok(img.clone());
     }
 
-    Ok(MedianFilter::new(radius as usize).apply(img))
+    Ok(MedianFilter::new(radius as usize, percentile).apply(img))
 }

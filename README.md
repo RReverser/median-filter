@@ -35,6 +35,9 @@ filtered.save("filtered.png")?;
 `MAX_RADIUS` (124), treats the image as surrounded by zeros, and returns an
 image of the same size. It runs on Rayon's thread pool.
 
+`percentile_filter` takes a percentile too, and selects that value of each
+window instead of the median: 0.0 for the smallest, 1.0 for the largest.
+
 Build with `-C target-cpu=native` (as `.cargo/config.toml` does) or another
 target CPU to use its SIMD instructions; the only check at run time is for
 processors with slow `pdep`.

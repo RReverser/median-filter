@@ -35,10 +35,12 @@ static std::mutex& EnsureThreadPool() {
 // src: pointer to source pixels (row-major), src_step: stride (pixels) per row
 // dst: pointer to destination buffer (row-major), dst_step: stride per row
 // W, H: width and height of the (unpadded) image
-// radius: radius of the square window
+// radius: radius of the circular window
+// percentile: which of each window's values to select, from 0 to 1
 template <typename T>
 void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
-                   uint32_t src_step, uint32_t dst_step, uint32_t radius) {
+                   uint32_t src_step, uint32_t dst_step, uint32_t radius,
+                   float percentile) {
   using namespace fast_isotropic_median_filter;
 
   const int w = static_cast<int>(W);
@@ -75,9 +77,10 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
   // call concurrently. Serialize all calls; the pool still uses every core.
   std::lock_guard<std::mutex> lock(EnsureThreadPool());
 
-  // Run the median filter. Use 0.5 percentile => median.
+  // Run the filter at the requested percentile.
   FastIsotropicMedianFilterOptions options;
   options.radius = radius;
+  options.percentile = percentile;
   absl::Status status = FastIsotropicMedianFilter(
       input_padded.ReadView(), options,
       WriteViewPlanar<T>(dst, w, h, 1, dst_step,
@@ -93,13 +96,15 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
 extern "C" {
 void median_filter_cpp_u8(const uint8_t* src, uint8_t* dst, uint32_t W,
                           uint32_t H, uint32_t src_step, uint32_t dst_step,
-                          uint32_t radius) {
-  median_filter<uint8_t>(src, dst, W, H, src_step, dst_step, radius);
+                          uint32_t radius, float percentile) {
+  median_filter<uint8_t>(src, dst, W, H, src_step, dst_step, radius,
+                          percentile);
 }
 
 void median_filter_cpp_u16(const uint16_t* src, uint16_t* dst, uint32_t W,
                            uint32_t H, uint32_t src_step, uint32_t dst_step,
-                           uint32_t radius) {
-  median_filter<uint16_t>(src, dst, W, H, src_step, dst_step, radius);
+                           uint32_t radius, float percentile) {
+  median_filter<uint16_t>(src, dst, W, H, src_step, dst_step, radius,
+                          percentile);
 }
 }  // extern "C"

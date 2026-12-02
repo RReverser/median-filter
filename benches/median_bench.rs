@@ -24,11 +24,11 @@ fn bench_median(c: &mut Criterion) {
         });
 
         group.bench_with_input(BenchmarkId::new("cpp_u16", r), r, move |b, &r| {
-            b.iter(move || ffi::median_filter_u16(img_u16, r));
+            b.iter(move || ffi::percentile_filter_u16(img_u16, r, 0.5));
         });
 
         group.bench_with_input(BenchmarkId::new("cpp", r), r, move |b, &r| {
-            b.iter(move || ffi::median_filter_u8(img_u8, r));
+            b.iter(move || ffi::percentile_filter_u8(img_u8, r, 0.5));
         });
 
         group.bench_with_input(BenchmarkId::new("rust_u16", r), r, move |b, &r| {

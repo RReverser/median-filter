@@ -17,6 +17,9 @@ use crate::view::{PaddedView, View, ViewMut};
 /// Applies the median filter using shared circular-kernel geometry.
 pub struct MedianFilter {
     kernel: CircularKernel,
+    /// Which of each window's values to select, from 0 for the smallest to 1
+    /// for the largest.
+    percentile: f32,
     /// How to find a set bit by its rank on this processor.
     select: BitSelect,
 }
@@ -59,10 +62,11 @@ impl MedianFilter {
     /// as the largest input tile has pixels.
     const TARGET_OUTPUT_PIXELS_PER_BLOCK: usize = MAX_TILE_PIXELS;
 
-    /// Creates a filter configured for `radius`.
-    pub fn new(radius: usize) -> Self {
+    /// Creates a filter configured for `radius` and `percentile`.
+    pub fn new(radius: usize, percentile: f32) -> Self {
         Self {
             kernel: CircularKernel::new(radius),
+            percentile,
             select: BitSelect::detect(),
         }
     }
@@ -127,13 +131,14 @@ impl MedianFilter {
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
             let tile = Omnigram::transform(input_tile, &mut scratch.tile);
 
-            OrdinalFilter::new(&self.kernel, 0.5, &tile.omnigram, self.select).apply::<O, C>(
-                tile.image,
-                top > 0,
-                has_next_tile,
-                output_tile,
-                &mut scratch.filter,
-            );
+            OrdinalFilter::new(&self.kernel, self.percentile, &tile.omnigram, self.select)
+                .apply::<O, C>(
+                    tile.image,
+                    top > 0,
+                    has_next_tile,
+                    output_tile,
+                    &mut scratch.filter,
+                );
         }
     }
 
@@ -192,7 +197,7 @@ impl MedianFilter {
     /// Applies the filter and returns an image of the original size.
     ///
     /// Treats the image as surrounded by zeros, without copying it into a
-    /// padded one, and uses the 0.5 percentile to select the median.
+    /// padded one, and selects the value at the filter's percentile.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn apply<O: OrdinalType>(
         &self,

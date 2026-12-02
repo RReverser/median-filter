@@ -10,6 +10,7 @@ unsafe extern "C" {
         src_step: u32,
         dst_step: u32,
         radius: u32,
+        percentile: f32,
     );
 
     fn median_filter_cpp_u16(
@@ -20,11 +21,12 @@ unsafe extern "C" {
         src_step: u32,
         dst_step: u32,
         radius: u32,
+        percentile: f32,
     );
 }
 
 #[must_use]
-pub fn median_filter_u8(img: &GrayImage, radius: u32) -> GrayImage {
+pub fn percentile_filter_u8(img: &GrayImage, radius: u32, percentile: f32) -> GrayImage {
     let mut out = img.buffer_like();
     unsafe {
         median_filter_cpp_u8(
@@ -35,15 +37,17 @@ pub fn median_filter_u8(img: &GrayImage, radius: u32) -> GrayImage {
             img.width(),
             out.width(),
             radius,
+            percentile,
         );
     }
     out
 }
 
 #[must_use]
-pub fn median_filter_u16(
+pub fn percentile_filter_u16(
     img: &ImageBuffer<Luma<u16>, Vec<u16>>,
     radius: u32,
+    percentile: f32,
 ) -> ImageBuffer<Luma<u16>, Vec<u16>> {
     let mut out = img.buffer_like();
     unsafe {
@@ -55,6 +59,7 @@ pub fn median_filter_u16(
             img.width(),
             out.width(),
             radius,
+            percentile,
         );
     }
     out

@@ -4,7 +4,7 @@ use image::ImageBuffer;
 use image::Luma;
 use image::Primitive;
 use median_filter::ffi;
-use median_filter::median_filter;
+use median_filter::{FilterError, median_filter, percentile_filter};
 use proptest::prelude::*;
 use proptest::property_test;
 use std::fmt;
@@ -59,7 +59,7 @@ fn regression_aligned_forwarded_pivot_u16() {
         .flat_map(|row| row.bytes().map(|b| u16::from(b - b'0')))
         .collect();
     let img = PrintableImg(ImageBuffer::<Luma<u16>, _>::from_vec(width, height, pixels).unwrap());
-    let cpp = ffi::median_filter_u16(&img.0, 33);
+    let cpp = ffi::percentile_filter_u16(&img.0, 33, 0.5);
     let rust = median_filter(&img.0, 33).unwrap();
     assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
@@ -72,9 +72,34 @@ fn regression_aligned_forwarded_pivot_u16() {
 fn regression_forwarded_ties_in_full_tile() {
     let img = image::open("examples/rincon.png").unwrap().to_luma8();
     let img = image::imageops::crop_imm(&img, 700, 700, 160, 160).to_image();
-    let cpp = ffi::median_filter_u8(&img, 96);
+    let cpp = ffi::percentile_filter_u8(&img, 96, 0.5);
     let rust = median_filter(&img, 96).unwrap();
     assert!(rust == cpp);
+}
+
+// Percentiles other than the median through whole tiles of a photo, which
+// the small random images below don't reach.
+#[test]
+fn photo_percentiles() {
+    let img = image::open("examples/rincon.png").unwrap();
+    let u8_img = image::imageops::crop_imm(&img.to_luma8(), 600, 900, 400, 300).to_image();
+    let u16_img = image::imageops::crop_imm(&img.to_luma16(), 600, 900, 400, 300).to_image();
+    for radius in [3, 20, 60] {
+        for percentile in [0.0, 0.1, 0.25, 0.9, 1.0] {
+            let cpp = ffi::percentile_filter_u8(&u8_img, radius, percentile);
+            let rust = percentile_filter(&u8_img, radius, percentile).unwrap();
+            assert!(rust == cpp, "u8, radius {radius}, percentile {percentile}");
+            let cpp = ffi::percentile_filter_u16(&u16_img, radius, percentile);
+            let rust = percentile_filter(&u16_img, radius, percentile).unwrap();
+            assert!(rust == cpp, "u16, radius {radius}, percentile {percentile}");
+        }
+    }
+}
+
+/// Percentiles across the whole range, with its ends and the median
+/// included as often as the rest.
+fn percentile() -> impl Strategy<Value = f32> {
+    prop_oneof![Just(0.0), Just(0.5), Just(1.0), 0.0f32..=1.0]
 }
 
 // Note: Rust is a port of `fast_isotropic_median_filter_simple.cc`, but the
@@ -85,9 +110,10 @@ fn regression_forwarded_ties_in_full_tile() {
 fn test_u8(
     #[strategy = random_img(100)] img: PrintableImg<u8>,
     #[strategy = 1u32..=100] radius: u32,
+    #[strategy = percentile()] percentile: f32,
 ) {
-    let cpp = ffi::median_filter_u8(&img.0, radius);
-    let rust = median_filter(&img.0, radius).unwrap();
+    let cpp = ffi::percentile_filter_u8(&img.0, radius, percentile);
+    let rust = percentile_filter(&img.0, radius, percentile).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -95,9 +121,10 @@ fn test_u8(
 fn test_u16(
     #[strategy = random_img(100)] img: PrintableImg<u16>,
     #[strategy = 1u32..=100] radius: u32,
+    #[strategy = percentile()] percentile: f32,
 ) {
-    let cpp = ffi::median_filter_u16(&img.0, radius);
-    let rust = median_filter(&img.0, radius).unwrap();
+    let cpp = ffi::percentile_filter_u16(&img.0, radius, percentile);
+    let rust = percentile_filter(&img.0, radius, percentile).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -107,6 +134,20 @@ fn rejects_radius_above_maximum() {
     assert!(median_filter(&img, median_filter::MAX_RADIUS).is_ok());
     assert_eq!(
         median_filter(&img, median_filter::MAX_RADIUS + 1).err(),
-        Some(median_filter::RadiusTooLarge)
+        Some(FilterError::RadiusTooLarge)
     );
+}
+
+#[test]
+fn rejects_percentile_outside_unit_range() {
+    let img = ImageBuffer::<Luma<u8>, _>::new(4, 4);
+    for percentile in [0.0, 1.0] {
+        assert!(percentile_filter(&img, 1, percentile).is_ok());
+    }
+    for percentile in [-0.01, 1.01, f32::NAN] {
+        assert_eq!(
+            percentile_filter(&img, 1, percentile).err(),
+            Some(FilterError::InvalidPercentile)
+        );
+    }
 }
