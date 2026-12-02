@@ -1384,11 +1384,15 @@ impl CoordBlock {
         // multiply, and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
         let limit = u8x64::splat(i8::MAX.cast_unsigned());
-        Self::bitmask(self.bytes().map(|coords| {
+        let inside = |coords: u8x64| -> u16x32 {
             let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
             let distance: i16x32 = bytemuck::must_cast(square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
-        }))
+        };
+        // Two calls rather than `array::map`, which AArch64 builds leave out
+        // of line, calling the closure through a loop per half.
+        let [first, second] = self.bytes();
+        Self::bitmask([inside(first), inside(second)])
     }
 
     /// Returns the position of the item located at `target`, if any.
