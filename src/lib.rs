@@ -49,7 +49,7 @@ use std::error::Error;
 use std::fmt::{self, Debug};
 use std::iter::{once, zip};
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
-use wide::{u8x64, u16x32};
+use wide::{u8x64, u16x8, u16x16, u16x32};
 
 #[expect(clippy::cast_possible_truncation)]
 const fn count_ones(x: u64) -> u16 {
@@ -621,7 +621,7 @@ impl CoordBlock {
             use std::arch::x86_64::{
                 _mm256_movemask_epi8, _mm256_packs_epi16, _mm256_permute4x64_epi64,
             };
-            let [first, second]: [wide::u16x16; 2] = bytemuck::must_cast(flags);
+            let [first, second]: [u16x16; 2] = bytemuck::must_cast(flags);
             // SAFETY: only compiled where the target enables AVX2.
             let bits = unsafe {
                 let bytes = _mm256_packs_epi16(first.into(), second.into());
@@ -663,7 +663,7 @@ fn square_pairs(diff: u8x64) -> u16x32 {
     {
         let halves: [wide::u8x32; 2] = bytemuck::must_cast(diff);
         // SAFETY: only compiled where the target enables AVX2.
-        let sums = halves.map(|diff| -> wide::u16x16 {
+        let sums = halves.map(|diff| -> u16x16 {
             unsafe { std::arch::x86_64::_mm256_maddubs_epi16(diff.into(), diff.into()) }.into()
         });
         bytemuck::must_cast(sums)
@@ -676,7 +676,7 @@ fn square_pairs(diff: u8x64) -> u16x32 {
     {
         let quarters: [wide::u8x16; 4] = bytemuck::must_cast(diff);
         // SAFETY: only compiled where the target enables SSSE3.
-        let sums = quarters.map(|diff| -> wide::u16x8 {
+        let sums = quarters.map(|diff| -> u16x8 {
             unsafe { std::arch::x86_64::_mm_maddubs_epi16(diff.into(), diff.into()) }.into()
         });
         bytemuck::must_cast(sums)
@@ -1009,20 +1009,17 @@ impl<O: OrdinalType> Pivots<'_, O> {
     /// Adds to each column's count the change from `K` spans' leaving and
     /// entering pixels.
     ///
-    /// Written with full-width vectors because LLVM's default tuning for
-    /// Intel AVX-512 CPUs keeps autovectorised loops at 256 bits, which halves
-    /// the columns each comparison covers; the scalar loop finishes the
-    /// remaining columns.
+    /// Columns after the last whole vector are taken 16 and then 8 at a time
+    /// in shorter vectors before a scalar loop finishes the rest: the scalar
+    /// loop over up to `COUNT_LANES - 1` columns cost as much as all the
+    /// vectors before it.
     #[inline]
     fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
-        const LANES: usize = size_of::<u16x32>() / size_of::<u16>();
-
         let len = self.counts.len();
         assert!(spans.iter().all(|(leaving, entering)| leaving.len() == len && entering.len() == len));
-        let lanes = |pixels: &[O; LANES]| u16x32::new(pixels.map(Into::into));
 
-        let (counts, _) = self.counts.as_chunks_mut::<LANES>();
-        let (values, _) = self.values.as_chunks::<LANES>();
+        let (counts, _) = self.counts.as_chunks_mut::<COUNT_LANES>();
+        let (values, _) = self.values.as_chunks::<COUNT_LANES>();
         let vectors = counts.len();
         let vector_spans = spans.map(|(leaving, entering)| {
             let (leaving, entering) = (leaving.as_chunks().0, entering.as_chunks().0);
@@ -1030,17 +1027,14 @@ impl<O: OrdinalType> Pivots<'_, O> {
             (leaving, entering)
         });
         for (vector, (count, value)) in zip(counts, values).enumerate() {
-            let value = lanes(value);
-            // A true comparison is all ones, or -1, so leaving pixels below the
-            // pivot are added and entering ones subtracted.
-            let updated = vector_spans.iter().fold(u16x32::new(*count), |count, (leaving, entering)| {
-                count - lanes(&entering[vector]).simd_lt(value) + lanes(&leaving[vector]).simd_lt(value)
-            });
-            *count = updated.to_array();
+            let spans = vector_spans.map(|(leaving, entering)| (&leaving[vector], &entering[vector]));
+            add_span_lanes::<u16x32, O, COUNT_LANES, K>(count, value, spans);
         }
 
-        let vector_len = vectors * LANES;
-        for column in vector_len..len {
+        let start = vectors * COUNT_LANES;
+        let start = self.add_short_spans::<u16x16, 16, K>(spans, start);
+        let start = self.add_short_spans::<u16x8, 8, K>(spans, start);
+        for column in start..len {
             let value = self.values[column];
             let change: i16 = spans
                 .iter()
@@ -1051,6 +1045,87 @@ impl<O: OrdinalType> Pivots<'_, O> {
             self.counts[column] = self.counts[column].wrapping_add_signed(change);
         }
     }
+
+    /// Like `add_spans` for the `N` columns from `start` in one vector `V`,
+    /// if there are that many; returns the column after those updated.
+    #[expect(clippy::inline_always, reason = "keeps the spans' slices in registers")]
+    #[inline(always)]
+    fn add_short_spans<V: CountVector<N>, const N: usize, const K: usize>(
+        &mut self,
+        spans: [(&[O], &[O]); K],
+        start: usize,
+    ) -> usize {
+        let Some(counts) = self.counts[start..].first_chunk_mut::<N>() else {
+            return start;
+        };
+        let values = self.values[start..].first_chunk().unwrap();
+        let spans = spans.map(|(leaving, entering)| -> (&[O; N], &[O; N]) {
+            (leaving[start..].first_chunk().unwrap(), entering[start..].first_chunk().unwrap())
+        });
+        add_span_lanes::<V, O, N, K>(counts, values, spans);
+        start + N
+    }
+}
+
+/// Columns updated together by `add_span_lanes`.
+const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
+
+
+/// Vectors of `N` counts, for `add_span_lanes`.
+trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self> {
+    fn new(lanes: [u16; N]) -> Self;
+    fn to_array(self) -> [u16; N];
+    /// All ones in each lane where `self` is less than `rhs`, zero elsewhere.
+    fn simd_lt(self, rhs: Self) -> Self;
+}
+
+macro_rules! count_vector {
+    ($($vector:ident: $lanes:literal),*) => {$(
+        impl CountVector<$lanes> for wide::$vector {
+            #[inline]
+            fn new(lanes: [u16; $lanes]) -> Self {
+                Self::new(lanes)
+            }
+            #[inline]
+            fn to_array(self) -> [u16; $lanes] {
+                self.to_array()
+            }
+            #[inline]
+            fn simd_lt(self, rhs: Self) -> Self {
+                self.simd_lt(rhs)
+            }
+        }
+    )*};
+}
+count_vector!(u16x32: 32, u16x16: 16, u16x8: 8);
+
+/// Adds to a vector of columns' counts the change from `K` spans' leaving and
+/// entering pixels.
+///
+/// Written with explicit vectors: LLVM's default tuning for Intel AVX-512
+/// CPUs keeps autovectorised loops at 256 bits, which halves the columns each
+/// comparison covers, and it fully unrolls shorter fixed-size loops into
+/// scalar code instead of vectorising them. LLVM also turns an AVX-512 masked
+/// add written with intrinsics back into this form.
+///
+/// Always inlined: for byte ordinals LLVM otherwise calls it out of line for
+/// every vector, passing the spans' pixels through memory.
+#[expect(clippy::inline_always, reason = "measured: see above")]
+#[inline(always)]
+fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
+    count: &mut [u16; N],
+    value: &[O; N],
+    spans: [(&[O; N], &[O; N]); K],
+) {
+    let lanes = |pixels: &[O; N]| V::new(pixels.map(Into::into));
+    let value = lanes(value);
+
+    // A true comparison is all ones, or -1, so subtracting an entering pixel's
+    // comparison adds it to the count and adding a leaving one removes it.
+    let updated = spans.iter().fold(V::new(*count), |count, (leaving, entering)| {
+        count - lanes(entering).simd_lt(value) + lanes(leaving).simd_lt(value)
+    });
+    *count = updated.to_array();
 }
 
 /// Spans of the kernel folded into each pass over a row of counts.
