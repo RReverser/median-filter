@@ -18,6 +18,10 @@ env:
   # C++: Criterion's `alloca` builds its C with `-flto` under clang, which
   # GNU ld can't link.
   CXX: clang++
+  # GNU ld needs static libraries in the order they depend on each other,
+  # which Abseil's, for the C++ reference, aren't in; lld doesn't. Rust
+  # already links with lld on x86-64 Linux.
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
 
 jobs:
   fmt:
@@ -79,8 +83,9 @@ jobs:
             os: ubuntu-24.04-arm
             cpu: native
             clippy: true
+            linkflags: -C link-arg=-fuse-ld=lld
     env:
-      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings ${{ matrix.linkflags }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,6 +96,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.cpu }}
+      - if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: command -v ld.lld || sudo apt-get install -y lld
       - if: matrix.clippy
         run: cargo clippy --release --all-targets
       - run: cargo test --release
@@ -172,6 +179,7 @@ jobs:
             os: ubuntu-latest
           - name: AArch64 Linux
             os: ubuntu-24.04-arm
+            linkflags: -C link-arg=-fuse-ld=lld
           - name: AArch64 macOS
             os: macos-latest
     steps:
@@ -180,10 +188,14 @@ jobs:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: command -v ld.lld || sudo apt-get install -y lld
       - run: lscpu || sysctl -n machdep.cpu.brand_string
       - run: cargo bench --bench median_bench -- "$BENCH"
         env:
           BENCH: ${{ inputs.bench }}
+          # Replaces `.cargo/config.toml`'s flags, so repeats them.
+          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }}
       - uses: actions/upload-artifact@v4
         with:
           name: criterion-${{ matrix.os }}
