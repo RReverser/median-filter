@@ -1750,8 +1750,10 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     *self.value = O::cast_from_u16(pivot_val);
                     *self.count = count_val;
 
-                    return pivot_val
-                        - (nth_bit_pos_pdep(cmp.reverse_bits(), count_val - rank + 1) + 1);
+                    // The `count_val - rank + 1`th item from the block's top,
+                    // counted from its bottom instead: no bits to reverse.
+                    return pivot_val - CoordBlock::LEN_U16
+                        + nth_bit_pos_pdep(cmp, cmp_count - (count_val - rank));
                 }
 
                 pivot_val -= CoordBlock::LEN_U16;
