@@ -49,7 +49,7 @@ use std::error::Error;
 use std::fmt::{self, Debug};
 use std::iter::{once, zip};
 use std::ops::{Add, IndexMut, Range, RangeFull, RangeInclusive, Sub};
-use wide::u16x32;
+use wide::{u8x64, u16x32};
 
 #[expect(clippy::cast_possible_truncation)]
 const fn count_ones(x: u64) -> u16 {
@@ -567,22 +567,26 @@ impl CoordBlock {
         bytemuck::must_cast(self.0)
     }
 
+    /// The coordinates as bytes, `x` then `y` for each item.
+    const fn bytes(&self) -> [u8x64; 2] {
+        bytemuck::must_cast(self.0)
+    }
+
     /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
     ///
     /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
     fn cmp(&self, region: CircularRegion<'_>) -> u64 {
-        let Vec2([col, row]) = region.center.0.map(|axis| u16x32::splat(axis.into()));
+        let center = u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
         let threshold = u16x32::splat(region.kernel.threshold as u16);
-        // Each coordinate is a byte, so its difference from the center
-        // squares into 16 bits even where the subtraction wraps; the sum
-        // saturates, which only matters far outside any window.
-        Self::bitmask(self.lanes().map(|coords| {
-            let dx = (coords & u16x32::splat(0xFF)) - col;
-            let dy = (coords >> 8) - row;
-            let dist_sq = (dx * dx).saturating_add(dy * dy);
-            dist_sq.simd_le(threshold)
+        // Clamping the difference keeps it a valid signed byte for the
+        // multiply, and a clamped difference is outside every window (see
+        // `MAX_RADIUS`).
+        let limit = u8x64::splat(i8::MAX.cast_unsigned());
+        Self::bitmask(self.bytes().map(|coords| {
+            let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
+            square_pairs(diff).simd_le(threshold)
         }))
     }
 
@@ -627,6 +631,56 @@ impl CoordBlock {
         )))]
         let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
         low | high << 32
+    }
+}
+
+/// Squares each byte of `diff` and adds the two of each item into its 16-bit
+/// lane. Every byte must be at most `i8::MAX`, so that the sum fits.
+#[inline]
+fn square_pairs(diff: u8x64) -> u16x32 {
+    // `pmaddubsw` multiplies unsigned by signed bytes and adds adjacent
+    // products, which is exactly this for bytes that are valid either way.
+    // It has to be called by name: LLVM only forms it from plain code that
+    // multiplies a zero- by a sign-extended byte, and every way of writing
+    // that here either lets it prove the signed byte non-negative (the
+    // clamp does) and fold the extension away, or gets widened to 32 bits
+    // first and lowered to `pmaddwd` at three to five times the cost.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        // SAFETY: only compiled where the target enables AVX-512BW.
+        unsafe { std::arch::x86_64::_mm512_maddubs_epi16(diff.into(), diff.into()) }.into()
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
+    {
+        let halves: [wide::u8x32; 2] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables AVX2.
+        let sums = halves.map(|diff| -> wide::u16x16 {
+            unsafe { std::arch::x86_64::_mm256_maddubs_epi16(diff.into(), diff.into()) }.into()
+        });
+        bytemuck::must_cast(sums)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "ssse3",
+        not(target_feature = "avx2")
+    ))]
+    {
+        let quarters: [wide::u8x16; 4] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables SSSE3.
+        let sums = quarters.map(|diff| -> wide::u16x8 {
+            unsafe { std::arch::x86_64::_mm_maddubs_epi16(diff.into(), diff.into()) }.into()
+        });
+        bytemuck::must_cast(sums)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    {
+        let pairs: u16x32 = bytemuck::must_cast(diff);
+        let (x, y) = (pairs & u16x32::splat(0xFF), pairs >> 8);
+        x * x + y * y
     }
 }
 
@@ -1823,11 +1877,20 @@ impl MedianFilter {
     }
 }
 
-/// Largest radius [`median_filter`] accepts: an input tile must still fit,
-/// beside the window's diameter, the narrowest output tile, and windows this
-/// large always use 16-bit ordinals.
+/// Largest radius [`median_filter`] accepts.
+///
+/// An input tile must still fit, beside the window's diameter, the narrowest
+/// output tile, and windows this large always use 16-bit ordinals. The window
+/// test also clamps each coordinate difference to `i8::MAX`, which keeps the
+/// result only while a clamped difference lands outside every window: the
+/// squared-distance threshold, `(r + 0.5)²` rounded down, must stay below
+/// `i8::MAX²`, which holds up to `r = i8::MAX - 1`.
 #[expect(clippy::cast_possible_truncation)]
-pub const MAX_RADIUS: u32 = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
+pub const MAX_RADIUS: u32 = {
+    let tiles = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
+    let window_test = i8::MAX as u32 - 1;
+    if tiles < window_test { tiles } else { window_test }
+};
 
 /// The error for a radius above [`MAX_RADIUS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
