@@ -50,32 +50,4 @@ pub struct TileScratch<O, C: OrdinalType> {
 /// sums of counts are still exact positions modulo 2^16, and a position
 /// past a value's last pixel is never used. Half the size of `u32`, the
 /// table for 16-bit pixels takes 128 KiB rather than 256.
-///
-/// AVX-512 updates the table with 32-bit gathers and scatters, which have no
-/// 16-bit forms: a 32-bit store would overwrite the next entry.
-#[cfg(not(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512cd",
-    target_feature = "avx512vpopcntdq"
-)))]
 pub type SortPosition = u16;
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512cd",
-    target_feature = "avx512vpopcntdq"
-))]
-pub type SortPosition = u32;
-
-/// Returns a position of the tile sort, which is below 2^16.
-#[inline]
-#[allow(
-    trivial_numeric_casts,
-    clippy::unnecessary_cast,
-    clippy::cast_possible_truncation,
-    reason = "`SortPosition` is `u16` or `u32` depending on the target"
-)]
-pub const fn sort_position_u16(position: SortPosition) -> u16 {
-    position as u16
-}

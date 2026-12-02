@@ -77,9 +77,8 @@ the window. Most of the speed-ups are in how that work is laid out:
   tile contains, which writes ordinals as it goes. The reference sorts
   (value, coordinate) tuples with a radix sort.
 - **Smaller sort tables.** A tile has at most 2^16 pixels, so the table's
-  positions fit 16 bits with wrapping arithmetic. Without AVX-512, whose
-  gathers and scatters want 32-bit entries, that halves the table for 16-bit
-  pixels to 128 KiB.
+  positions fit 16 bits with wrapping arithmetic, which halves the table for
+  16-bit pixels to 128 KiB.
 - **8-bit tiles sorted in bands.** Runs of equal pixels make each table
   update wait on the previous one; sorting four bands of rows with their
   own tables overlaps those waits.

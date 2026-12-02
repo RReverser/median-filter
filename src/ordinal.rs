@@ -132,18 +132,7 @@ pub trait OrdinalType:
 /// each band's update has the time it needs before its next pixel. Each band
 /// adds a pass over its table, which for 8-bit pixels is at most 256
 /// entries, little next to any tile.
-///
-/// AVX-512 places whole vectors of a row at once instead, with one table.
-pub const U8_SORT_BANDS: usize = if cfg!(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512cd",
-    target_feature = "avx512vpopcntdq"
-)) {
-    1
-} else {
-    4
-};
+pub const U8_SORT_BANDS: usize = 4;
 
 impl OrdinalType for u8 {
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
@@ -186,11 +175,7 @@ impl OrdinalType for u8 {
         ordinal_image: &mut [O],
         items: &mut [OmnigramItem],
     ) {
-        if U8_SORT_BANDS == 1 {
-            sort_in_one(padded_input, seen, &mut tables[0], ordinal_image, items);
-        } else {
-            sort_in_bands(padded_input, seen, tables, ordinal_image, items);
-        }
+        sort_in_bands(padded_input, seen, tables, ordinal_image, items);
     }
 
     /// Finds the first window's ranked value and initializes its pivot state.
@@ -292,9 +277,9 @@ impl OrdinalType for u16 {
 
     type SeenValues = RangeInclusive<usize>;
 
-    #[allow(
+    #[expect(
         clippy::use_self,
-        reason = "`SortPosition` is `Self` only on some targets"
+        reason = "the table holds sort positions, which happen to be `u16` too"
     )]
     type SortTables = Self::PerValue<SortPosition>;
 
