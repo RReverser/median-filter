@@ -39,6 +39,10 @@
 #[cfg(feature = "test")]
 pub mod ffi;
 
+/// JavaScript bindings
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
+
 use bytemuck::{Pod, Zeroable};
 use image::{GenericImageView, ImageBuffer, Luma};
 use itertools::izip;

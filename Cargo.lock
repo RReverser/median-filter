@@ -921,12 +921,15 @@ dependencies = [
  "image",
  "imageproc",
  "itertools 0.15.0",
+ "js-sys",
  "median-filter",
  "mimalloc",
  "proptest",
  "rayon",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "web-sys",
  "wide",
 ]
 
