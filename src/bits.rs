@@ -86,7 +86,7 @@ impl BitSelect {
 }
 
 /// Returns the bit position of the one-based `n`th set bit in `mask`,
-/// without `pdep` or a population count instruction, and without branches.
+/// without `pdep`, and without branches.
 ///
 /// Vigna's broadword select ("Broadword implementation of rank/select
 /// queries", 2008): adds up the set bits of each byte, and of each byte
@@ -94,7 +94,7 @@ impl BitSelect {
 /// comparing all eight sums at once; then looks the bit up within it.
 #[inline]
 #[expect(clippy::cast_possible_truncation, reason = "positions are below 64")]
-const fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
+fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
     /// One in every byte.
     const BYTE_ONES: u64 = u64::from_ne_bytes([1; 8]);
     /// For each byte value and each rank below 8, the position of the set
@@ -117,11 +117,8 @@ const fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
         table
     };
 
-    let rank = n as u64 - 1;
-    // Set bits per pair, nibble and byte of `mask`.
-    let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
-    let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
-    let bytes = (nibbles + (nibbles >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    let rank = u64::from(n) - 1;
+    let bytes = byte_popcounts(mask);
     // Byte `i` of this holds the set bits of bytes `0..=i`.
     let sums = bytes.wrapping_mul(BYTE_ONES);
     // The top bit of byte `i` is set where those number at most `rank`: the
@@ -131,7 +128,31 @@ const fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
     let shift = ((below >> 7).wrapping_mul(BYTE_ONES) >> 53) & !7;
     // The rank within that byte, below 8 since the byte holds the bit.
     let in_byte = rank - ((sums << 8) >> shift & 0xFF);
-    shift as u16 + IN_BYTE[(mask >> shift & 0xFF) as usize][in_byte as usize & 7] as u16
+    shift as u16 + u16::from(IN_BYTE[(mask >> shift & 0xFF) as usize][in_byte as usize & 7])
+}
+
+/// The set bits of each byte of `mask`, in that byte.
+#[inline]
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_feature = "neon")),
+    expect(clippy::missing_const_for_fn, reason = "not const with NEON")
+)]
+fn byte_popcounts(mask: u64) -> u64 {
+    // NEON counts each byte's bits in one instruction, which LLVM doesn't
+    // form from the shifts and masks below.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{vcnt_u8, vcreate_u8, vget_lane_u64, vreinterpret_u64_u8};
+        // SAFETY: only compiled where the target enables NEON.
+        unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(mask)))) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        // Set bits per pair, nibble and byte.
+        let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
+        let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
+        (nibbles + (nibbles >> 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    }
 }
 
 #[cfg(test)]
