@@ -228,7 +228,16 @@ impl CoordBlock {
                 };
                 let halves = [vpaddq_u8(bytes(0), bytes(1)), vpaddq_u8(bytes(2), bytes(3))];
                 let quarters = vpaddq_u8(halves[0], halves[1]);
-                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quarters, quarters)))
+                let mut eighths = vpaddq_u8(quarters, quarters);
+                // Hidden from LLVM like the weights: it otherwise turns this
+                // pairwise add, of which only the low half is used, into a
+                // narrowing, an unzip and an add.
+                std::arch::asm!(
+                    "/* {eighths:v} */",
+                    eighths = inout(vreg) eighths,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(eighths))
             };
             (mask, 0)
         };
