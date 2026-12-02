@@ -16,20 +16,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The fast isotropic median filter is built on several techniques working
-//! together. First, tiles of the input 16-bit image are reversibly transformed
-//! to an "ordinal" space where each pixel value is unique. A lookup table is
-//! created which specifies where each ordinal value can be found within the
-//! tile. From this, the binary histogram of each circular window within the tile
-//! can be dynamically computed. After the solution is computed for a given
-//! output pixel, the circular window is "slid" down one pixel, and the histogram
-//! search direction and distance updated. (For instance, suppose the value 'p'
-//! is 50th of 99 values in a circular window. When we slide the window down one
-//! pixel we might find that 'p' is now 45th of the 99 values in the new window,
-//! so we must search the histogram upward to find 5 more values.) This window-
-//! sliding and updating can be processed efficiently for several adjacent
-//! columns at once. Finally, the ordinal transform is reversed to produce the
-//! final output for that tile.
+//! A fast circular-window median filter for 8- and 16-bit grayscale images,
+//! implementing Ben Weiss's [Fast Isotropic Median Filtering] (SIGGRAPH 2025).
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let image = image::open("photo.png")?.to_luma8(); // or `to_luma16`
+//! let filtered = median_filter::median_filter(&image, 25)?;
+//! filtered.save("filtered.png")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # How it works
+//!
+//! The image is split into tiles, which are filtered in parallel. Each tile's
+//! pixels are sorted, which reversibly transforms the tile to an "ordinal"
+//! space, where every pixel value is unique, and gives the list of the tile's
+//! coordinates in order of value. A window's histogram is then a bitmask over
+//! that list, set where a coordinate falls inside the window, and the median
+//! is where the count of set bits reaches half the window's area.
+//!
+//! Rather than count from the start for every output pixel, the window slides
+//! down a row at a time, and the search starts from the previous median: only
+//! the pixels that leave and enter the window change its rank. For instance,
+//! if it was 50th of the 99 values in one window and is 45th in the next, the
+//! search continues upward through the list for 5 more. Several adjacent
+//! columns are processed together this way. Finally, the ordinals are
+//! transformed back into pixel values.
+//!
+//! [Fast Isotropic Median Filtering]: https://doi.org/10.1145/3721238.3730763
 
 #![warn(
     trivial_casts,
