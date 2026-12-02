@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  # Runs the benchmarks, which take too long for every push.
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    # Each x86-64 level compiles different explicit SIMD paths, AVX-512
+    # included, whatever the runner's own processor has.
+    name: Clippy (${{ matrix.cpu }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86-64, x86-64-v2, x86-64-v3, x86-64-v4]
+    env:
+      # Replaces `.cargo/config.toml`'s `target-cpu=native`.
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cpu }}
+      - run: cargo clippy --release --all-targets
+
+  test:
+    # Tests compare against the C++ reference, built from the submodules,
+    # and run on each architecture's own processors. The crate's code differs
+    # by processor, not by operating system, so one system per architecture.
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64 Linux, native
+            os: ubuntu-latest
+            cpu: native
+          - name: x86-64 Linux, x86-64-v2
+            os: ubuntu-latest
+            cpu: x86-64-v2
+          - name: x86-64 Linux, baseline
+            os: ubuntu-latest
+            cpu: x86-64
+          - name: AArch64 Linux
+            os: ubuntu-24.04-arm
+            cpu: native
+            clippy: true
+    env:
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cpu }}
+      - if: matrix.clippy
+        run: cargo clippy --release --all-targets
+      - run: cargo test --release
+      # Debug builds check integer overflow, which the sort's 16-bit table
+      # entries must only ever wrap through explicitly.
+      - run: cargo test --test sort_overflow --test proptest_median
+
+  bench:
+    # Real timings on each architecture: Rust against the C++ reference,
+    # which has its own AVX2, AVX-512 and NEON paths. Apple's cores time
+    # differently from Neoverse ones, so macOS runs here though not in
+    # `test`. Shared runners are noisy, so compare runs on the same runner
+    # rather than across them.
+    name: Benchmark (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64 Linux
+            os: ubuntu-latest
+          - name: AArch64 Linux
+            os: ubuntu-24.04-arm
+          - name: AArch64 macOS
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: lscpu || sysctl -n machdep.cpu.brand_string
+      # Leaves out imageproc, whose large radii take minutes per sample.
+      - run: cargo bench --bench median_bench -- 'rust|cpp'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ matrix.os }}
+          path: target/criterion
