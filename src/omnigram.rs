@@ -1,0 +1,413 @@
+use std::any::type_name;
+use std::iter::zip;
+
+use bytemuck::{Pod, Zeroable};
+use wide::{i16x32, u8x64, u16x32};
+
+use crate::geometry::{CircularRegion, TileCoord};
+use crate::ordinal::OrdinalType;
+use crate::sort::SeenValues;
+use crate::tile::{MAX_TILE_BLOCKS, MAX_TILE_PIXELS, TileScratch};
+use crate::view::{PaddedView, View};
+
+/// Associates a cardinal pixel value with its source coordinate.
+#[derive(Clone, Copy, Zeroable, Pod)]
+#[repr(C)]
+pub struct OmnigramItem {
+    /// The pixel's value, widened to the same size for every pixel type: a
+    /// narrower one would only be padded out to the coordinate's alignment.
+    pub pixel: u16,
+    pub coord: TileCoord,
+}
+
+/// The coordinates of one SIMD-sized range of ordinals, two bytes each.
+#[derive(Clone, Copy, Zeroable, Pod)]
+#[repr(C, align(128))]
+#[expect(
+    clippy::use_self,
+    reason = "the derives repeat the field type where `Self` means nothing"
+)]
+pub struct CoordBlock(pub [TileCoord; CoordBlock::LEN]);
+
+impl CoordBlock {
+    /// Number of items, and so of consecutive ordinals, in each block.
+    pub const LEN: usize = 64;
+
+    /// `LEN` as an ordinal distance.
+    #[expect(clippy::cast_possible_truncation)]
+    pub const LEN_U16: u16 = Self::LEN as u16;
+
+    /// The coordinates as 16-bit lanes, each `x | y << 8`.
+    #[inline]
+    const fn lanes(&self) -> [u16x32; 2] {
+        bytemuck::must_cast(self.0)
+    }
+
+    /// The coordinates as bytes, `x` then `y` for each item.
+    const fn bytes(&self) -> [u8x64; 2] {
+        bytemuck::must_cast(self.0)
+    }
+
+    /// Returns a bitmask of items inside the circular window centered at `(col, row)`.
+    ///
+    /// Bit `i` is set when item `i` lies within the squared-distance `threshold`.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "the threshold fits 15 bits"
+    )]
+    pub fn cmp(&self, region: CircularRegion<'_>) -> u64 {
+        let center = u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
+        // Compared as signed, as `threshold + 1 > distance`: one instruction,
+        // where an unsigned `distance <= threshold` takes two without
+        // AVX-512. Both fit 15 bits: a squared distance of clamped
+        // differences is at most `2 * i8::MAX²`, and the threshold is below
+        // `i8::MAX²` (see `MAX_RADIUS`).
+        let above = i16x32::splat(region.kernel.threshold as i16 + 1);
+        // Clamping the difference keeps it a valid signed byte for the
+        // multiply, and a clamped difference is outside every window (see
+        // `MAX_RADIUS`).
+        let limit = u8x64::splat(i8::MAX.cast_unsigned());
+        let inside = |coords: u8x64| -> u16x32 {
+            let diff = abs_diff_bytes(coords, center).min(limit);
+            let distance: i16x32 = bytemuck::must_cast(square_pairs(diff));
+            bytemuck::must_cast(above.simd_gt(distance))
+        };
+        // Two calls rather than `array::map`, which AArch64 builds leave out
+        // of line, calling the closure through a loop per half.
+        let [first, second] = self.bytes();
+        Self::bitmask([inside(first), inside(second)])
+    }
+
+    /// Returns the position of the item located at `target`, if any.
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn position(&self, target: TileCoord) -> Option<u16> {
+        let target = u16x32::splat(bytemuck::must_cast(target));
+        let matches = Self::bitmask(self.lanes().map(|coords| coords.simd_eq(target)));
+        (matches != 0).then(|| matches.trailing_zeros() as u16)
+    }
+
+    /// Packs per-item lane masks, all ones or all zeros, into a bitmask with
+    /// bit `i` set for item `i`.
+    #[inline]
+    fn bitmask(flags: [u16x32; 2]) -> u64 {
+        // AVX2 has no movemask for 16-bit lanes, and narrowing each half
+        // on its own takes a cross-lane extract per 16 items. Packing two
+        // halves into bytes at once and putting the 64-bit quarters back in
+        // order needs one shuffle of each kind per 32 items.
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        ))]
+        let [low, high] = flags.map(|flags| {
+            use std::arch::x86_64::{
+                _mm256_movemask_epi8, _mm256_packs_epi16, _mm256_permute4x64_epi64,
+            };
+            let [first, second]: [wide::u16x16; 2] = bytemuck::must_cast(flags);
+            // SAFETY: only compiled where the target enables AVX2.
+            let bits = unsafe {
+                let bytes = _mm256_packs_epi16(first.into(), second.into());
+                _mm256_movemask_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
+            };
+            u64::from(bits.cast_unsigned())
+        });
+        #[cfg(not(any(
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512bw")
+            ),
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
+        // narrowing and a byte mask each; narrowing two vectors at once
+        // first gives one byte mask per 16 items instead of two.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (low, high) = {
+            use std::arch::wasm32::{i8x16_bitmask, i8x16_narrow_i16x8, v128};
+            let vectors: [v128; 8] = bytemuck::must_cast(flags);
+            let mask = (0..4).fold(0, |mask, pair| {
+                let bytes = i8x16_narrow_i16x8(vectors[2 * pair], vectors[2 * pair + 1]);
+                mask | u64::from(i8x16_bitmask(bytes)) << (16 * pair)
+            });
+            (mask, 0)
+        };
+        // NEON has no movemask. Narrowing pairs of vectors to bytes and
+        // weighting each byte by its bit, three rounds of pairwise adds sum
+        // eight bytes into each of the mask's bytes; `to_bitmask` instead
+        // sums each eight lanes across a register and merges the results.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let (low, high) = {
+            use std::arch::aarch64::{
+                uint16x8_t, vandq_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8, vreinterpretq_u8_u16,
+                vreinterpretq_u64_u8, vuzp1q_u8,
+            };
+            let vectors: [uint16x8_t; 8] = bytemuck::must_cast(flags);
+            let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            // SAFETY: only compiled where the target enables NEON.
+            let mask = unsafe {
+                let weights = vld1q_u8(weights.as_ptr());
+                let bytes = |pair: usize| {
+                    let [first, second] = [vectors[2 * pair], vectors[2 * pair + 1]];
+                    let bytes =
+                        vuzp1q_u8(vreinterpretq_u8_u16(first), vreinterpretq_u8_u16(second));
+                    vandq_u8(bytes, weights)
+                };
+                let halves = [vpaddq_u8(bytes(0), bytes(1)), vpaddq_u8(bytes(2), bytes(3))];
+                let quarters = vpaddq_u8(halves[0], halves[1]);
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quarters, quarters)))
+            };
+            (mask, 0)
+        };
+        low | high << 32
+    }
+}
+
+/// Returns each byte's distance from the same byte of `other`.
+#[inline]
+fn abs_diff_bytes(bytes: u8x64, other: u8x64) -> u8x64 {
+    // NEON has an absolute difference, which LLVM doesn't form from the two
+    // saturating subtractions below.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{uint8x16_t, vabdq_u8};
+        let (bytes, other): ([uint8x16_t; 4], [uint8x16_t; 4]) =
+            (bytemuck::must_cast(bytes), bytemuck::must_cast(other));
+        // SAFETY: only compiled where the target enables NEON.
+        let diffs: [uint8x16_t; 4] =
+            std::array::from_fn(|i| unsafe { vabdq_u8(bytes[i], other[i]) });
+        bytemuck::must_cast(diffs)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        bytes.saturating_sub(other) | other.saturating_sub(bytes)
+    }
+}
+
+/// Squares each byte of `diff` and adds the two of each item into its 16-bit
+/// lane. Every byte must be at most `i8::MAX`, so that the sum fits.
+#[inline]
+fn square_pairs(diff: u8x64) -> u16x32 {
+    // `pmaddubsw` multiplies unsigned by signed bytes and adds adjacent
+    // products, which is exactly this for bytes that are valid either way.
+    // It has to be called by name: LLVM only forms it from plain code that
+    // multiplies a zero- by a sign-extended byte, and every way of writing
+    // that here either lets it prove the signed byte non-negative (the
+    // clamp does) and fold the extension away, or gets widened to 32 bits
+    // first and lowered to `pmaddwd` at three to five times the cost.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        // SAFETY: only compiled where the target enables AVX-512BW.
+        unsafe { std::arch::x86_64::_mm512_maddubs_epi16(diff.into(), diff.into()) }.into()
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
+    {
+        let halves: [wide::u8x32; 2] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables AVX2.
+        let sums = halves.map(|diff| -> wide::u16x16 {
+            unsafe { std::arch::x86_64::_mm256_maddubs_epi16(diff.into(), diff.into()) }.into()
+        });
+        bytemuck::must_cast(sums)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "ssse3",
+        not(target_feature = "avx2")
+    ))]
+    {
+        let quarters: [wide::u8x16; 4] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables SSSE3.
+        let sums = quarters.map(|diff| -> wide::u16x8 {
+            unsafe { std::arch::x86_64::_mm_maddubs_epi16(diff.into(), diff.into()) }.into()
+        });
+        bytemuck::must_cast(sums)
+    }
+    // NEON squares bytes into 16-bit lanes with a widening multiply, which
+    // LLVM doesn't form from the plain code below, and adds each item's two
+    // squares with one pairwise add.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{uint8x16_t, vget_low_u8, vmull_high_u8, vmull_u8, vpaddq_u16};
+        let quarters: [uint8x16_t; 4] = bytemuck::must_cast(diff);
+        // SAFETY: only compiled where the target enables NEON.
+        let sums = quarters.map(|diff| unsafe {
+            let low = vget_low_u8(diff);
+            vpaddq_u16(vmull_u8(low, low), vmull_high_u8(diff, diff))
+        });
+        bytemuck::must_cast(sums)
+    }
+    // Relaxed Wasm SIMD's dot product of signed and 7-bit bytes is
+    // `pmaddubsw` for bytes up to 127, which these are.
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        use std::arch::wasm32::{i16x8_relaxed_dot_i8x16_i7x16, v128};
+        let quarters: [v128; 4] = bytemuck::must_cast(diff);
+        let sums = quarters.map(|diff| i16x8_relaxed_dot_i8x16_i7x16(diff, diff));
+        bytemuck::must_cast(sums)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "ssse3"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "relaxed-simd")
+    )))]
+    {
+        let pairs: u16x32 = bytemuck::must_cast(diff);
+        let (x, y) = (pairs & u16x32::splat(0xFF), pairs >> 8);
+        x * x + y * y
+    }
+}
+
+/// Where an ordinal sits in the omnigram.
+pub struct OrdinalInBlock<'a> {
+    /// The block holding the ordinal.
+    pub block: &'a CoordBlock,
+    /// The ordinal of the block's first item.
+    pub block_start: u16,
+    /// The ordinal's position within the block.
+    pub index: u16,
+}
+
+/// A tile in ordinal form.
+pub struct OrdinalTile<'s, O> {
+    /// Maps ordinals back to pixel values and coordinates.
+    pub omnigram: Omnigram<'s>,
+    /// The tile's pixels replaced by their ordinals.
+    pub image: View<'s, O>,
+}
+
+/// Stores cardinal pixels in ordinal order with inverse coordinates.
+#[derive(Clone, Copy)]
+///
+/// Its tables are the whole scratch arrays, of which a tile uses the first
+/// `blocks` blocks: indexed by an ordinal, which is below their length by
+/// its type, they need no bounds checks.
+pub struct Omnigram<'s> {
+    /// Each ordinal's pixel and coordinate.
+    items: &'s [OmnigramItem; MAX_TILE_PIXELS],
+    /// The coordinates alone, in the blocks searches scan.
+    coords: &'s [CoordBlock; MAX_TILE_BLOCKS],
+    /// How many blocks the tile fills, the last padded with zeros.
+    blocks: usize,
+}
+
+impl Omnigram<'_> {
+    /// Splits the blocks into those below `ordinal` and those from its block on.
+    #[inline]
+    pub fn split_at_ordinal(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
+        self.coords[..self.blocks].split_at((ordinal / CoordBlock::LEN_U16) as usize)
+    }
+
+    /// Returns the block holding `ordinal` and the ordinal's position within it.
+    #[inline]
+    pub fn block_of(&self, ordinal: u16) -> OrdinalInBlock<'_> {
+        let index = ordinal % CoordBlock::LEN_U16;
+        OrdinalInBlock {
+            block: &self.coords[usize::from(ordinal / CoordBlock::LEN_U16)],
+            block_start: ordinal - index,
+            index,
+        }
+    }
+
+    /// Maps an encoded ordinal back to its cardinal pixel value.
+    pub fn pixel<C: OrdinalType, O: OrdinalType>(&self, ordinal: O) -> C {
+        C::from_pixel_value(self.items[ordinal.cast_to_usize()].pixel)
+    }
+
+    /// Returns the source coordinate associated with an exact ordinal.
+    #[inline]
+    pub fn coord(&self, ordinal: u16) -> TileCoord {
+        self.items[usize::from(ordinal)].coord
+    }
+
+    /// Finds `target` in the ordinal blocks starting at `ordinal`'s block.
+    ///
+    /// `ordinal` is expected to be block-aligned. Returns where the item
+    /// with that coordinate is, if it appears in the remaining blocks.
+    #[inline]
+    pub fn locate_coord_from(&self, ordinal: u16, target: TileCoord) -> Option<OrdinalInBlock<'_>> {
+        let (_, blocks) = self.split_at_ordinal(ordinal);
+        let block_starts = (ordinal..=u16::MAX).step_by(CoordBlock::LEN);
+
+        zip(block_starts, blocks).find_map(|(block_start, block)| {
+            Some(OrdinalInBlock {
+                block,
+                block_start,
+                index: block.position(target)?,
+            })
+        })
+    }
+
+    /// Builds an ordinal image and inverse lookup from a cardinal tile.
+    ///
+    /// Equal-valued pixels are ranked in raster order. Any order would give
+    /// the same median within one tile, but a solution forwarded to the next
+    /// tile must keep its rank there, so overlapping tiles have to agree on
+    /// the relative order of the pixels they share.
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+    pub fn transform<'s, C: OrdinalType, O: OrdinalType>(
+        padded_input: PaddedView<C>,
+        scratch: &'s mut TileScratch<O, C>,
+    ) -> OrdinalTile<'s, O> {
+        let cols = padded_input.cols;
+        let len = padded_input.rows * cols;
+        debug_assert!(len <= usize::from(u16::MAX) + 1);
+
+        let TileScratch {
+            ordinal_image,
+            items,
+            coords,
+            sort_tables: tables,
+        } = scratch;
+
+        // Every pixel gets an ordinal below, so stale contents don't matter.
+        let ordinal_image = &mut ordinal_image[..len];
+
+        // The items fill whole blocks, the last of which is padded with zeros:
+        // the padding takes part in window tests, and the tile's corner lies
+        // outside every window. Tiles differ in size, so stale items may sit
+        // there; the rest is overwritten below.
+        let blocks = len.div_ceil(CoordBlock::LEN);
+        let tuples = &mut items[..blocks * CoordBlock::LEN];
+        bytemuck::fill_zeroes(&mut tuples[len..]);
+
+        // Sorts by counting: tallies every pixel value, turns the tallies
+        // into the position of the first item with each value, then places
+        // the items in raster order. Equal pixels thus stay in raster order.
+
+        // Notes which pixel values occur at all, where the type finds that
+        // worthwhile, including the border's zeros.
+        let zero = [C::default()];
+        let has_border = padded_input.image_pixels() < len;
+        let border = has_border.then_some(&zero[..]);
+        let seen = C::SeenValues::covering(padded_input.split().image.rows().chain(border));
+
+        C::sort_tile(padded_input, &seen, tables, ordinal_image, tuples);
+
+        // Copies the coordinates out for the searches, which read nothing
+        // else and so scan half the bytes.
+        for (block, items) in zip(
+            &mut coords[..blocks],
+            tuples.as_chunks::<{ CoordBlock::LEN }>().0,
+        ) {
+            block.0 = items.map(|item| item.coord);
+        }
+
+        OrdinalTile {
+            omnigram: Omnigram {
+                items,
+                coords,
+                blocks,
+            },
+            image: View::new(ordinal_image, cols),
+        }
+    }
+}

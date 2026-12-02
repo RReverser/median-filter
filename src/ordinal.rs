@@ -1,0 +1,398 @@
+use std::any::type_name;
+use std::iter::zip;
+use std::ops::{IndexMut, RangeFull, RangeInclusive};
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::bits::{BitSelect, count_ones};
+use crate::geometry::{CircularRegion, TileCoord};
+use crate::kernel::CircularKernel;
+use crate::omnigram::{CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock};
+use crate::pivot::{Pivot, SolvedColumn};
+use crate::sort::{SeenValues, sort_in_bands, sort_in_one};
+use crate::tile::SortPosition;
+use crate::view::{PaddedView, View};
+
+/// Defines storage conversions and window operations for ordinal encodings.
+pub trait OrdinalType:
+    'static + Pod + Default + image::Primitive + Into<u16> + Sync + Send
+{
+    /// Number of distinct values of this type when it holds a pixel.
+    const PIXEL_VALUES: usize = 1 << (8 * size_of::<Self>());
+
+    /// Returns this pixel value as an index below `PIXEL_VALUES`.
+    #[inline]
+    fn pixel_value(self) -> usize {
+        usize::from(self.into())
+    }
+
+    /// Returns the low bits of `value` that fit this type.
+    fn truncate(value: u16) -> Self;
+
+    /// Returns the pixel whose `pixel_value` is `value`.
+    #[inline]
+    fn from_pixel_value(value: u16) -> Self {
+        debug_assert!(usize::from(value) < Self::PIXEL_VALUES);
+        Self::truncate(value)
+    }
+
+    /// An array with one `T` per possible pixel value.
+    type PerValue<T: Zeroable>: Zeroable
+        + IndexMut<usize, Output = T>
+        + IndexMut<Self::SeenValues, Output = [T]>
+        + AsMut<[T]>;
+
+    /// How the sort keeps track of which pixel values a tile uses.
+    type SeenValues: SeenValues;
+
+    /// The tables `sort_tile` counts pixel values in, zero between sorts.
+    type SortTables: Zeroable;
+
+    /// Sorts a tile's pixels by counting, placing each with its coordinate
+    /// in `items` and writing its position to `ordinal_image`.
+    ///
+    /// `seen` covers every pixel value of the tile, its border's zeros too.
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    );
+
+    /// Most rows or columns of an input tile this ordinal encoding can number.
+    const MAX_INPUT_SIDE: usize = (Self::PIXEL_VALUES << Self::ORDINAL_SHIFT).isqrt();
+
+    /// Number of low-order bits discarded by this ordinal encoding.
+    const ORDINAL_SHIFT: usize;
+
+    /// Converts an exact 16-bit ordinal to this encoding, discarding its
+    /// low `ORDINAL_SHIFT` bits.
+    #[inline]
+    fn cast_from_u16(value: u16) -> Self {
+        let value = value >> Self::ORDINAL_SHIFT;
+        debug_assert!(usize::from(value) < Self::PIXEL_VALUES);
+        Self::truncate(value)
+    }
+
+    /// Converts this encoded ordinal to its 16-bit scale: exactly, or to the
+    /// first of the ordinals it stands for.
+    #[inline]
+    fn cast_to_u16(self) -> u16 {
+        self.into() << Self::ORDINAL_SHIFT
+    }
+
+    /// Converts this encoded ordinal to an index into the `Omnigram`.
+    fn cast_to_usize(self) -> usize {
+        usize::from(self.cast_to_u16())
+    }
+
+    /// Finds the first window's ranked value and initializes its pivot state.
+    ///
+    /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
+    /// quantized pivot and count values in `pivot` and `count`.
+    fn solve_first_pixel(
+        ordinal_input: View<Self>,
+        rank: u16,
+        omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        select: BitSelect,
+    ) -> SolvedColumn<Self>;
+
+    /// Rebuilds a column's solution and pivot state from a forwarded pixel.
+    ///
+    /// `solution` is this encoding's ordinal for the pixel at `target`, which
+    /// the previous tile found to be the `rank`th value of `region`. Returns
+    /// its exact ordinal with an aligned pivot and matching count.
+    fn incorporate_forwarded_solution(
+        solution: Self,
+        target: TileCoord,
+        rank: u16,
+        omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+    ) -> SolvedColumn<Self>;
+
+    /// Largest radius at which filtering this pixel type compresses ordinals
+    /// to bytes, which leaves less room for tiles but makes pivots smaller.
+    const MAXIMUM_QUANTIZED_RADIUS: usize;
+
+    /// Smallest output tile side worth sorting a tile of this pixel type for,
+    /// since each tile pays for its table of pixel values.
+    const MIN_TILE_SIDE: usize;
+}
+
+/// Bands of rows the sort of an 8-bit tile counts and places side by side.
+///
+/// A pixel equal to the one before it in its band has to wait for that
+/// one's table update: loaded, incremented, stored, and the store forwarded
+/// to the next load. With 256 values, neighbouring pixels are often equal.
+/// The counting loop does one store per pixel, and forwarding takes about
+/// four times as long as a core takes to issue a store, so with four bands
+/// each band's update has the time it needs before its next pixel. Each band
+/// adds a pass over its table, which for 8-bit pixels is at most 256
+/// entries, little next to any tile.
+///
+/// AVX-512 places whole vectors of a row at once instead, with one table.
+pub const U8_SORT_BANDS: usize = if cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd",
+    target_feature = "avx512vpopcntdq"
+)) {
+    1
+} else {
+    4
+};
+
+impl OrdinalType for u8 {
+    // Pivots are block-aligned ordinals, so their low `log2(block length)`
+    // bits are zero and a byte can name a pivot by its block; no more bits
+    // can be dropped without losing a pivot's position.
+    const ORDINAL_SHIFT: usize = {
+        assert!(CoordBlock::LEN.is_power_of_two());
+        CoordBlock::LEN.ilog2() as usize
+    };
+
+    // Measured: byte ordinals were ahead by 2 to 5% up to radius 32 (by 6% at
+    // four threads over radii 29 to 32), and behind from 33, by 3 to 4% up to
+    // 36 and 26% at 48, as the tiles they allow shrink below what the radius
+    // wants.
+    const MAXIMUM_QUANTIZED_RADIUS: usize = 32;
+
+    // Measured, not derived: a tile costs about 1.7 microseconds for its
+    // 256-entry table, and the best side at radii 4 and 8 was 24 to 32.
+    const MIN_TILE_SIDE: usize = 32;
+
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn truncate(value: u16) -> Self {
+        value as Self
+    }
+
+    type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
+
+    // Too few values for tracking them to pay off.
+    type SeenValues = RangeFull;
+
+    type SortTables = [Self::PerValue<SortPosition>; U8_SORT_BANDS];
+
+    /// Sorts in `U8_SORT_BANDS` bands of rows, each with its own table.
+    #[inline]
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    ) {
+        if U8_SORT_BANDS == 1 {
+            sort_in_one(padded_input, seen, &mut tables[0], ordinal_image, items);
+        } else {
+            sort_in_bands(padded_input, seen, tables, ordinal_image, items);
+        }
+    }
+
+    /// Finds the first window's ranked value and initializes its pivot state.
+    ///
+    /// Returns the exact ordinal with the quantized pivot and below-pivot count.
+    #[inline]
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    fn solve_first_pixel(
+        ordinal_input: View<Self>,
+        rank: u16,
+        omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+        _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        select: BitSelect,
+    ) -> SolvedColumn<Self> {
+        // Makes a histogram of the top left circular ROI.
+        let mut hist = [0u16; 256];
+        for &value in region.rows(ordinal_input).flatten() {
+            hist[usize::from(value)] += 1;
+        }
+
+        // Scans the histogram to find the index of the 'rank'th value.
+        let mut upto = 0;
+        let pivot = zip(0.., hist)
+            .find_map(|(value, in_bin)| {
+                let count = upto;
+                upto += in_bin;
+                (upto >= rank).then_some(Pivot { value, count })
+            })
+            .unwrap_or_default();
+
+        // A quantized value covers exactly one block of the omnigram, so the
+        // exact solution is the window's member of the pivot's block that
+        // makes up the rest of the rank.
+        let OrdinalInBlock {
+            block, block_start, ..
+        } = omnigram.block_of(pivot.value.cast_to_u16());
+        let ordinal = block_start + select.nth(block.cmp(region), rank - pivot.count);
+
+        SolvedColumn { ordinal, pivot }
+    }
+
+    /// Resolves a forwarded quantized solution against its source coordinate.
+    ///
+    /// Returns the exact ordinal and the corrected quantized pivot count.
+    #[inline]
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    fn incorporate_forwarded_solution(
+        solution: Self,
+        target: TileCoord,
+        rank: u16,
+        omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+    ) -> SolvedColumn<Self> {
+        // The quantized ordinal is already a block-aligned pivot, but only
+        // approximates the solution: the exact ordinal is somewhere in the
+        // pivot's block, and is found by searching the omnigram for the
+        // forwarded coordinate.
+        let OrdinalInBlock {
+            block,
+            block_start,
+            index,
+        } = omnigram
+            .locate_coord_from(solution.cast_to_u16(), target)
+            .unwrap_or_else(|| unreachable!());
+
+        // The window values below the pivot are those below the solution,
+        // less the ones that share its block.
+        let below_in_block = block.cmp(region) & !(u64::MAX << index);
+
+        SolvedColumn {
+            ordinal: block_start + index,
+            pivot: Pivot {
+                value: solution,
+                count: rank - 1 - count_ones(below_in_block),
+            },
+        }
+    }
+}
+
+impl OrdinalType for u16 {
+    // A 16-bit ordinal names a pixel exactly, so nothing is discarded.
+    const ORDINAL_SHIFT: usize = 0;
+
+    // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
+    // measured, 4 to 48, by 1% to 48%.
+    const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
+
+    // Measured, not derived: a tile costs about 7.9 microseconds for its
+    // 65,536-entry table, and the best side at radii 4 and 8 was 40 to 48.
+    const MIN_TILE_SIDE: usize = 48;
+
+    #[inline]
+    fn truncate(value: u16) -> Self {
+        value
+    }
+
+    type PerValue<T: Zeroable> = [T; Self::PIXEL_VALUES];
+
+    type SeenValues = RangeInclusive<usize>;
+
+    #[allow(
+        clippy::use_self,
+        reason = "`SortPosition` is `Self` only on some targets"
+    )]
+    type SortTables = Self::PerValue<SortPosition>;
+
+    /// Sorts with one table, unlike bytes. Each band would add a pass over
+    /// its own table, as long as the tile's value range, which for 16-bit
+    /// pixels compares with the tile's pixel count. And 16-bit data is
+    /// rarely quantised coarsely enough for neighbouring pixels to be equal
+    /// often, so bands would have little to overlap.
+    #[inline]
+    fn sort_tile<O: OrdinalType>(
+        padded_input: PaddedView<Self>,
+        seen: &Self::SeenValues,
+        tables: &mut Self::SortTables,
+        ordinal_image: &mut [O],
+        items: &mut [OmnigramItem],
+    ) {
+        sort_in_one(padded_input, seen, tables, ordinal_image, items);
+    }
+
+    /// Finds the first window's ranked value and initializes its pivot state.
+    ///
+    /// Returns the exact ordinal with a 64-value-aligned pivot and count.
+    #[inline]
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    fn solve_first_pixel(
+        ordinal_input: View<Self>,
+        rank: u16,
+        _omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        _select: BitSelect,
+    ) -> SolvedColumn<Self> {
+        // Gathers pixels from the top left circular ROI.
+        let pixels = region.rows(ordinal_input).flatten();
+        let len = zip(&mut *window, pixels)
+            .map(|(dst, &pixel)| *dst = pixel)
+            .count();
+        let top_left_pixels = &mut window[..len];
+
+        // Finds the 'rank'th value in the top left circular ROI, which is the
+        // result for this output pixel.
+        let rank_idx = usize::from(rank) - 1;
+        let (smaller, &mut pivot, _) = top_left_pixels.select_nth_unstable(rank_idx);
+
+        let ordinal_output = pivot;
+
+        // Rounds down to multiple of 64 for SIMD-friendliness.
+        let pivot_val = pivot - pivot % CoordBlock::LEN_U16;
+
+        // Counts the number of pixels in the top left circular ROI that are below
+        // the aligned pivot.
+        #[expect(clippy::cast_possible_truncation)]
+        let count = smaller.iter().filter(|&&p| p < pivot_val).count() as Self;
+
+        SolvedColumn {
+            ordinal: ordinal_output,
+            pivot: Pivot {
+                value: pivot_val,
+                count,
+            },
+        }
+    }
+
+    /// Incorporates a forwarded exact solution into the next tile's pivot state.
+    ///
+    /// Returns the original solution with an aligned pivot and corrected count.
+    #[inline]
+    #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
+    fn incorporate_forwarded_solution(
+        solution: Self,
+        _target: TileCoord,
+        rank: u16,
+        omnigram: &Omnigram<'_>,
+        region: CircularRegion<'_>,
+    ) -> SolvedColumn<Self> {
+        // The ordinal is exact, so it is the solution; all that's left is to
+        // move the pivot to a block boundary for SIMD-friendliness.
+        let below_solution = rank - 1;
+        let OrdinalInBlock {
+            block,
+            block_start,
+            index: ordinal_in_block,
+        } = omnigram.block_of(solution);
+        let members = block.cmp(region);
+        let from_solution = u64::MAX << ordinal_in_block;
+
+        // Aligns to the start of this block, dropping the window values below
+        // the solution in it. An already aligned solution stays in place, as
+        // there is nothing below it to drop. Aligning upward instead would
+        // take the same work, but overflow 16 bits past the last block.
+        let pivot = Pivot {
+            value: block_start,
+            count: below_solution - count_ones(members & !from_solution),
+        };
+
+        SolvedColumn {
+            ordinal: solution,
+            pivot,
+        }
+    }
+}

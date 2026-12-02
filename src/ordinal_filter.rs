@@ -1,0 +1,316 @@
+use std::any::type_name;
+use std::iter::{once, zip};
+
+use itertools::izip;
+
+use crate::bits::BitSelect;
+use crate::filter::MedianFilter;
+use crate::geometry::{PixelOffset, Vec2};
+use crate::kernel::CircularKernel;
+use crate::omnigram::Omnigram;
+use crate::ordinal::OrdinalType;
+use crate::pivot::{
+    FilterScratch, FirstRowScratch, MAX_TRANSPOSED_PIXELS, Pivots, SolvedColumn, SolvedPixel,
+    StepPixels, TRANSPOSED_ROW_ALIGNMENT,
+};
+use crate::view::{View, ViewMut};
+
+/// Holds the kernel, rank, and inverse map used to scan an ordinal tile.
+pub struct OrdinalFilter<'a> {
+    /// Circular geometry used to scan this tile.
+    kernel: &'a CircularKernel,
+    /// One-based position of the requested value within the window support.
+    rank: u16,
+    /// Sorted pixels and coordinates used to map ordinals back to source data.
+    omnigram: &'a Omnigram<'a>,
+    /// How to find a set bit by its rank on this processor.
+    select: BitSelect,
+}
+
+impl<'a> OrdinalFilter<'a> {
+    /// Prepares row buffers for the first horizontal window sweep.
+    ///
+    /// The first output row steps the circular kernel horizontally, adding
+    /// pixels on the right and removing pixels on the left. Transposing these
+    /// pixels makes them contiguous for SIMD processing:
+    ///
+    /// ```text
+    ///           * * * * * A B C D E F G H                     A A A A A A A A
+    ///       * * * * * * * * * A B C D E F G H                 B B B B B B B B
+    ///     * * * * * * * * * * * A B C D E F G H               C C C C C C C C
+    ///     * * * * * * * * * * * A B C D E F G H     ------>   D D D D D D D D
+    ///   * * * * * * * * * * * * * A B C D E F G H   ------>   E E E E E E E E
+    ///   * * * * * * * * * * * * * A B C D E F G H             F F F F F F F F
+    ///   * * * * * * * * * * * * * A B C D E F G H             G G G G G G G G
+    ///   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
+    /// ```
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    fn transpose_first_rows<'s, O: OrdinalType>(
+        &self,
+        ordinal_input: View<O>,
+        transposed: &'s mut [StepPixels<O>; MAX_TRANSPOSED_PIXELS],
+    ) -> impl Iterator<Item = &'s [StepPixels<O>]> {
+        // Padded with zeros, which count equally on both sides, so that
+        // sums over the transposed rows need no scalar remainder. The padding
+        // is never written: the scratch starts out zeroed, every block of
+        // one filter lays the rows out alike, and the loop below writes only
+        // the kernel's rows, all of them at every step.
+        let kernel_width_ceil =
+            (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
+
+        // One step per output column after the first.
+        let steps = ordinal_input.cols - self.kernel.diameter() - 1;
+        let transposed = &mut transposed[..steps * kernel_width_ceil];
+        debug_assert!(transposed.chunks_exact(kernel_width_ceil).all(|step| {
+            step[self.kernel.diameter() + 1..]
+                .iter()
+                .all(|pixels| pixels.left == O::default() && pixels.right == O::default())
+        }));
+
+        // The first window sits in the tile's corner, so the kernel's rows and
+        // spans are the tile's.
+        for (row, span) in zip(ordinal_input.rows(), self.kernel.row_spans()) {
+            let (left_start, right_start) = span.extent.into_inner();
+
+            // Each step drops the previous window's left pixel in this row
+            // and takes in its own right pixel. The transposed rows below
+            // cut both off after the last step.
+            let left = &row[left_start..];
+            let right = &row[right_start + 1..];
+
+            // Shears/transposes the row into the buffer.
+            for (&left, &right, dst) in
+                izip!(left, right, transposed.chunks_exact_mut(kernel_width_ceil))
+            {
+                dst[span.offset] = StepPixels { left, right };
+            }
+        }
+
+        transposed.chunks_exact(kernel_width_ceil)
+    }
+
+    /// Produces the first output row and initializes each column's pivot state.
+    ///
+    /// Later rows reuse those pivots as the circular window moves downward.
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+    fn solve_first_row<O: OrdinalType, C: OrdinalType>(
+        &self,
+        ordinal_input: View<O>,
+        cardinal_output: &mut [C],
+        pivots: &mut Pivots<'_, O>,
+        scratch: &mut FirstRowScratch<O>,
+    ) {
+        let FirstRowScratch {
+            transposed,
+            first_window,
+        } = scratch;
+
+        let (first_output, rest_output) = cardinal_output
+            .split_first_mut()
+            .expect("output tile is empty");
+
+        let first_region = self.kernel.region_at_output(Vec2([0, 0]));
+        let SolvedColumn {
+            ordinal: ordinal_output,
+            pivot: mut cur_pivot,
+        } = O::solve_first_pixel(
+            ordinal_input,
+            self.rank,
+            self.omnigram,
+            first_region,
+            first_window,
+            self.select,
+        );
+
+        *first_output = self.omnigram.pixel(ordinal_output);
+
+        // Rearranges the pixels in the top 'kernel_width' rows.
+        let transposed = self.transpose_first_rows(ordinal_input, transposed);
+
+        // Walks across the row, updating pivot and count for each output pixel:
+        // each step drops the previous column's left pixels and adds its own
+        // right pixels.
+        let first_pivot = once(cur_pivot);
+        let steps =
+            izip!(1.., rest_output, transposed).map(|(col, cardinal_output, transposed)| {
+                let count_diff = transposed
+                    .iter()
+                    .map(|pixels| pixels.count_change(cur_pivot.value))
+                    .sum::<i16>();
+
+                cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
+
+                let region = self.kernel.region_at_output(Vec2([col, 0]));
+                let ordinal_output = cur_pivot.as_mut().search_up_down(
+                    region,
+                    self.rank,
+                    self.omnigram,
+                    self.select,
+                );
+
+                *cardinal_output = self.omnigram.pixel(ordinal_output);
+
+                cur_pivot
+            });
+
+        pivots.store(first_pivot.chain(steps));
+    }
+
+    /// Produces the first output row and each column's pivot state from the
+    /// solutions the previous tile forwarded for its overlapping last row.
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+    fn resume_first_row<O: OrdinalType, C: OrdinalType>(
+        &self,
+        ordinal_input: View<O>,
+        offsets: &[PixelOffset],
+        cardinal_output: &mut [C],
+        pivots: &mut Pivots<'_, O>,
+    ) {
+        let resumed =
+            izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, &offset)| {
+                let region = self.kernel.region_at_output(Vec2([col, 0]));
+                let target = region.coord_at(offset);
+                let Vec2([target_x, target_y]) = target.0.map(usize::from);
+
+                let SolvedColumn {
+                    ordinal: ordinal_output,
+                    pivot,
+                } = O::incorporate_forwarded_solution(
+                    ordinal_input.row(target_y)[target_x],
+                    target,
+                    self.rank,
+                    self.omnigram,
+                    region,
+                );
+
+                *cardinal_output = self.omnigram.pixel(ordinal_output);
+
+                pivot
+            });
+
+        pivots.store(resumed);
+    }
+
+    /// Creates scan state for the requested percentile of the kernel support.
+    ///
+    /// Converts the percentile into a one-based rank within the circular window.
+    pub fn new(
+        kernel: &'a CircularKernel,
+        percentile: f32,
+        omnigram: &'a Omnigram,
+        select: BitSelect,
+    ) -> Self {
+        debug_assert!((0.0..=1.0).contains(&percentile));
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
+
+        Self {
+            kernel,
+            rank,
+            omnigram,
+            select,
+        }
+    }
+
+    /// Produces cardinal values for an ordinal tile and maintains its edge offsets.
+    ///
+    /// `cardinal_output` holds the output rows, each narrower than the input by
+    /// the kernel diameter.
+    ///
+    /// With `has_previous_tile`, the first row starts from the solutions that
+    /// tile left in `scratch`. With `has_next_tile`, the input extends one
+    /// row further down, and that row's solutions are left there in turn
+    /// instead of being written.
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
+    pub fn apply<O: OrdinalType, C: OrdinalType>(
+        self,
+        ordinal_input: View<O>,
+        has_previous_tile: bool,
+        has_next_tile: bool,
+        cardinal_output: ViewMut<C>,
+        scratch: &mut FilterScratch<O>,
+    ) {
+        let output_width = ordinal_input.cols - self.kernel.diameter();
+        // Consistency checks.
+        debug_assert_eq!(
+            ordinal_input.rows,
+            cardinal_output.rows + usize::from(has_next_tile) + self.kernel.diameter()
+        );
+        debug_assert!(output_width <= MedianFilter::MAX_OUTPUT_TILE_COLS);
+
+        let mut output_rows = cardinal_output.into_rows();
+        let first_output_row = output_rows.next().expect("output tile is empty");
+        debug_assert_eq!(first_output_row.len(), output_width);
+
+        // Pivots and Counts. The "pivot" for each output column is a brightness
+        // threshold close to the previous scanline's output for that column, and
+        // the "count" is the number of input pixels within that output pixel's ROI
+        // that are strictly below the corresponding 'pivot' value. These arrays are
+        // updated as the ROI's sweep from top to bottom of the tile.
+        let mut pivot = Pivots {
+            values: &mut scratch.pivot_values[..output_width],
+            counts: &mut scratch.pivot_counts[..output_width],
+        };
+        let offsets = &mut scratch.forwarded[..output_width];
+        if has_previous_tile {
+            self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
+        } else {
+            let scratch = &mut scratch.first_row;
+            self.solve_first_row(ordinal_input, first_output_row, &mut pivot, scratch);
+        }
+
+        // Every row after the first slides the windows down by one pixel, so
+        // it reads the rows of the windows above it plus one more.
+        let mut rows = zip(1.., ordinal_input.row_windows(self.kernel.diameter() + 2));
+
+        {
+            let _span = tracing::debug_span!("process_main_rows").entered();
+            // Output rows first: once they run out, the next window is left
+            // for the forwarded row below.
+            for (cardinal_output, (row, ordinal_input)) in zip(output_rows, rows.by_ref()) {
+                let solutions = self.solve_row(ordinal_input, row, &mut pivot);
+                for (cardinal_output, solved) in zip(cardinal_output, solutions) {
+                    *cardinal_output = self.omnigram.pixel(solved.ordinal);
+                }
+            }
+        }
+
+        // If this is not the last tile in the column, finds the offset of the
+        // solution for each pixel of the row below, the next tile's first.
+        if has_next_tile {
+            let _span = tracing::debug_span!("process_last_row_offsets").entered();
+            let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
+            let solutions = self.solve_row(ordinal_input, row, &mut pivot);
+            for (offset, SolvedPixel { region, ordinal }) in zip(offsets, solutions) {
+                *offset = region.offset_of(self.omnigram.coord(ordinal));
+            }
+        }
+    }
+
+    /// Advances pivot state and solves each column in output row `row`.
+    ///
+    /// Updates entering and leaving pixel counts up front, then lazily yields
+    /// each column's window along with its ranked ordinal. `ordinal_input`
+    /// starts at the top row of the previous output row's windows.
+    fn solve_row<O: OrdinalType>(
+        &self,
+        ordinal_input: View<O>,
+        row: usize,
+        pivot: &mut Pivots<'_, O>,
+    ) -> impl Iterator<Item = SolvedPixel<'a>> {
+        pivot.update_counts(ordinal_input, self.kernel);
+
+        zip(0.., pivot.iter_mut()).map(move |(col, pivot)| {
+            let region = self.kernel.region_at_output(Vec2([col, row]));
+            SolvedPixel {
+                region,
+                ordinal: pivot.search_up_down(region, self.rank, self.omnigram, self.select),
+            }
+        })
+    }
+}

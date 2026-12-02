@@ -1,0 +1,369 @@
+use std::any::type_name;
+use std::fmt::Debug;
+use std::iter::zip;
+use std::ops::{Add, Sub};
+
+use bytemuck::Zeroable;
+use itertools::izip;
+use wide::{u16x8, u16x16, u16x32};
+
+use crate::bits::{BitSelect, count_ones};
+use crate::filter::MedianFilter;
+use crate::geometry::{CircularRegion, PixelOffset};
+use crate::kernel::{CircularKernel, KernelSpan};
+use crate::omnigram::{CoordBlock, Omnigram};
+use crate::ordinal::OrdinalType;
+use crate::tile::MAX_TILE_SIDE;
+use crate::view::View;
+
+/// Tracks an ordinal threshold and the number of window values below it.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Pivot<O: OrdinalType> {
+    /// Ordinal threshold that approximates the window's ranked value.
+    pub value: O,
+    /// Number of window values strictly below `value`.
+    pub count: u16,
+}
+
+/// The solution for one output pixel, with the pivot it leaves its column.
+pub struct SolvedColumn<O: OrdinalType> {
+    /// Exact ordinal of the window's ranked value.
+    pub ordinal: u16,
+    /// Block-aligned pivot state for solving the pixel below.
+    pub pivot: Pivot<O>,
+}
+
+/// The solution for one output pixel.
+pub struct SolvedPixel<'a> {
+    /// The pixel's window.
+    pub region: CircularRegion<'a>,
+    /// Exact ordinal of the window's ranked value.
+    pub ordinal: u16,
+}
+
+/// One column's pivot, borrowed from wherever its fields are stored.
+pub struct PivotMut<'a, O> {
+    value: &'a mut O,
+    count: &'a mut u16,
+}
+
+/// Buffers for `OrdinalFilter::apply`.
+#[derive(Zeroable)]
+pub struct FilterScratch<O> {
+    /// Pivot value of each output column.
+    pub pivot_values: [O; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Pivot count of each output column.
+    pub pivot_counts: [u16; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Source pixel of each column's solution for the row a tile forwards
+    /// to the next one, which starts its first row from them.
+    pub forwarded: [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Buffers for solving a first row from scratch.
+    pub first_row: FirstRowScratch<O>,
+}
+
+/// The pixels of one kernel row that change when a window steps right.
+#[derive(Clone, Copy, Zeroable)]
+pub struct StepPixels<O> {
+    /// The pixel that leaves the window on its left edge.
+    pub left: O,
+    /// The pixel that enters the window on its right edge.
+    pub right: O,
+}
+
+impl<O: OrdinalType> StepPixels<O> {
+    /// Returns how this step changes the number of the window's pixels in
+    /// this kernel row that are below `pivot`.
+    #[inline]
+    pub fn count_change(&self, pivot: O) -> i16 {
+        i16::from(self.right < pivot) - i16::from(self.left < pivot)
+    }
+}
+
+/// Buffers for `OrdinalFilter::solve_first_row`.
+#[derive(Zeroable)]
+pub struct FirstRowScratch<O> {
+    /// For each step right along the first output row, the pixels that
+    /// change, one kernel row after another.
+    pub transposed: [StepPixels<O>; MAX_TRANSPOSED_PIXELS],
+    /// Pixels of the first window, for selecting its ranked value.
+    pub first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
+}
+
+/// Rows of transposed pixels are padded to this many pixels.
+pub const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
+
+/// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
+///
+/// Each output column takes a padded row of at most `diameter + 16` pixels,
+/// and there are at most `MAX_TILE_SIDE - diameter` output columns; the product peaks
+/// where the two are equal.
+pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
+
+/// Pivots of a tile's output columns, with values and counts kept apart so
+/// that updating the counts vectorises.
+pub struct Pivots<'a, O> {
+    pub values: &'a mut [O],
+    pub counts: &'a mut [u16],
+}
+
+impl<O: OrdinalType> Pivots<'_, O> {
+    /// Sets every column's pivot.
+    pub fn store(&mut self, pivots: impl Iterator<Item = Pivot<O>>) {
+        let stored = izip!(&mut *self.values, &mut *self.counts, pivots)
+            .map(|(value, count, pivot)| (*value, *count) = (pivot.value, pivot.count))
+            .count();
+        debug_assert_eq!(stored, self.values.len());
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = PivotMut<'_, O>> {
+        zip(&mut *self.values, &mut *self.counts).map(|(value, count)| PivotMut { value, count })
+    }
+
+    /// Updates below-pivot counts while circular windows advance one row.
+    ///
+    /// Adds entering pixels and removes leaving pixels for each output column.
+    ///
+    /// `ordinal_input` starts at the top row of the windows being left.
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    pub fn update_counts(&mut self, ordinal_input: View<O>, kernel: &CircularKernel) {
+        let pivot_len = self.values.len();
+
+        // The circle is symmetric, so its row spans double as column spans.
+        // Sliced to the pivots' exact length so that the loops over them
+        // need no checks.
+        let mut spans = kernel.row_spans().map(|KernelSpan { offset, extent }| {
+            let leaving = &ordinal_input.row(*extent.start())[offset..][..pivot_len];
+            let entering = &ordinal_input.row(*extent.end() + 1)[offset..][..pivot_len];
+            (leaving, entering)
+        });
+
+        // Several spans per pass over the columns: each column's count and
+        // pivot are then loaded and stored once per group rather than once
+        // per span, which is what the loop spent its time on.
+        loop {
+            let mut group = [(&[][..], &[][..]); SPANS_PER_PASS];
+            let filled = zip(&mut group, &mut spans)
+                .map(|(slot, span)| *slot = span)
+                .count();
+            if filled < SPANS_PER_PASS {
+                for &span in &group[..filled] {
+                    self.add_spans([span]);
+                }
+                break;
+            }
+            self.add_spans(group);
+        }
+    }
+
+    /// Adds to each column's count the change from `K` spans' leaving and
+    /// entering pixels.
+    ///
+    /// Columns after the last whole vector are taken 16 and then 8 at a time
+    /// in shorter vectors before a scalar loop finishes the rest: the scalar
+    /// loop over up to `COUNT_LANES - 1` columns cost as much as all the
+    /// vectors before it.
+    #[inline]
+    fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
+        let len = self.counts.len();
+        assert!(
+            spans
+                .iter()
+                .all(|(leaving, entering)| leaving.len() == len && entering.len() == len)
+        );
+
+        let (counts, _) = self.counts.as_chunks_mut::<COUNT_LANES>();
+        let (values, _) = self.values.as_chunks::<COUNT_LANES>();
+        let vectors = counts.len();
+        let vector_spans = spans.map(|(leaving, entering)| {
+            let (leaving, entering) = (leaving.as_chunks().0, entering.as_chunks().0);
+            assert!(leaving.len() == vectors && entering.len() == vectors);
+            (leaving, entering)
+        });
+        for (vector, (count, value)) in zip(counts, values).enumerate() {
+            let spans =
+                vector_spans.map(|(leaving, entering)| (&leaving[vector], &entering[vector]));
+            add_span_lanes::<u16x32, O, COUNT_LANES, K>(count, value, spans);
+        }
+
+        let start = vectors * COUNT_LANES;
+        let start = self.add_short_spans::<u16x16, 16, K>(spans, start);
+        let start = self.add_short_spans::<u16x8, 8, K>(spans, start);
+        for column in start..len {
+            let value = self.values[column];
+            let change: i16 = spans
+                .iter()
+                .map(|(leaving, entering)| {
+                    i16::from(entering[column] < value) - i16::from(leaving[column] < value)
+                })
+                .sum();
+            self.counts[column] = self.counts[column].wrapping_add_signed(change);
+        }
+    }
+
+    /// Like `add_spans` for the `N` columns from `start` in one vector `V`,
+    /// if there are that many; returns the column after those updated.
+    #[expect(clippy::inline_always, reason = "keeps the spans' slices in registers")]
+    #[inline(always)]
+    fn add_short_spans<V: CountVector<N>, const N: usize, const K: usize>(
+        &mut self,
+        spans: [(&[O], &[O]); K],
+        start: usize,
+    ) -> usize {
+        let Some(counts) = self.counts[start..].first_chunk_mut::<N>() else {
+            return start;
+        };
+        let values = self.values[start..].first_chunk().unwrap();
+        let spans = spans.map(|(leaving, entering)| -> (&[O; N], &[O; N]) {
+            (
+                leaving[start..].first_chunk().unwrap(),
+                entering[start..].first_chunk().unwrap(),
+            )
+        });
+        add_span_lanes::<V, O, N, K>(counts, values, spans);
+        start + N
+    }
+}
+
+/// Columns updated together by `add_span_lanes`.
+const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
+
+/// Vectors of `N` counts, for `add_span_lanes`.
+trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self> {
+    fn new(lanes: [u16; N]) -> Self;
+    fn to_array(self) -> [u16; N];
+    /// All ones in each lane where `self` is less than `rhs`, zero elsewhere.
+    fn simd_lt(self, rhs: Self) -> Self;
+}
+
+macro_rules! count_vector {
+    ($($vector:ident: $lanes:literal),*) => {$(
+        impl CountVector<$lanes> for wide::$vector {
+            #[inline]
+            fn new(lanes: [u16; $lanes]) -> Self {
+                Self::new(lanes)
+            }
+            #[inline]
+            fn to_array(self) -> [u16; $lanes] {
+                self.to_array()
+            }
+            #[inline]
+            fn simd_lt(self, rhs: Self) -> Self {
+                self.simd_lt(rhs)
+            }
+        }
+    )*};
+}
+
+count_vector!(u16x32: 32, u16x16: 16, u16x8: 8);
+
+/// Adds to a vector of columns' counts the change from `K` spans' leaving and
+/// entering pixels.
+///
+/// Written with explicit vectors: LLVM's default tuning for Intel AVX-512
+/// CPUs keeps autovectorised loops at 256 bits, which halves the columns each
+/// comparison covers, and it fully unrolls shorter fixed-size loops into
+/// scalar code instead of vectorising them. LLVM also turns an AVX-512 masked
+/// add written with intrinsics back into this form.
+///
+/// Always inlined: for byte ordinals LLVM otherwise calls it out of line for
+/// every vector, passing the spans' pixels through memory.
+#[expect(clippy::inline_always, reason = "measured: see above")]
+#[inline(always)]
+fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
+    count: &mut [u16; N],
+    value: &[O; N],
+    spans: [(&[O; N], &[O; N]); K],
+) {
+    // Indexed rather than `pixels.map(...)`: LLVM moves a short array by
+    // value through a general register and widens it a lane at a time,
+    // where indexing gives one zero-extending load.
+    let lanes = |pixels: &[O; N]| V::new(std::array::from_fn(|lane| pixels[lane].into()));
+    let value = lanes(value);
+
+    // A true comparison is all ones, or -1, so subtracting an entering pixel's
+    // comparison adds it to the count and adding a leaving one removes it.
+    let updated = spans
+        .iter()
+        .fold(V::new(*count), |count, (leaving, entering)| {
+            count - lanes(entering).simd_lt(value) + lanes(leaving).simd_lt(value)
+        });
+    *count = updated.to_array();
+}
+
+/// Spans of the kernel folded into each pass over a row of counts.
+const SPANS_PER_PASS: usize = 4;
+
+impl<O: OrdinalType> PivotMut<'_, O> {
+    /// Moves the pivot toward `rank` and returns the matching ordinal value.
+    ///
+    /// Searches whole blocks in the required direction, updating the cached
+    /// aligned pivot and count when it finds the block containing the result.
+    #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
+    pub fn search_up_down(
+        self,
+        region: CircularRegion<'_>,
+        rank: u16,
+        omnigram: &Omnigram,
+        select: BitSelect,
+    ) -> u16 {
+        let mut count_val = *self.count;
+        let mut pivot_val = self.value.cast_to_u16();
+
+        debug_assert!(pivot_val.is_multiple_of(CoordBlock::LEN_U16));
+
+        let (lo, hi) = omnigram.split_at_ordinal(pivot_val);
+
+        if count_val >= rank {
+            for chunk in lo.iter().rev() {
+                let cmp = chunk.cmp(region);
+
+                let cmp_count = count_ones(cmp);
+
+                if cmp_count > count_val - rank {
+                    // The solution is in this chunk, store the aligned pivot and iterate through elements.
+
+                    *self.value = O::cast_from_u16(pivot_val);
+                    *self.count = count_val;
+
+                    // The `count_val - rank + 1`th item from the block's top,
+                    // counted from its bottom instead: no bits to reverse.
+                    return pivot_val - CoordBlock::LEN_U16
+                        + select.nth(cmp, cmp_count - (count_val - rank));
+                }
+
+                pivot_val -= CoordBlock::LEN_U16;
+                count_val -= cmp_count;
+            }
+        } else {
+            for chunk in hi {
+                let cmp = chunk.cmp(region);
+
+                let cmp_count = count_ones(cmp);
+
+                if cmp_count >= rank - count_val {
+                    // The solution is in this chunk, store the aligned pivot and iterate through elements.
+
+                    *self.value = O::cast_from_u16(pivot_val);
+                    *self.count = count_val;
+
+                    return pivot_val + select.nth(cmp, rank - count_val);
+                }
+
+                pivot_val += CoordBlock::LEN_U16;
+                count_val += cmp_count;
+            }
+        }
+
+        pivot_val
+    }
+}
+
+impl<O: OrdinalType> Pivot<O> {
+    /// Borrows the fields the same way a column of `Pivots` does.
+    pub const fn as_mut(&mut self) -> PivotMut<'_, O> {
+        PivotMut {
+            value: &mut self.value,
+            count: &mut self.count,
+        }
+    }
+}
