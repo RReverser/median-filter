@@ -10,6 +10,9 @@ on:
         description: Criterion filter for the benchmarks to run
         # Leaves out imageproc, whose large radii take minutes per radius.
         default: rust|cpp
+      rustflags:
+        description: Extra Rust flags for the benchmarks, such as target features to turn off
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -195,7 +198,7 @@ jobs:
         env:
           BENCH: ${{ inputs.bench }}
           # Replaces `.cargo/config.toml`'s flags, so repeats them.
-          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }}
+          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
       - uses: actions/upload-artifact@v4
         with:
           name: criterion-${{ matrix.os }}
