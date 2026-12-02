@@ -76,19 +76,26 @@ jobs:
           - name: x86-64 Linux, native
             os: ubuntu-latest
             cpu: native
+            target: x86_64-unknown-linux-gnu
           - name: x86-64 Linux, x86-64-v2
             os: ubuntu-latest
             cpu: x86-64-v2
+            target: x86_64-unknown-linux-gnu
           - name: x86-64 Linux, baseline
             os: ubuntu-latest
             cpu: x86-64
+            target: x86_64-unknown-linux-gnu
           - name: AArch64 Linux
             os: ubuntu-24.04-arm
             cpu: native
+            target: aarch64-unknown-linux-gnu
             clippy: true
             linkflags: -C link-arg=-fuse-ld=lld
     env:
       RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings ${{ matrix.linkflags }}
+      # An explicit target keeps `RUSTFLAGS` off build scripts, which may be
+      # restored from a cache built on a runner with another processor.
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -180,11 +187,14 @@ jobs:
         include:
           - name: x86-64 Linux
             os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
           - name: AArch64 Linux
             os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             linkflags: -C link-arg=-fuse-ld=lld
           - name: AArch64 macOS
             os: macos-latest
+            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -199,6 +209,8 @@ jobs:
           BENCH: ${{ inputs.bench }}
           # Replaces `.cargo/config.toml`'s flags, so repeats them.
           RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
+          # Keeps `RUSTFLAGS` off build scripts, as in `test`.
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: criterion-${{ matrix.os }}
