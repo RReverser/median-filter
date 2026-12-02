@@ -8,6 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The C++ reference's NEON code passes vectors between intrinsics of other
+  # element types without casts, which clang allows and GCC rejects. Only
+  # C++: Criterion's `alloca` builds its C with `-flto` under clang, which
+  # GNU ld can't link.
+  CXX: clang++
 
 jobs:
   fmt:
