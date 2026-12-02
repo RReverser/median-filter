@@ -319,31 +319,63 @@ impl<'a, T: Copy> PaddedView<'a, T> {
             * overlap(self.left, self.cols, self.image.cols)
     }
 
+    /// Splits the rectangle into its rows above the image, those that cross
+    /// it, and those below.
+    fn split(self) -> PaddedRows<'a, T> {
+        // How much of `start..start + len` lies in the image's `extent`, as
+        // a range of the image's own positions.
+        let overlap = |start: usize, len: usize, extent: usize| {
+            let first = max(start, self.border);
+            let end = min(start + len, self.border + extent);
+            (first < end).then(|| first - self.border..end - self.border)
+        };
+        let rows = overlap(self.top, self.rows, self.image.rows);
+        let cols = overlap(self.left, self.cols, self.image.cols);
+        // Without any, every row is above the image, and every pixel before.
+        let (above, rows) = rows.map_or((self.rows, 0..0), |rows| {
+            (rows.start + self.border - self.top, rows)
+        });
+        let (before, cols) = cols.map_or((self.cols, 0..0), |cols| {
+            (cols.start + self.border - self.left, cols)
+        });
+        PaddedRows {
+            above,
+            below: self.rows - above - rows.len(),
+            before,
+            image: self.image.sub(rows, cols),
+        }
+    }
+
     /// Iterates over the rectangle's rows from top to bottom.
     fn rows(self) -> impl Iterator<Item = PaddedRow<'a, T>> {
-        // The image's columns within the rectangle, if any.
-        let start = max(self.left, self.border);
-        let end = min(self.left + self.cols, self.border + self.image.cols);
-        let (before, columns) = if start < end {
-            (start - self.left, start - self.border..end - self.border)
-        } else {
-            (self.cols, 0..0)
+        let PaddedRows {
+            above,
+            below,
+            before,
+            image,
+        } = self.split();
+        let border = PaddedRow {
+            before: self.cols,
+            pixels: &[],
         };
-        let image_rows = self.border..self.border + self.image.rows;
-        // Narrowed once to those columns, so that rows need no slicing each.
-        let image = self.image.sub(0..self.image.rows, columns);
-        (self.top..self.top + self.rows).map(move |y| {
-            if image_rows.contains(&y) {
-                let pixels = image.row(y - self.border);
-                PaddedRow { before, pixels }
-            } else {
-                PaddedRow {
-                    before: self.cols,
-                    pixels: &[],
-                }
-            }
-        })
+        let image = image.rows().map(move |pixels| PaddedRow { before, pixels });
+        std::iter::repeat_n(border, above)
+            .chain(image)
+            .chain(std::iter::repeat_n(border, below))
     }
+}
+
+/// A `PaddedView`'s rows in three runs: only zeros, then crossing the image,
+/// then only zeros again.
+struct PaddedRows<'a, T> {
+    /// Rows above the image.
+    above: usize,
+    /// Rows below the image.
+    below: usize,
+    /// Zeros before the image's pixels in each row that crosses it.
+    before: usize,
+    /// The image's pixels in the rows that cross it.
+    image: View<'a, T>,
 }
 
 /// Mutably borrows a rectangle of a row-major image, as `View` does.
@@ -858,8 +890,8 @@ fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 
     // Counts the pixels with each value. The border's zeros are counted
     // together, after the image's pixels.
-    for row in padded_input.rows() {
-        for &pixel in row.pixels {
+    for pixels in padded_input.split().image.rows() {
+        for &pixel in pixels {
             // Wraps to zero only when all 2^16 pixels of the largest tile
             // have this value; see `SortPosition`.
             let count = &mut table[pixel.pixel_value()];
@@ -1575,7 +1607,7 @@ impl Omnigram<'_> {
         let zero = [C::default()];
         let has_border = padded_input.image_pixels() < len;
         let border = has_border.then_some(&zero[..]);
-        let seen = C::SeenValues::covering(padded_input.rows().map(|row| row.pixels).chain(border));
+        let seen = C::SeenValues::covering(padded_input.split().image.rows().chain(border));
 
         C::sort_tile(padded_input, &seen, tables, ordinal_image, tuples);
 
