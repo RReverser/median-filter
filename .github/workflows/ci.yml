@@ -108,6 +108,40 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run build
       - run: npm test
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: |
+            pkg
+            pkg-relaxed
+
+  site:
+    # Publishes the demo, once the modules it loads have passed their tests,
+    # as the only commit on the `site` branch, which Cloudflare Pages serves
+    # as it is. Replacing that commit keeps the built modules from piling
+    # up in the repository's history.
+    name: Site
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: wasm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm
+      - run: demo/site.sh
+      - name: Push to the site branch
+        working-directory: _site
+        run: |
+          git init -q -b site
+          git add -A
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "Demo built from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" site
 
   bench:
     # Real timings on each architecture: Rust against the C++ reference,
