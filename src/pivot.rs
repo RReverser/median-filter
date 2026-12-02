@@ -174,14 +174,33 @@ impl<O: OrdinalType> Pivots<'_, O> {
         let (counts, _) = self.counts.as_chunks_mut::<COUNT_LANES>();
         let (values, _) = self.values.as_chunks::<COUNT_LANES>();
         let vectors = counts.len();
-        let vector_spans = spans.map(|(leaving, entering)| {
-            let (leaving, entering) = (leaving.as_chunks().0, entering.as_chunks().0);
-            assert!(leaving.len() == vectors && entering.len() == vectors);
-            (leaving, entering)
-        });
-        for (vector, (count, value)) in zip(counts, values).enumerate() {
-            let spans =
-                vector_spans.map(|(leaving, entering)| (&leaving[vector], &entering[vector]));
+        // The span arrays are filled by loops rather than `array::map`, which
+        // LLVM can leave out of line, and sliced to exactly `vectors` up
+        // front, as are the values, so that indexing them all by vector
+        // needs no bounds checks.
+        let mut vector_spans = [(&[][..], &[][..]); K];
+        for (slot, (leaving, entering)) in zip(&mut vector_spans, spans) {
+            *slot = (
+                &leaving.as_chunks().0[..vectors],
+                &entering.as_chunks().0[..vectors],
+            );
+        }
+        let values = &values[..vectors];
+        for vector in 0..vectors {
+            let (count, value) = (&mut counts[vector], &values[vector]);
+            let mut spans = [(value, value); K];
+            for (slot, (leaving, entering)) in zip(&mut spans, vector_spans) {
+                debug_assert!(vector < leaving.len() && vector < entering.len());
+                // SAFETY: both were sliced to `vectors` above. Indexed
+                // unchecked because LLVM keeps the slices on the stack for
+                // want of registers, and so forgets their lengths.
+                *slot = unsafe {
+                    (
+                        leaving.get_unchecked(vector),
+                        entering.get_unchecked(vector),
+                    )
+                };
+            }
             add_span_lanes::<u16x32, O, COUNT_LANES, K>(count, value, spans);
         }
 
@@ -213,13 +232,15 @@ impl<O: OrdinalType> Pivots<'_, O> {
             return start;
         };
         let values = self.values[start..].first_chunk().unwrap();
-        let spans = spans.map(|(leaving, entering)| -> (&[O; N], &[O; N]) {
-            (
+        // A loop rather than `array::map`, as in `add_spans`.
+        let mut chunks = [(values, values); K];
+        for (slot, (leaving, entering)) in zip(&mut chunks, spans) {
+            *slot = (
                 leaving[start..].first_chunk().unwrap(),
                 entering[start..].first_chunk().unwrap(),
-            )
-        });
-        add_span_lanes::<V, O, N, K>(counts, values, spans);
+            );
+        }
+        add_span_lanes::<V, O, N, K>(counts, values, chunks);
         start + N
     }
 }
@@ -319,8 +340,13 @@ fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
     spans: [(&[O; N], &[O; N]); K],
 ) {
     if O::BYTES {
-        let spans = spans.map(|(leaving, entering)| (O::as_bytes(leaving), O::as_bytes(entering)));
-        V::add_byte_spans(count, O::as_bytes(value), spans);
+        let value = O::as_bytes(value);
+        // A loop rather than `array::map`, as in `add_spans`.
+        let mut bytes = [(value, value); K];
+        for (slot, (leaving, entering)) in zip(&mut bytes, spans) {
+            *slot = (O::as_bytes(leaving), O::as_bytes(entering));
+        }
+        V::add_byte_spans(count, value, bytes);
     } else {
         add_wide_lanes::<V, O, N, K>(count, value, spans);
     }
