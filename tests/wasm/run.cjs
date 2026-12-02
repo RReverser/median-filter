@@ -1,9 +1,10 @@
 // Checks the JavaScript bindings in Chromium against native results.
 //
-// Usage: node tests/wasm/run.cjs <cases directory>, from the repository root,
-// after building the module into `pkg/` with wasm-bindgen (`--target web`)
-// and writing the cases with `cargo run --release --example wasm_cases`.
-// Needs the `playwright` package and its Chromium.
+// Usage: node tests/wasm/run.cjs <cases directory> [--no-relaxed-simd], from
+// the repository root, after `js/build.sh` and writing the cases with
+// `cargo run --release --example wasm_cases`. Chromium has relaxed SIMD, so
+// `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
+// build without it. Needs the packages in `package.json`, and Chromium.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,6 +12,8 @@ const { chromium } = require('playwright');
 
 const root = path.resolve(__dirname, '../..');
 const cases = path.relative(root, path.resolve(process.argv[2]));
+const relaxed = !process.argv.includes('--no-relaxed-simd');
+const detect = '/node_modules/wasm-feature-detect/dist/esm/index.js';
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 
 // Serves the repository with cross-origin isolation, which the module's
@@ -34,6 +37,20 @@ const server = http.createServer((request, response) => {
   const browser = await chromium.launch();
   const page = await browser.newPage();
   page.on('pageerror', (error) => console.log('page error:', error.message));
+  if (!relaxed) {
+    await page.route(`**${detect}`, (route) =>
+      route.fulfill({
+        contentType: 'text/javascript',
+        body: `export * from '${detect}?real'; export const relaxedSimd = async () => false;`,
+      }),
+    );
+  }
+  // Which build the worker loads, to check the detection's choice.
+  const builds = new Set();
+  page.context().on('request', (request) => {
+    const build = new URL(request.url()).pathname.match(/^\/(pkg|pkg-relaxed)\/median_filter\.js$/);
+    if (build) builds.add(build[1]);
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/tests/wasm/index.html?cases=/${cases}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 10 * 60 * 1000 })
@@ -42,7 +59,9 @@ const server = http.createServer((request, response) => {
   server.close();
 
   if (result.error) throw new Error(result.error);
-  console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads`);
+  const expected = relaxed ? 'pkg-relaxed' : 'pkg';
+  console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads, loaded ${[...builds]}`);
+  if (builds.size !== 1 || !builds.has(expected)) throw new Error(`expected only ${expected} to load`);
   let failed = 0;
   for (const { name, ok, ms } of result.results) {
     if (!ok) failed++;

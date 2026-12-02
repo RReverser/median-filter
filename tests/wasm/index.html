@@ -1,6 +1,9 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Median filter: JavaScript bindings</title>
+<script type="importmap">
+  { "imports": { "wasm-feature-detect": "/node_modules/wasm-feature-detect/dist/esm/index.js" } }
+</script>
 <script type="module">
   // Checks every case in `?cases=` against its native result through the
   // public wrapper, and times the photo cases; see `run.cjs`.

@@ -88,19 +88,11 @@ jobs:
 
   wasm:
     # The JavaScript bindings in Chromium, threads included, against native
-    # results: once with SIMD128 alone and once with relaxed SIMD, which
-    # takes different paths. Threads need nightly and a rebuilt `std`; the
-    # flags come from `.cargo/config.toml`.
-    name: Wasm (${{ matrix.simd }})
+    # results, with each of the two builds `js/build.sh` makes: with relaxed
+    # SIMD, which Chromium has, and with fixed-width SIMD alone, for engines
+    # without it.
+    name: Wasm
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - simd: simd128
-            rustflags: '[]'
-          - simd: relaxed-simd
-            rustflags: '["-C", "target-feature=+relaxed-simd"]'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -108,21 +100,14 @@ jobs:
           components: rust-src
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.simd }}
       # Must match the `wasm-bindgen` version in `Cargo.lock`.
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@0.2.130
-      # `--config` adds to the target's flags in `.cargo/config.toml`.
-      - run: >
-          cargo build --release --lib --target wasm32-unknown-unknown
-          -Z build-std=panic_abort,std
-          --config 'target.wasm32-unknown-unknown.rustflags=${{ matrix.rustflags }}'
-      - run: wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/median_filter.wasm
-      - run: cargo run --release --example wasm_cases -- target/wasm-cases
-      - run: npm install --no-save playwright && npx playwright install --with-deps chromium
-      - run: node tests/wasm/run.cjs target/wasm-cases
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - run: npm test
 
   bench:
     # Real timings on each architecture: Rust against the C++ reference,
