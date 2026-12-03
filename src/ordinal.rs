@@ -8,7 +8,7 @@ use crate::bits::{BitSelect, count_ones};
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock};
-use crate::pivot::{Pivot, SolvedColumn};
+use crate::pivot::{Pivot, SolvedColumn, TRANSPOSE_BLOCK};
 use crate::sort::{SeenValues, sort_in_bands, sort_in_one};
 use crate::tile::SortPosition;
 use crate::view::{PaddedView, View};
@@ -43,6 +43,17 @@ pub trait OrdinalType:
     fn stored_bytes<const N: usize>(_stored: &[Self::Stored; N]) -> &[i8; N] {
         unreachable!("only byte ordinals are compared as bytes")
     }
+
+    /// Moves each kernel row's pixel at each step, `rows[row][step]`, to
+    /// `dst[step * stride + first_row + row]`, in blocks of steps, and
+    /// returns how many steps the blocks covered.
+    fn transpose_rows(
+        rows: [&[Self::Stored]; TRANSPOSE_BLOCK],
+        steps: usize,
+        dst: &mut [Self::Stored],
+        stride: usize,
+        first_row: usize,
+    ) -> usize;
 
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
     #[inline]
@@ -178,6 +189,69 @@ impl OrdinalType for u8 {
         stored
     }
 
+    /// Each pair of rows' bytes, interleaved, make one 16-bit lane, so two
+    /// 16-bit transposes move a block of 16 rows by 16 steps.
+    #[inline]
+    fn transpose_rows(
+        rows: [&[i8]; TRANSPOSE_BLOCK],
+        steps: usize,
+        dst: &mut [i8],
+        stride: usize,
+        first_row: usize,
+    ) -> usize {
+        transpose_blocks(
+            rows,
+            steps,
+            dst,
+            stride,
+            first_row,
+            |rows: [&[i8; 16]; 16]| {
+                // With AVX2, each vector holds a row from each half of the
+                // block, a 128-bit lane each, and each lane's transpose
+                // leaves a step's upper rows and the step 8 later's, which
+                // one permute per vector brings together with the lower rows.
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                {
+                    use std::arch::x86_64::{
+                        __m256i, _mm256_permute4x64_epi64, _mm256_unpackhi_epi8,
+                        _mm256_unpacklo_epi8,
+                    };
+                    let rows: [__m256i; 8] = std::array::from_fn(|row| {
+                        bytemuck::must_cast([*rows[row], *rows[row + 8]])
+                    });
+                    // SAFETY: only compiled where the target enables AVX2.
+                    let pairs = std::array::from_fn(|i| unsafe {
+                        let (x, y) = (rows[i % 4 * 2], rows[i % 4 * 2 + 1]);
+                        if i < 4 {
+                            _mm256_unpacklo_epi8(x, y)
+                        } else {
+                            _mm256_unpackhi_epi8(x, y)
+                        }
+                    });
+                    let steps = transpose_lanes(pairs)
+                        // SAFETY: as above.
+                        .map(|steps| unsafe { _mm256_permute4x64_epi64::<0b11_01_10_00>(steps) });
+                    let halves: [[[i8; 16]; 2]; 8] = bytemuck::must_cast(steps);
+                    std::array::from_fn(|step| halves[step % 8][step / 8])
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                {
+                    let rows: [wide::u8x16; 16] =
+                        std::array::from_fn(|row| bytemuck::must_cast(*rows[row]));
+                    let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
+                        std::array::from_fn(|pair| {
+                            bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
+                        })
+                    };
+                    bytemuck::must_cast([
+                        wide::u16x8::transpose(pairs(wide::u8x16::unpack_low)),
+                        wide::u16x8::transpose(pairs(wide::u8x16::unpack_high)),
+                    ])
+                }
+            },
+        )
+    }
+
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
     // bits are zero and a byte can name a pivot by its block; no more bits
     // can be dropped without losing a pivot's position.
@@ -304,6 +378,45 @@ impl OrdinalType for u16 {
     const ORDINAL_SHIFT: usize = 0;
 
     type Stored = i16;
+
+    /// Each half of a block of 16 rows by 8 steps transposes on its own.
+    #[inline]
+    fn transpose_rows(
+        rows: [&[i16]; TRANSPOSE_BLOCK],
+        steps: usize,
+        dst: &mut [i16],
+        stride: usize,
+        first_row: usize,
+    ) -> usize {
+        transpose_blocks(
+            rows,
+            steps,
+            dst,
+            stride,
+            first_row,
+            |rows: [&[i16; 8]; 16]| {
+                // With AVX2, each vector holds a row from each half of the
+                // block, so one transpose moves both halves, a 128-bit lane
+                // each.
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                {
+                    bytemuck::must_cast(transpose_lanes(std::array::from_fn(|row| {
+                        bytemuck::must_cast([*rows[row], *rows[row + 8]])
+                    })))
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                {
+                    let half = |half: usize| {
+                        wide::u16x8::transpose(std::array::from_fn(|row| {
+                            bytemuck::must_cast(*rows[half * 8 + row])
+                        }))
+                    };
+                    let (upper, lower) = (half(0), half(1));
+                    std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
+                }
+            },
+        )
+    }
 
     #[inline]
     fn store(self) -> Self::Stored {
@@ -435,4 +548,73 @@ impl OrdinalType for u16 {
             pivot,
         }
     }
+}
+
+/// Transposes the 16-bit pixels of each 128-bit lane of eight vectors, as
+/// `wide::u16x8::transpose` does for one lane. `wide` has no interleaves
+/// within 128-bit lanes, and its shuffles with constant indices don't fold
+/// into them.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn transpose_lanes(rows: [std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64::__m256i; 8] {
+    use std::arch::x86_64::{
+        _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16,
+        _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    };
+    // SAFETY: only compiled where the target enables AVX2.
+    unsafe {
+        let pairs: [_; 8] = std::array::from_fn(|i| {
+            let (x, y) = (rows[i & !1], rows[i | 1]);
+            if i % 2 == 0 {
+                _mm256_unpacklo_epi16(x, y)
+            } else {
+                _mm256_unpackhi_epi16(x, y)
+            }
+        });
+        let quads: [_; 8] = std::array::from_fn(|i| {
+            let first = i / 4 * 4 + i % 4 / 2;
+            let (x, y) = (pairs[first], pairs[first + 2]);
+            if i % 2 == 0 {
+                _mm256_unpacklo_epi32(x, y)
+            } else {
+                _mm256_unpackhi_epi32(x, y)
+            }
+        });
+        std::array::from_fn(|i| {
+            let (x, y) = (quads[i / 2], quads[i / 2 + 4]);
+            if i % 2 == 0 {
+                _mm256_unpacklo_epi64(x, y)
+            } else {
+                _mm256_unpackhi_epi64(x, y)
+            }
+        })
+    }
+}
+
+/// `OrdinalType::transpose_rows` for blocks of `STEPS` steps, which
+/// `transpose` turns into each step's pixels by row.
+#[inline]
+fn transpose_blocks<S: Copy, const STEPS: usize>(
+    rows: [&[S]; TRANSPOSE_BLOCK],
+    steps: usize,
+    dst: &mut [S],
+    stride: usize,
+    first_row: usize,
+    transpose: impl Fn([&[S; STEPS]; TRANSPOSE_BLOCK]) -> [[S; TRANSPOSE_BLOCK]; STEPS],
+) -> usize {
+    // Every step's rows fit, so none needs checking.
+    assert!(first_row + TRANSPOSE_BLOCK <= stride);
+    // Every row cut to `steps`, so its blocks provably number `blocks`.
+    let blocks = steps / STEPS;
+    let rows: [&[[S; STEPS]]; TRANSPOSE_BLOCK] =
+        std::array::from_fn(|row| rows[row][..steps].as_chunks().0);
+    // Checked, so that each block provably splits into `STEPS` steps.
+    let block_len = STEPS.checked_mul(stride).expect("a block fits in memory");
+    for (block, dst) in zip(0..blocks, dst.chunks_exact_mut(block_len)) {
+        let pixels = transpose(std::array::from_fn(|row| &rows[row][block]));
+        for (pixels, dst) in zip(pixels, dst.chunks_exact_mut(stride)) {
+            dst[first_row..][..TRANSPOSE_BLOCK].copy_from_slice(&pixels);
+        }
+    }
+    blocks * STEPS
 }

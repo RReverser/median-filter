@@ -62,37 +62,28 @@ pub struct FilterScratch<O: OrdinalType> {
     pub first_row: FirstRowScratch<O>,
 }
 
-/// The pixels of one kernel row that change when a window steps right.
-#[derive(Clone, Copy, Zeroable)]
-pub struct StepPixels<O> {
-    /// The pixel that leaves the window on its left edge.
-    pub left: O,
-    /// The pixel that enters the window on its right edge.
-    pub right: O,
-}
-
-impl<S: Copy + Ord> StepPixels<S> {
-    /// Returns how this step changes the number of the window's pixels in
-    /// this kernel row that are below `pivot`.
-    #[inline]
-    pub fn count_change(&self, pivot: S) -> i16 {
-        i16::from(self.right < pivot) - i16::from(self.left < pivot)
-    }
-}
-
 /// Buffers for `OrdinalFilter::solve_first_row`.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 pub struct FirstRowScratch<O: OrdinalType> {
     /// For each step right along the first output row, the pixels that
-    /// change, one kernel row after another, as the ordinal image holds them.
-    pub transposed: [StepPixels<O::Stored>; MAX_TRANSPOSED_PIXELS],
+    /// leave the window on its left edge, one kernel row after another, as
+    /// the ordinal image holds them.
+    pub leaving: [O::Stored; MAX_TRANSPOSED_PIXELS],
+    /// The pixels that enter the window on its right edge, laid out alike.
+    pub entering: [O::Stored; MAX_TRANSPOSED_PIXELS],
     /// Pixels of the first window, for selecting its ranked value.
     pub first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
 }
 
 /// Rows of transposed pixels are padded to this many pixels.
 pub const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
+
+/// Kernel rows in each block of the first rows' transpose, which tiles the
+/// transposed rows. Each block takes as many steps as fill a 16-byte vector
+/// per row, and then holds 16 bytes' worth of rows per step.
+pub const TRANSPOSE_BLOCK: usize = 16;
+const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 
 /// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
 ///

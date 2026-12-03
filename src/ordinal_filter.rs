@@ -11,8 +11,9 @@ use crate::omnigram::Omnigram;
 use crate::ordinal::OrdinalType;
 use crate::pivot::{
     FilterScratch, FirstRowScratch, MAX_TRANSPOSED_PIXELS, Pivots, SolvedColumn, SolvedPixel,
-    StepPixels, TRANSPOSED_ROW_ALIGNMENT,
+    TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT,
 };
+use crate::tile::MAX_TILE_SIDE;
 use crate::view::{View, ViewMut};
 
 /// Holds the kernel, rank, and inverse map used to scan an ordinal tile.
@@ -48,45 +49,83 @@ impl<'a> OrdinalFilter<'a> {
     fn transpose_first_rows<'s, O: OrdinalType>(
         &self,
         ordinal_input: View<O::Stored>,
-        transposed: &'s mut [StepPixels<O::Stored>; MAX_TRANSPOSED_PIXELS],
-    ) -> impl Iterator<Item = &'s [StepPixels<O::Stored>]> {
+        leaving: &'s mut [O::Stored; MAX_TRANSPOSED_PIXELS],
+        entering: &'s mut [O::Stored; MAX_TRANSPOSED_PIXELS],
+    ) -> impl Iterator<Item = (&'s [O::Stored], &'s [O::Stored])> {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder. The padding
-        // is never written: the scratch starts out zeroed, every block of
-        // one filter lays the rows out alike, and the loop below writes only
-        // the kernel's rows, all of them at every step.
+        // only ever holds zeros: the scratch starts out zeroed, every block
+        // of one filter lays the rows out alike, and the loop below writes
+        // the kernel's rows, all of them at every step, and zeros past them.
         let kernel_width_ceil =
             (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
 
         // One step per output column after the first.
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
-        let transposed = &mut transposed[..steps * kernel_width_ceil];
-        debug_assert!(transposed.chunks_exact(kernel_width_ceil).all(|step| {
-            step[self.kernel.diameter() + 1..].iter().all(|pixels| {
-                pixels.left == O::Stored::default() && pixels.right == O::Stored::default()
+        let leaving = &mut leaving[..steps * kernel_width_ceil];
+        let entering = &mut entering[..steps * kernel_width_ceil];
+        debug_assert!(
+            zip(
+                leaving.chunks_exact(kernel_width_ceil),
+                entering.chunks_exact(kernel_width_ceil)
+            )
+            .flat_map(|(leaving, entering)| {
+                let padding = self.kernel.diameter() + 1..;
+                leaving[padding.clone()].iter().chain(&entering[padding])
             })
-        }));
+            .all(|&pixel| pixel == O::Stored::default())
+        );
 
-        // The first window sits in the tile's corner, so the kernel's rows and
-        // spans are the tile's.
-        for (row, span) in zip(ordinal_input.rows(), self.kernel.row_spans()) {
-            let (left_start, right_start) = span.extent.into_inner();
+        // Shears/transposes the kernel's rows into the buffer, a block of
+        // rows at a time. Rows past the kernel's transpose as zeros into the
+        // padding, which the row alignment leaves room for.
+        let zeros = [O::Stored::default(); MAX_TILE_SIDE];
+        let rows = self.kernel.diameter() + 1;
+        for first_row in (0..rows).step_by(TRANSPOSE_BLOCK) {
+            let mut sides = [(&zeros[..steps], &zeros[..steps]); TRANSPOSE_BLOCK];
+            for (side, span) in zip(&mut sides, self.kernel.row_spans().skip(first_row)) {
+                // The first window sits in the tile's corner, so the kernel's
+                // rows and spans are the tile's.
+                let row = ordinal_input.row(span.offset);
+                let (left_start, right_start) = span.extent.into_inner();
+                // Each step drops the previous window's left pixel in this
+                // row and takes in its own right pixel.
+                *side = (
+                    &row[left_start..][..steps],
+                    &row[right_start + 1..][..steps],
+                );
+            }
 
-            // Each step drops the previous window's left pixel in this row
-            // and takes in its own right pixel. The transposed rows below
-            // cut both off after the last step.
-            let left = &row[left_start..];
-            let right = &row[right_start + 1..];
-
-            // Shears/transposes the row into the buffer.
-            for (&left, &right, dst) in
-                izip!(left, right, transposed.chunks_exact_mut(kernel_width_ceil))
-            {
-                dst[span.offset] = StepPixels { left, right };
+            let done = O::transpose_rows(
+                std::array::from_fn(|row| sides[row].0),
+                steps,
+                leaving,
+                kernel_width_ceil,
+                first_row,
+            );
+            O::transpose_rows(
+                std::array::from_fn(|row| sides[row].1),
+                steps,
+                entering,
+                kernel_width_ceil,
+                first_row,
+            );
+            for (offset, (left, right)) in sides.into_iter().enumerate() {
+                for (pixels, dst) in [(left, &mut *leaving), (right, &mut *entering)] {
+                    for (&pixel, dst) in zip(
+                        &pixels[done..],
+                        dst[done * kernel_width_ceil..].chunks_exact_mut(kernel_width_ceil),
+                    ) {
+                        dst[first_row + offset] = pixel;
+                    }
+                }
             }
         }
 
-        transposed.chunks_exact(kernel_width_ceil)
+        zip(
+            leaving.chunks_exact(kernel_width_ceil),
+            entering.chunks_exact(kernel_width_ceil),
+        )
     }
 
     /// Produces the first output row and initializes each column's pivot state.
@@ -101,7 +140,8 @@ impl<'a> OrdinalFilter<'a> {
         scratch: &mut FirstRowScratch<O>,
     ) {
         let FirstRowScratch {
-            transposed,
+            leaving,
+            entering,
             first_window,
         } = scratch;
 
@@ -125,18 +165,24 @@ impl<'a> OrdinalFilter<'a> {
         *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
-        let transposed = self.transpose_first_rows::<O>(ordinal_input, transposed);
+        let transposed = self.transpose_first_rows::<O>(ordinal_input, leaving, entering);
 
         // Walks across the row, updating pivot and count for each output pixel:
         // each step drops the previous column's left pixels and adds its own
         // right pixels.
         let first_pivot = once(cur_pivot);
-        let steps =
-            izip!(1.., rest_output, transposed).map(|(col, cardinal_output, transposed)| {
-                let count_diff = transposed
-                    .iter()
-                    .map(|pixels| pixels.count_change(cur_pivot.value.store()))
-                    .sum::<i16>();
+        let steps = izip!(1.., rest_output, transposed).map(
+            |(col, cardinal_output, (leaving, entering))| {
+                // How many of a kernel row's pixels that change lie below the
+                // pivot, at most a padded row's.
+                let pivot = cur_pivot.value.store();
+                let below = |pixels: &[O::Stored]| {
+                    pixels
+                        .iter()
+                        .map(|&pixel| i16::from(pixel < pivot))
+                        .sum::<i16>()
+                };
+                let count_diff = below(entering) - below(leaving);
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
@@ -152,7 +198,8 @@ impl<'a> OrdinalFilter<'a> {
                 *cardinal_output = self.omnigram.pixel(ordinal_output);
 
                 cur_pivot
-            });
+            },
+        );
 
         pivots.store(first_pivot.chain(steps));
     }
