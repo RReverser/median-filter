@@ -150,40 +150,39 @@ impl CoordBlock {
     /// bit `i` set for item `i`.
     #[inline]
     fn bitmask(flags: [u16x32; 2]) -> u64 {
-        // AVX2 has no movemask for 16-bit lanes, and narrowing each half
-        // on its own takes a cross-lane extract per 16 items. Packing two
-        // halves into bytes at once and putting the 64-bit quarters back in
-        // order needs one shuffle of each kind per 32 items.
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(target_feature = "avx512bw")
-        ))]
-        let [low, high] = flags.map(|flags| {
-            use std::arch::x86_64::{
-                _mm256_movemask_epi8, _mm256_packs_epi16, _mm256_permute4x64_epi64,
-            };
-            let [first, second]: [wide::u16x16; 2] = bytemuck::must_cast(flags);
-            // SAFETY: only compiled where the target enables AVX2.
-            let bits = unsafe {
-                let bytes = _mm256_packs_epi16(first.into(), second.into());
-                _mm256_movemask_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
-            };
-            u64::from(bits.cast_unsigned())
-        });
+        // AVX-512BW moves a mask out of 16-bit lanes directly.
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+        let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        // Elsewhere, such as AVX2, which has no movemask for 16-bit lanes,
+        // truncating the lanes to bytes first gives one byte mask per 32
+        // items: LLVM sees the lanes are all ones or all zeros and narrows
+        // them with a saturating pack, two vectors at once. `wide`'s
+        // `to_bitmask` for 16-bit lanes narrows each half on its own, which
+        // takes a cross-lane extract per 16 items.
         #[cfg(not(any(
-            all(
-                target_arch = "x86_64",
-                target_feature = "avx2",
-                not(target_feature = "avx512bw")
-            ),
+            all(target_arch = "x86_64", target_feature = "avx512bw"),
             all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
-        let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
+        let [low, high] = {
+            // Called twice rather than through `flags.map`, whose closure
+            // LLVM keeps out of line, where it no longer sees the comparisons
+            // that made the lanes and shifts each lane's low byte into place
+            // before narrowing.
+            #[inline]
+            fn bits(flags: u16x32) -> u64 {
+                let lanes: [u16; 32] = bytemuck::must_cast(flags);
+                #[expect(clippy::cast_possible_truncation, reason = "mask lanes")]
+                let bytes = std::array::from_fn(|lane| lanes[lane] as i8);
+                u64::from(wide::i8x32::new(bytes).to_bitmask())
+            }
+            let [first, second] = flags;
+            [bits(first), bits(second)]
+        };
         // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
         // narrowing and a byte mask each; narrowing two vectors at once
-        // first gives one byte mask per 16 items instead of two.
+        // first gives one byte mask per 16 items instead of two. Truncating
+        // as above becomes a general byte shuffle instead.
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let (low, high) = {
             use std::arch::wasm32::{i8x16_bitmask, i8x16_narrow_i16x8, v128};
