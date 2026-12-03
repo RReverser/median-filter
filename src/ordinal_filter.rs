@@ -173,16 +173,7 @@ impl<'a> OrdinalFilter<'a> {
         let first_pivot = once(cur_pivot);
         let steps = izip!(1.., rest_output, transposed).map(
             |(col, cardinal_output, (leaving, entering))| {
-                // How many of a kernel row's pixels that change lie below the
-                // pivot, at most a padded row's.
-                let pivot = cur_pivot.value.store();
-                let below = |pixels: &[O::Stored]| {
-                    pixels
-                        .iter()
-                        .map(|&pixel| i16::from(pixel < pivot))
-                        .sum::<i16>()
-                };
-                let count_diff = below(entering) - below(leaving);
+                let count_diff = O::count_change(entering, leaving, cur_pivot.value.store());
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 

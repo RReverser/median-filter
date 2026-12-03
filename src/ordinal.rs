@@ -1,6 +1,6 @@
 use std::any::type_name;
 use std::iter::zip;
-use std::ops::{IndexMut, RangeFull, RangeInclusive};
+use std::ops::{Add, IndexMut, RangeFull, RangeInclusive, Sub};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -8,7 +8,7 @@ use crate::bits::{BitSelect, count_ones};
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock};
-use crate::pivot::{Pivot, SolvedColumn, TRANSPOSE_BLOCK};
+use crate::pivot::{Pivot, SolvedColumn, TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT};
 use crate::sort::{SeenValues, sort_in_bands, sort_in_one};
 use crate::tile::SortPosition;
 use crate::view::{PaddedView, View};
@@ -54,6 +54,14 @@ pub trait OrdinalType:
         stride: usize,
         first_row: usize,
     ) -> usize;
+
+    /// How many more of `entering` than of `leaving` lie below `pivot`, for
+    /// rows of the same whole number of `TRANSPOSED_ROW_ALIGNMENT`s.
+    fn count_change(
+        entering: &[Self::Stored],
+        leaving: &[Self::Stored],
+        pivot: Self::Stored,
+    ) -> i16;
 
     /// Returns this pixel value as an index below `PIXEL_VALUES`.
     #[inline]
@@ -187,6 +195,17 @@ impl OrdinalType for u8 {
     #[inline]
     fn stored_bytes<const N: usize>(stored: &[Self::Stored; N]) -> &[i8; N] {
         stored
+    }
+
+    #[inline]
+    fn count_change(entering: &[i8], leaving: &[i8], pivot: i8) -> i16 {
+        let pivot = wide::i8x16::splat(pivot);
+        count_change(
+            entering,
+            leaving,
+            |pixels| wide::i8x16::new(*pixels).simd_lt(pivot),
+            wide::i16x16::from_i8x16,
+        )
     }
 
     /// A block of 16 rows by 16 steps: two permutes of whole rows with
@@ -431,6 +450,17 @@ impl OrdinalType for u16 {
 
     type Stored = i16;
 
+    #[inline]
+    fn count_change(entering: &[i16], leaving: &[i16], pivot: i16) -> i16 {
+        let pivot = wide::i16x16::splat(pivot);
+        count_change(
+            entering,
+            leaving,
+            |pixels| wide::i16x16::new(*pixels).simd_lt(pivot),
+            |lanes| lanes,
+        )
+    }
+
     /// A block of 16 rows by 8 steps: two permutes of whole rows with
     /// AVX-512BW, interleaves within 128-bit lanes with AVX2, and elsewhere
     /// each half of the rows on its own, by `trn` stages with NEON.
@@ -596,9 +626,8 @@ impl OrdinalType for u16 {
         let pivot_val = pivot - pivot % CoordBlock::LEN_U16;
 
         // Counts the number of pixels in the top left circular ROI that are below
-        // the aligned pivot.
-        #[expect(clippy::cast_possible_truncation)]
-        let count = smaller.iter().filter(|&&p| p < pivot_val).count() as Self;
+        // the aligned pivot, in the count's own width, which the window fits.
+        let count = smaller.iter().map(|&p| Self::from(p < pivot_val)).sum();
 
         SolvedColumn {
             ordinal: ordinal_output,
@@ -783,6 +812,52 @@ fn transpose_trn<const N: usize>(
         distance *= 2;
     }
     rows
+}
+
+/// `OrdinalType::count_change`, with `below` comparing a row's
+/// `TRANSPOSED_ROW_ALIGNMENT` pixels to the pivot as a vector, all ones in
+/// each lane that lies below, and `widen` taking such lanes to 16 bits.
+///
+/// Each lane tallies its own changes first, at most one per that many
+/// pixels of a padded row, so they add up at the pixels' own width. Written
+/// with vectors: from lanes of plain integers, LLVM also vectorizes across
+/// the row's vectors, which gathers each lane a pixel at a time.
+#[inline]
+fn count_change<S: Pod, V: Pod + Add<Output = V> + Sub<Output = V>>(
+    entering: &[S],
+    leaving: &[S],
+    below: impl Fn(&[S; TRANSPOSED_ROW_ALIGNMENT]) -> V,
+    widen: impl Fn(V) -> wide::i16x16,
+) -> i16 {
+    let entering = entering.as_chunks().0;
+    let leaving = leaving.as_chunks().0;
+    // A lane below is -1, so subtracting an entering one counts it up.
+    let lanes = zip(entering, leaving).fold(V::zeroed(), |lanes, (entering, leaving)| {
+        lanes - below(entering) + below(leaving)
+    });
+    let [low, high]: [wide::i16x8; 2] = bytemuck::must_cast(widen(lanes));
+    sum_lanes(low + high)
+}
+
+/// The sum of `lanes`, which is known to fit them.
+///
+/// Wasm SIMD adds pairs of lanes into 32-bit lanes in one instruction,
+/// `wide`'s `dot` with ones, where LLVM, and `wide`'s `reduce_add`, take
+/// out every lane on its own. Elsewhere LLVM reduces the vector in vectors.
+#[inline]
+fn sum_lanes(lanes: wide::i16x8) -> i16 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let pairs = lanes.dot(wide::i16x8::splat(1)).to_array();
+        #[expect(clippy::cast_possible_truncation, reason = "the sum fits")]
+        {
+            pairs.iter().sum::<i32>() as i16
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        lanes.to_array().iter().sum()
+    }
 }
 
 /// `OrdinalType::transpose_rows` for blocks of `STEPS` steps, which
