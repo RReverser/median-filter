@@ -97,28 +97,42 @@ the window. Most of the speed-ups are in how that work is laid out:
 - **Tile size from a cost model.** Output tiles are squares with a side of
   about 8·r^(2/3), the optimum of a count of the work involved (pixels
   sorted, tiles, blocks searched) rather than of timings on one machine.
-- **One counting sort per tile.** A tile's pixels are sorted with a
-  single counting pass over a per-value table, restricted to the values the
-  tile contains, which writes ordinals as it goes. The reference sorts
-  (value, coordinate) tuples with a radix sort.
-- **Smaller sort tables.** A tile has at most 2^16 pixels, so the table's
-  positions fit 16 bits with wrapping arithmetic, which halves the table for
-  16-bit pixels to 128 KiB.
+- **One counting pass over a tile's own values.** A tile's pixels are
+  sorted by counting them in a table restricted to the range of values the
+  tile contains, found in a pass of its own, and the table is kept zero
+  between tiles by clearing only that range. For 16-bit pixels the
+  reference sorts small tiles' (value, coordinate) tuples with `std::sort`,
+  and for larger ones allocates, clears and prefix-sums all 65,536 entries
+  of its table for every tile.
+- **Ordinals stored ready to compare.** The sort writes each ordinal with
+  its top bit flipped, so count updates compare it signed in one
+  instruction; the reference flips them for AVX2 in a separate scalar pass.
 - **8-bit tiles sorted in bands.** Runs of equal pixels make each table
   update wait on the previous one; sorting four bands of rows with their
   own tables overlaps those waits.
-- **16-bit ordinals for 16-bit pixels at every radius.**
+- **16-bit ordinals for 16-bit pixels at every radius.** The reference
+  quantizes them to 8 bits up to radius 32.
 - **No padded copy of the image.** The image is read in place, with the
   zeros around it described rather than stored, and every tile writes
   straight into its part of the output, so neither the input nor unaligned
   blocks are copied.
-- **Wider count updates.** Counts are updated with the widest vectors
-  available, several window spans per pass, with shorter vectors for the
-  remainder instead of padding.
-- **Cheaper bit tricks.** The nth set bit of a mask is found with `pdep`
-  where it is fast, and otherwise with Vigna's branch-free broadword select
-  instead of a loop. Window membership is a single signed compare, as both
-  sides fit 15 bits.
+- **Count updates for any tile width.** Columns after the last whole
+  vector are updated in shorter vectors, so tiles needn't be padded to a
+  multiple of the vector width, and need no case per width.
+- **One instruction per window test step.** On x86, each pair of byte
+  coordinate differences is squared and summed by a single `pmaddubsw`, and
+  with relaxed WebAssembly SIMD by its dot product, where the reference
+  widens to 16 bits and multiplies each. The sum is then tested against the
+  radius with a single signed compare, as both sides fit 15 bits, where
+  the reference's AVX2 code saturates, subtracts and compares with zero.
+- **Vector work where the reference loops.** Solutions forwarded from the
+  tile above, and an 8-bit tile's first pixel, are resolved with one test
+  of a block's items and a popcount or select, where the reference walks
+  the omnigram an item at a time or runs a full search.
+- **Cheaper bit selects.** The nth set bit of a mask is found with `pdep`
+  where it is fast, and otherwise with Vigna's branch-free broadword select,
+  with each byte's population from NEON's or WebAssembly's byte popcount,
+  instead of halving with popcounts and a table lookup.
 - **One portable code base.** Most hot loops are written for the
   autovectorizer or with [`wide`](https://crates.io/crates/wide), with
   explicit intrinsics only where the compiler can't find the right
@@ -127,7 +141,8 @@ the window. Most of the speed-ups are in how that work is laid out:
   popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
 - **Threads over bands and blocks.** The output is split into bands of
   rows and each band into blocks of tiles, both in parallel with Rayon, each
-  with scratch memory reused from tile to tile.
+  thread with scratch memory reused from block to block, where the
+  reference allocates its buffers for every block and tile.
 
 ## Testing
 
