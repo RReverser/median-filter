@@ -14,7 +14,7 @@ fn bench_median(c: &mut Criterion) {
     let img_u8 = &img.to_luma8();
     let img_u16 = &img.into_luma16();
 
-    let radii = [25u32, 50u32, 100u32];
+    let radii = [1u32, 2, 4, 8, 16, 25, 50, 100];
 
     let mut group = c.benchmark_group("median_filter");
     group.sample_size(40);
