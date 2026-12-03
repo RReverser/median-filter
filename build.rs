@@ -42,47 +42,108 @@ fn main() {
             .warnings(false)
             .std("c++17");
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if cfg!(target_arch = "x86_64") {
-            if std::is_x86_feature_detected!("avx512f") {
-                build.file("tests/cpp/fast_isotropic_median_filter_avx512.cc");
-            }
+        // Builds the reference for the same target and processor as the
+        // crate: `cc` already passes Cargo's target and any explicit target
+        // features, but not the target CPU, and this script itself runs on
+        // the host, so its own `cfg`s and feature detection describe the host.
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        let target_features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let has_feature = |feature: &str| target_features.split(',').any(|f| f == feature);
 
-            if std::is_x86_feature_detected!("avx2") {
+        match target_arch.as_str() {
+            "x86_64" => {
+                if has_feature("avx512f") {
+                    build.file("tests/cpp/fast_isotropic_median_filter_avx512.cc");
+                }
+                if has_feature("avx2") {
+                    build.files([
+                        "tests/cpp/fast_isotropic_median_filter_avx2.cc",
+                        "tests/cpp/ordinal_transform_avx2.cc",
+                    ]);
+                }
+            }
+            "aarch64" => {
                 build.files([
-                    "tests/cpp/fast_isotropic_median_filter_avx2.cc",
-                    "tests/cpp/ordinal_transform_avx2.cc",
+                    "tests/cpp/fast_isotropic_median_filter_neon.cc",
+                    "tests/cpp/ordinal_transform_neon.cc",
                 ]);
             }
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            build.files([
-                "tests/cpp/fast_isotropic_median_filter_neon.cc",
-                "tests/cpp/ordinal_transform_neon.cc",
-            ]);
+            _ => {}
         }
 
         if build.get_compiler().is_like_msvc() {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if std::is_x86_feature_detected!("avx512f") {
-                build.flag("/arch:AVX512");
-            } else if std::is_x86_feature_detected!("avx2") {
-                build.flag("/arch:AVX2");
-            } else if std::is_x86_feature_detected!("avx") {
-                build.flag("/arch:AVX");
-            } else if std::is_x86_feature_detected!("sse4.2") {
-                build.flag("/arch:SSE4.2");
+            if let Some(arch) = [
+                ("avx512f", "/arch:AVX512"),
+                ("avx2", "/arch:AVX2"),
+                ("avx", "/arch:AVX"),
+                ("sse4.2", "/arch:SSE4.2"),
+            ]
+            .into_iter()
+            .find_map(|(feature, arch)| has_feature(feature).then_some(arch))
+            {
+                build.flag(arch);
             }
-        } else {
-            build.flag("-march=native");
+        } else if let Some(cpu) = rustc_target_cpu() {
+            // Clang and GCC name x86 CPUs with `-march` and Arm ones with
+            // `-mcpu`. Rust's CPU names are LLVM's, which they share. The
+            // host's own CPU only describes the target when building for it.
+            let for_host = std::env::var("HOST").unwrap() == std::env::var("TARGET").unwrap();
+            if cpu != "native" || for_host {
+                match target_arch.as_str() {
+                    "x86" | "x86_64" => {
+                        build.flag(format!("-march={cpu}"));
+                    }
+                    "aarch64" | "arm" => {
+                        build.flag(format!("-mcpu={cpu}"));
+                    }
+                    _ => {}
+                }
+            }
         }
 
         build.compile("fast_median_cpp");
 
+        // Cargo doesn't rerun build scripts when the target's flags change,
+        // only for the variables named here. Flags set in config files
+        // aren't covered: `cargo clean` after changing those.
+        let target_flags = format!(
+            "CARGO_TARGET_{}_RUSTFLAGS",
+            std::env::var("TARGET")
+                .unwrap()
+                .to_uppercase()
+                .replace(['-', '.'], "_")
+        );
+        for flags in [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            &target_flags,
+        ] {
+            println!("cargo:rerun-if-env-changed={flags}");
+        }
         println!("cargo:rerun-if-changed=tests/filter_wrapper.cpp");
         println!("cargo:rerun-if-changed=tests/abseil-cpp");
         println!("cargo:rerun-if-changed=tests/cpp");
     }
+}
+
+/// The last `-C target-cpu` among the flags Cargo passes to rustc for the
+/// target, as `cc` reads them for its own flags.
+#[cfg(feature = "test")]
+fn rustc_target_cpu() -> Option<String> {
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let mut flags = flags.split('\x1f');
+    let mut cpu = None;
+    while let Some(flag) = flags.next() {
+        let codegen = match flag {
+            "-C" | "--codegen" => flags.next(),
+            _ => flag
+                .strip_prefix("-C")
+                .or_else(|| flag.strip_prefix("--codegen=")),
+        };
+        if let Some(value) = codegen.and_then(|codegen| codegen.strip_prefix("target-cpu=")) {
+            cpu = Some(value.to_owned());
+        }
+    }
+    cpu
 }
