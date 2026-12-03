@@ -196,7 +196,7 @@ impl MedianFilter {
     /// Chooses the compact or exact ordinal representation for the image radius.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
     fn apply_array<C: OrdinalType>(&self, input: PaddedView<C>, output: &mut [C]) {
-        if self.kernel.radius <= C::MAXIMUM_QUANTIZED_RADIUS {
+        if C::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             self.apply_array_impl::<u8, _>(input, output);
         } else {
             self.apply_array_impl::<u16, _>(input, output);

@@ -157,8 +157,9 @@ pub trait OrdinalType:
     ) -> SolvedColumn<Self>;
 
     /// Largest radius at which filtering this pixel type compresses ordinals
-    /// to bytes, which leaves less room for tiles but makes pivots smaller.
-    const MAXIMUM_QUANTIZED_RADIUS: usize;
+    /// to bytes, which leaves less room for tiles but makes pivots smaller,
+    /// or `None` if it never does.
+    const MAXIMUM_QUANTIZED_RADIUS: Option<usize>;
 
     /// Smallest output tile side worth sorting a tile of this pixel type for,
     /// since each tile pays for its table of pixel values.
@@ -335,7 +336,7 @@ impl OrdinalType for u8 {
     // four threads over radii 29 to 32), and behind from 33, by 3 to 4% up to
     // 36 and 26% at 48, as the tiles they allow shrink below what the radius
     // wants.
-    const MAXIMUM_QUANTIZED_RADIUS: usize = 32;
+    const MAXIMUM_QUANTIZED_RADIUS: Option<usize> = Some(32);
 
     // Measured, not derived: a tile costs about 1.7 microseconds for its
     // 256-entry table, and the best side at radii 4 and 8 was 24 to 32.
@@ -556,9 +557,9 @@ impl OrdinalType for u16 {
         stored.cast_unsigned() ^ 0x8000
     }
 
-    // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
+    // With 16-bit pixels, 16-bit ordinals were faster at every radius
     // measured, 4 to 48, by 1% to 48%.
-    const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
+    const MAXIMUM_QUANTIZED_RADIUS: Option<usize> = None;
 
     // Measured, not derived: a tile costs about 7.9 microseconds for its
     // 65,536-entry table, and the best side at radii 4 and 8 was 40 to 48.
