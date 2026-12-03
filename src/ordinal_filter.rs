@@ -47,9 +47,9 @@ impl<'a> OrdinalFilter<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     fn transpose_first_rows<'s, O: OrdinalType>(
         &self,
-        ordinal_input: View<O>,
-        transposed: &'s mut [StepPixels<O>; MAX_TRANSPOSED_PIXELS],
-    ) -> impl Iterator<Item = &'s [StepPixels<O>]> {
+        ordinal_input: View<O::Stored>,
+        transposed: &'s mut [StepPixels<O::Stored>; MAX_TRANSPOSED_PIXELS],
+    ) -> impl Iterator<Item = &'s [StepPixels<O::Stored>]> {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder. The padding
         // is never written: the scratch starts out zeroed, every block of
@@ -62,9 +62,9 @@ impl<'a> OrdinalFilter<'a> {
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
         let transposed = &mut transposed[..steps * kernel_width_ceil];
         debug_assert!(transposed.chunks_exact(kernel_width_ceil).all(|step| {
-            step[self.kernel.diameter() + 1..]
-                .iter()
-                .all(|pixels| pixels.left == O::default() && pixels.right == O::default())
+            step[self.kernel.diameter() + 1..].iter().all(|pixels| {
+                pixels.left == O::Stored::default() && pixels.right == O::Stored::default()
+            })
         }));
 
         // The first window sits in the tile's corner, so the kernel's rows and
@@ -95,7 +95,7 @@ impl<'a> OrdinalFilter<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn solve_first_row<O: OrdinalType, C: OrdinalType>(
         &self,
-        ordinal_input: View<O>,
+        ordinal_input: View<O::Stored>,
         cardinal_output: &mut [C],
         pivots: &mut Pivots<'_, O>,
         scratch: &mut FirstRowScratch<O>,
@@ -125,7 +125,7 @@ impl<'a> OrdinalFilter<'a> {
         *first_output = self.omnigram.pixel(ordinal_output);
 
         // Rearranges the pixels in the top 'kernel_width' rows.
-        let transposed = self.transpose_first_rows(ordinal_input, transposed);
+        let transposed = self.transpose_first_rows::<O>(ordinal_input, transposed);
 
         // Walks across the row, updating pivot and count for each output pixel:
         // each step drops the previous column's left pixels and adds its own
@@ -135,7 +135,7 @@ impl<'a> OrdinalFilter<'a> {
             izip!(1.., rest_output, transposed).map(|(col, cardinal_output, transposed)| {
                 let count_diff = transposed
                     .iter()
-                    .map(|pixels| pixels.count_change(cur_pivot.value))
+                    .map(|pixels| pixels.count_change(cur_pivot.value.store()))
                     .sum::<i16>();
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
@@ -162,7 +162,7 @@ impl<'a> OrdinalFilter<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn resume_first_row<O: OrdinalType, C: OrdinalType>(
         &self,
-        ordinal_input: View<O>,
+        ordinal_input: View<O::Stored>,
         offsets: &[PixelOffset],
         cardinal_output: &mut [C],
         pivots: &mut Pivots<'_, O>,
@@ -177,7 +177,7 @@ impl<'a> OrdinalFilter<'a> {
                     ordinal: ordinal_output,
                     pivot,
                 } = O::incorporate_forwarded_solution(
-                    ordinal_input.row(target_y)[target_x],
+                    O::load(ordinal_input.row(target_y)[target_x]),
                     target,
                     self.rank,
                     self.omnigram,
@@ -230,7 +230,7 @@ impl<'a> OrdinalFilter<'a> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     pub fn apply<O: OrdinalType, C: OrdinalType>(
         self,
-        ordinal_input: View<O>,
+        ordinal_input: View<O::Stored>,
         has_previous_tile: bool,
         has_next_tile: bool,
         cardinal_output: ViewMut<C>,
@@ -300,7 +300,7 @@ impl<'a> OrdinalFilter<'a> {
     /// starts at the top row of the previous output row's windows.
     fn solve_row<O: OrdinalType>(
         &self,
-        ordinal_input: View<O>,
+        ordinal_input: View<O::Stored>,
         row: usize,
         pivot: &mut Pivots<'_, O>,
     ) -> impl Iterator<Item = SolvedPixel<'a>> {

@@ -53,7 +53,7 @@ impl SeenValues for RangeInclusive<usize> {
     reason = "positions and coordinates fit their types"
 )]
 fn place_zeros<O: OrdinalType>(
-    ordinals: &mut [O],
+    ordinals: &mut [O::Stored],
     x: usize,
     y: usize,
     next: &mut SortPosition,
@@ -68,7 +68,7 @@ fn place_zeros<O: OrdinalType>(
             pixel: 0,
             coord: TileCoord(Vec2([x + offset, y]).to_bytes()),
         };
-        *ordinal = O::cast_from_u16((start + offset) as u16);
+        *ordinal = O::cast_from_u16((start + offset) as u16).store();
     }
 }
 
@@ -82,7 +82,7 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
     padded_input: PaddedView<C>,
     seen: &C::SeenValues,
     table: &mut C::PerValue<SortPosition>,
-    ordinal_image: &mut [O],
+    ordinal_image: &mut [O::Stored],
     tuples: &mut [OmnigramItem],
 ) {
     let cols = padded_input.cols;
@@ -115,7 +115,7 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
     for (y, (row, ordinals)) in
         zip(padded_input.rows(), ordinal_image.chunks_exact_mut(cols)).enumerate()
     {
-        place_row(row, ordinals, y, table, tuples);
+        place_row::<C, O>(row, ordinals, y, table, tuples);
     }
 
     // Leaves the table zeroed for the next tile.
@@ -186,7 +186,7 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
     padded_input: PaddedView<C>,
     seen: &C::SeenValues,
     tables: &mut [C::PerValue<SortPosition>; K],
-    ordinal_image: &mut [O],
+    ordinal_image: &mut [O::Stored],
     tuples: &mut [OmnigramItem],
 ) {
     let cols = padded_input.cols;
@@ -236,7 +236,7 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
             let before = rows[0].as_ref().unwrap().before;
             for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
                 let ordinals = ordinals.as_deref_mut().unwrap();
-                place_zeros(&mut ordinals[..before], 0, y, &mut table[0], tuples);
+                place_zeros::<O>(&mut ordinals[..before], 0, y, &mut table[0], tuples);
             }
             for x in 0..pixels {
                 for (((table, row), ordinals), &y) in
@@ -244,7 +244,7 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
                 {
                     let pixel = row.as_ref().unwrap().pixels[x];
                     let ordinal = &mut ordinals.as_deref_mut().unwrap()[before + x];
-                    place_pixel(
+                    place_pixel::<C, O>(
                         pixel,
                         ordinal,
                         before + x,
@@ -256,7 +256,7 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
             }
             for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
                 let ordinals = ordinals.as_deref_mut().unwrap();
-                place_zeros(
+                place_zeros::<O>(
                     &mut ordinals[before + pixels..],
                     before + pixels,
                     y,
@@ -267,7 +267,7 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
         } else {
             for (((table, row), ordinals), &y) in zip(zip(zip(&mut *tables, rows), ordinals), &ys) {
                 if let (Some(row), Some(ordinals)) = (row, ordinals) {
-                    place_row(row, ordinals, y, table, tuples);
+                    place_row::<C, O>(row, ordinals, y, table, tuples);
                 }
             }
         }
@@ -342,7 +342,7 @@ fn same_shape<C>(rows: &[Option<PaddedRow<C>>]) -> Option<usize> {
 )]
 fn place_pixel<C: OrdinalType, O: OrdinalType>(
     pixel: C,
-    ordinal: &mut O,
+    ordinal: &mut O::Stored,
     x: usize,
     y: usize,
     next: &mut SortPosition,
@@ -357,26 +357,26 @@ fn place_pixel<C: OrdinalType, O: OrdinalType>(
         pixel: pixel.pixel_value() as u16,
         coord,
     };
-    *ordinal = O::cast_from_u16(position);
+    *ordinal = O::cast_from_u16(position).store();
 }
 
 /// Places row `y` of the tile, zeros, pixels and zeros, against `table`.
 #[inline]
 fn place_row<C: OrdinalType, O: OrdinalType>(
     row: PaddedRow<C>,
-    ordinals: &mut [O],
+    ordinals: &mut [O::Stored],
     y: usize,
     table: &mut C::PerValue<SortPosition>,
     items: &mut [OmnigramItem],
 ) {
     let (zeros_before, rest) = ordinals.split_at_mut(row.before);
     let (ordinals, zeros_after) = rest.split_at_mut(row.pixels.len());
-    place_zeros(zeros_before, 0, y, &mut table[0], items);
+    place_zeros::<O>(zeros_before, 0, y, &mut table[0], items);
     let after_pixels = row.before + row.pixels.len();
 
     for (x, (&pixel, ordinal)) in zip(row.before.., zip(row.pixels, ordinals)) {
-        place_pixel(pixel, ordinal, x, y, &mut table[pixel.pixel_value()], items);
+        place_pixel::<C, O>(pixel, ordinal, x, y, &mut table[pixel.pixel_value()], items);
     }
 
-    place_zeros(zeros_after, after_pixels, y, &mut table[0], items);
+    place_zeros::<O>(zeros_after, after_pixels, y, &mut table[0], items);
 }

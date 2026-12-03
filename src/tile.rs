@@ -20,8 +20,8 @@ pub const MAX_TILE_BLOCKS: usize = MAX_TILE_PIXELS / CoordBlock::LEN;
 /// All of them are arrays, so their lengths are part of the type, and they
 /// are allocated together.
 #[derive(Zeroable)]
-#[zeroable(bound = "O: Zeroable")]
-pub struct BlockScratch<O, C: OrdinalType> {
+#[zeroable(bound = "")]
+pub struct BlockScratch<O: OrdinalType, C: OrdinalType> {
     /// Buffers for turning a tile into its ordinal form.
     pub tile: TileScratch<O, C>,
     /// Buffers for solving the ordinal tile.
@@ -30,10 +30,10 @@ pub struct BlockScratch<O, C: OrdinalType> {
 
 /// Buffers for `Omnigram::transform`.
 #[derive(Zeroable)]
-#[zeroable(bound = "O: Zeroable")]
-pub struct TileScratch<O, C: OrdinalType> {
+#[zeroable(bound = "")]
+pub struct TileScratch<O: OrdinalType, C: OrdinalType> {
     /// The current tile's ordinal image, row by row.
-    pub ordinal_image: [O; MAX_TILE_PIXELS],
+    pub ordinal_image: [O::Stored; MAX_TILE_PIXELS],
     /// The current tile's pixels in ordinal order, each with its source
     /// coordinate.
     pub items: [OmnigramItem; MAX_TILE_PIXELS],

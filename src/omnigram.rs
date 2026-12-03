@@ -326,11 +326,11 @@ pub struct OrdinalInBlock<'a> {
 }
 
 /// A tile in ordinal form.
-pub struct OrdinalTile<'s, O> {
+pub struct OrdinalTile<'s, O: OrdinalType> {
     /// Maps ordinals back to pixel values and coordinates.
     pub omnigram: Omnigram<'s>,
-    /// The tile's pixels replaced by their ordinals.
-    pub image: View<'s, O>,
+    /// The tile's pixels replaced by their ordinals, as `OrdinalType::Stored`.
+    pub image: View<'s, O::Stored>,
 }
 
 /// Stores cardinal pixels in ordinal order with inverse coordinates.
@@ -453,7 +453,7 @@ impl Omnigram<'_> {
         let border = has_border.then_some(&zero[..]);
         let seen = C::SeenValues::covering(padded_input.split().image.rows().chain(border));
 
-        C::sort_tile(padded_input, &seen, tables, ordinal_image, tuples);
+        C::sort_tile::<O>(padded_input, &seen, tables, ordinal_image, tuples);
 
         // Copies the coordinates out for the searches, which read nothing
         // else and so scan half the bytes.

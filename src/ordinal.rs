@@ -24,9 +24,23 @@ pub trait OrdinalType:
     /// to a vector as 16-bit lanes.
     const BYTES: bool = false;
 
-    /// These ordinals as bytes, where `BYTES`.
+    /// An ordinal as the ordinal image holds it: with its top bit flipped,
+    /// as a signed integer, which orders the same.
+    ///
+    /// Count updates compare ordinals against pivots in vectors, and a
+    /// signed comparison takes one instruction where an unsigned one takes
+    /// two, as on x86 without AVX-512. Elsewhere both take one.
+    type Stored: Pod + Ord + Default + Into<i16> + Sync + Send;
+
+    /// This ordinal as the ordinal image holds it.
+    fn store(self) -> Self::Stored;
+
+    /// The ordinal `stored` holds.
+    fn load(stored: Self::Stored) -> Self;
+
+    /// Stored ordinals as bytes, where `BYTES`.
     #[inline]
-    fn as_bytes<const N: usize>(_ordinals: &[Self; N]) -> &[u8; N] {
+    fn stored_bytes<const N: usize>(_stored: &[Self::Stored; N]) -> &[i8; N] {
         unreachable!("only byte ordinals are compared as bytes")
     }
 
@@ -66,7 +80,7 @@ pub trait OrdinalType:
         padded_input: PaddedView<Self>,
         seen: &Self::SeenValues,
         tables: &mut Self::SortTables,
-        ordinal_image: &mut [O],
+        ordinal_image: &mut [O::Stored],
         items: &mut [OmnigramItem],
     );
 
@@ -102,7 +116,7 @@ pub trait OrdinalType:
     /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
     /// quantized pivot and count values in `pivot` and `count`.
     fn solve_first_pixel(
-        ordinal_input: View<Self>,
+        ordinal_input: View<Self::Stored>,
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
@@ -147,9 +161,21 @@ pub const U8_SORT_BANDS: usize = 4;
 impl OrdinalType for u8 {
     const BYTES: bool = true;
 
+    type Stored = i8;
+
     #[inline]
-    fn as_bytes<const N: usize>(ordinals: &[Self; N]) -> &[u8; N] {
-        ordinals
+    fn store(self) -> Self::Stored {
+        (self ^ 0x80).cast_signed()
+    }
+
+    #[inline]
+    fn load(stored: Self::Stored) -> Self {
+        stored.cast_unsigned() ^ 0x80
+    }
+
+    #[inline]
+    fn stored_bytes<const N: usize>(stored: &[Self::Stored; N]) -> &[i8; N] {
+        stored
     }
 
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
@@ -189,10 +215,10 @@ impl OrdinalType for u8 {
         padded_input: PaddedView<Self>,
         seen: &Self::SeenValues,
         tables: &mut Self::SortTables,
-        ordinal_image: &mut [O],
+        ordinal_image: &mut [O::Stored],
         items: &mut [OmnigramItem],
     ) {
-        sort_in_bands(padded_input, seen, tables, ordinal_image, items);
+        sort_in_bands::<Self, O, U8_SORT_BANDS>(padded_input, seen, tables, ordinal_image, items);
     }
 
     /// Finds the first window's ranked value and initializes its pivot state.
@@ -201,7 +227,7 @@ impl OrdinalType for u8 {
     #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel(
-        ordinal_input: View<Self>,
+        ordinal_input: View<Self::Stored>,
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
@@ -211,7 +237,7 @@ impl OrdinalType for u8 {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
         for &value in region.rows(ordinal_input).flatten() {
-            hist[usize::from(value)] += 1;
+            hist[usize::from(Self::load(value))] += 1;
         }
 
         // Scans the histogram to find the index of the 'rank'th value.
@@ -277,6 +303,18 @@ impl OrdinalType for u16 {
     // A 16-bit ordinal names a pixel exactly, so nothing is discarded.
     const ORDINAL_SHIFT: usize = 0;
 
+    type Stored = i16;
+
+    #[inline]
+    fn store(self) -> Self::Stored {
+        (self ^ 0x8000).cast_signed()
+    }
+
+    #[inline]
+    fn load(stored: Self::Stored) -> Self {
+        stored.cast_unsigned() ^ 0x8000
+    }
+
     // Never: with 16-bit pixels, 16-bit ordinals were faster at every radius
     // measured, 4 to 48, by 1% to 48%.
     const MAXIMUM_QUANTIZED_RADIUS: usize = 0;
@@ -310,10 +348,10 @@ impl OrdinalType for u16 {
         padded_input: PaddedView<Self>,
         seen: &Self::SeenValues,
         tables: &mut Self::SortTables,
-        ordinal_image: &mut [O],
+        ordinal_image: &mut [O::Stored],
         items: &mut [OmnigramItem],
     ) {
-        sort_in_one(padded_input, seen, tables, ordinal_image, items);
+        sort_in_one::<Self, O>(padded_input, seen, tables, ordinal_image, items);
     }
 
     /// Finds the first window's ranked value and initializes its pivot state.
@@ -322,7 +360,7 @@ impl OrdinalType for u16 {
     #[inline]
     #[tracing::instrument(level = "debug", skip_all, fields(Self = type_name::<Self>()))]
     fn solve_first_pixel(
-        ordinal_input: View<Self>,
+        ordinal_input: View<Self::Stored>,
         rank: u16,
         _omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
@@ -332,7 +370,7 @@ impl OrdinalType for u16 {
         // Gathers pixels from the top left circular ROI.
         let pixels = region.rows(ordinal_input).flatten();
         let len = zip(&mut *window, pixels)
-            .map(|(dst, &pixel)| *dst = pixel)
+            .map(|(dst, &pixel)| *dst = Self::load(pixel))
             .count();
         let top_left_pixels = &mut window[..len];
 

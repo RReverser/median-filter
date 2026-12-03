@@ -49,7 +49,8 @@ pub struct PivotMut<'a, O> {
 
 /// Buffers for `OrdinalFilter::apply`.
 #[derive(Zeroable)]
-pub struct FilterScratch<O> {
+#[zeroable(bound = "")]
+pub struct FilterScratch<O: OrdinalType> {
     /// Pivot value of each output column.
     pub pivot_values: [O; MedianFilter::MAX_OUTPUT_TILE_COLS],
     /// Pivot count of each output column.
@@ -70,21 +71,22 @@ pub struct StepPixels<O> {
     pub right: O,
 }
 
-impl<O: OrdinalType> StepPixels<O> {
+impl<S: Copy + Ord> StepPixels<S> {
     /// Returns how this step changes the number of the window's pixels in
     /// this kernel row that are below `pivot`.
     #[inline]
-    pub fn count_change(&self, pivot: O) -> i16 {
+    pub fn count_change(&self, pivot: S) -> i16 {
         i16::from(self.right < pivot) - i16::from(self.left < pivot)
     }
 }
 
 /// Buffers for `OrdinalFilter::solve_first_row`.
 #[derive(Zeroable)]
-pub struct FirstRowScratch<O> {
+#[zeroable(bound = "")]
+pub struct FirstRowScratch<O: OrdinalType> {
     /// For each step right along the first output row, the pixels that
-    /// change, one kernel row after another.
-    pub transposed: [StepPixels<O>; MAX_TRANSPOSED_PIXELS],
+    /// change, one kernel row after another, as the ordinal image holds them.
+    pub transposed: [StepPixels<O::Stored>; MAX_TRANSPOSED_PIXELS],
     /// Pixels of the first window, for selecting its ranked value.
     pub first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
 }
@@ -125,7 +127,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
     ///
     /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    pub fn update_counts(&mut self, ordinal_input: View<O>, kernel: &CircularKernel) {
+    pub fn update_counts(&mut self, ordinal_input: View<O::Stored>, kernel: &CircularKernel) {
         let pivot_len = self.values.len();
 
         // The circle is symmetric, so its row spans double as column spans.
@@ -163,7 +165,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
     /// loop over up to `COUNT_LANES - 1` columns cost as much as all the
     /// vectors before it.
     #[inline]
-    fn add_spans<const K: usize>(&mut self, spans: [(&[O], &[O]); K]) {
+    fn add_spans<const K: usize>(&mut self, spans: [Span<'_, O::Stored>; K]) {
         let len = self.counts.len();
         assert!(
             spans
@@ -186,9 +188,11 @@ impl<O: OrdinalType> Pivots<'_, O> {
             );
         }
         let values = &values[..vectors];
+        // Fills the span arrays until they are overwritten.
+        let placeholder = [O::Stored::default(); COUNT_LANES];
         for vector in 0..vectors {
             let (count, value) = (&mut counts[vector], &values[vector]);
-            let mut spans = [(value, value); K];
+            let mut spans = [(&placeholder, &placeholder); K];
             for (slot, (leaving, entering)) in zip(&mut spans, vector_spans) {
                 debug_assert!(vector < leaving.len() && vector < entering.len());
                 // SAFETY: both were sliced to `vectors` above. Indexed
@@ -212,6 +216,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
             let change: i16 = spans
                 .iter()
                 .map(|(leaving, entering)| {
+                    let value = value.store();
                     i16::from(entering[column] < value) - i16::from(leaving[column] < value)
                 })
                 .sum();
@@ -225,7 +230,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
     #[inline(always)]
     fn add_short_spans<V: CountVector<N>, const N: usize, const K: usize>(
         &mut self,
-        spans: [(&[O], &[O]); K],
+        spans: [Span<'_, O::Stored>; K],
         start: usize,
     ) -> usize {
         let Some(counts) = self.counts[start..].first_chunk_mut::<N>() else {
@@ -233,7 +238,8 @@ impl<O: OrdinalType> Pivots<'_, O> {
         };
         let values = self.values[start..].first_chunk().unwrap();
         // A loop rather than `array::map`, as in `add_spans`.
-        let mut chunks = [(values, values); K];
+        let placeholder = [O::Stored::default(); N];
+        let mut chunks = [(&placeholder, &placeholder); K];
         for (slot, (leaving, entering)) in zip(&mut chunks, spans) {
             *slot = (
                 leaving[start..].first_chunk().unwrap(),
@@ -245,6 +251,12 @@ impl<O: OrdinalType> Pivots<'_, O> {
     }
 }
 
+/// A kernel span's leaving and entering pixels across a row of columns.
+type Span<'a, S> = (&'a [S], &'a [S]);
+
+/// A kernel span's leaving and entering pixels across a vector of columns.
+type SpanLanes<'a, S, const N: usize> = (&'a [S; N], &'a [S; N]);
+
 /// Columns updated together by `add_span_lanes`.
 const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
 
@@ -252,8 +264,9 @@ const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
 trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn new(lanes: [u16; N]) -> Self;
     fn to_array(self) -> [u16; N];
-    /// All ones in each lane where `self` is less than `rhs`, zero elsewhere.
-    fn simd_lt(self, rhs: Self) -> Self;
+    /// All ones in each lane where `lanes` is less than `value`, zero
+    /// elsewhere, compared signed.
+    fn below(lanes: [i16; N], value: [i16; N]) -> Self;
 
     /// Like `add_span_lanes` for byte ordinals. Compared in 16-bit lanes
     /// unless the vector has a byte form.
@@ -261,15 +274,15 @@ trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self
     #[inline(always)]
     fn add_byte_spans<const K: usize>(
         count: &mut [u16; N],
-        value: &[u8; N],
-        spans: [(&[u8; N], &[u8; N]); K],
+        value: &[i8; N],
+        spans: [SpanLanes<'_, i8, N>; K],
     ) {
-        add_wide_lanes::<Self, u8, N, K>(count, value, spans);
+        add_wide_lanes::<Self, i8, N, K>(count, value, spans);
     }
 }
 
 macro_rules! count_vector {
-    ($($vector:ident: $lanes:literal $(, bytes $bytes:ident, $deltas:ident, $wide_deltas:ident)?;)*) => {$(
+    ($($vector:ident, $signed:ident: $lanes:literal $(, bytes $bytes:ident)?;)*) => {$(
         impl CountVector<$lanes> for wide::$vector {
             #[inline]
             fn new(lanes: [u16; $lanes]) -> Self {
@@ -280,8 +293,8 @@ macro_rules! count_vector {
                 self.to_array()
             }
             #[inline]
-            fn simd_lt(self, rhs: Self) -> Self {
-                self.simd_lt(rhs)
+            fn below(lanes: [i16; $lanes], value: [i16; $lanes]) -> Self {
+                bytemuck::must_cast(wide::$signed::new(lanes).simd_lt(wide::$signed::new(value)))
             }
             $(
                 /// Compares bytes, a whole vector's columns in half the
@@ -291,23 +304,21 @@ macro_rules! count_vector {
                 #[inline(always)]
                 fn add_byte_spans<const K: usize>(
                     count: &mut [u16; $lanes],
-                    value: &[u8; $lanes],
-                    spans: [(&[u8; $lanes], &[u8; $lanes]); K],
+                    value: &[i8; $lanes],
+                    spans: [SpanLanes<'_, i8, $lanes>; K],
                 ) {
                     const { assert!(K <= i8::MAX as usize) };
                     let value = wide::$bytes::new(*value);
-                    let lower = |pixels: &[u8; $lanes]| -> wide::$deltas {
-                        bytemuck::must_cast(wide::$bytes::new(*pixels).simd_lt(value))
-                    };
+                    let lower = |pixels: &[i8; $lanes]| wide::$bytes::new(*pixels).simd_lt(value);
                     // A true comparison is all ones, or -1, as for 16-bit
                     // lanes, so the count goes down by the entering pixels'
                     // comparisons and up by the leaving ones'.
                     let change = spans
                         .iter()
-                        .fold(wide::$deltas::ZERO, |change, (leaving, entering)| {
+                        .fold(wide::$bytes::ZERO, |change, (leaving, entering)| {
                             change + lower(entering) - lower(leaving)
                         });
-                    let change: [u16; $lanes] = bytemuck::must_cast(wide::$wide_deltas::from(change));
+                    let change: [u16; $lanes] = bytemuck::must_cast(wide::$signed::from(change));
                     *count = (Self::new(*count) - Self::new(change)).to_array();
                 }
             )?
@@ -316,13 +327,13 @@ macro_rules! count_vector {
 }
 
 count_vector! {
-    u16x32: 32, bytes u8x32, i8x32, i16x32;
-    u16x16: 16, bytes u8x16, i8x16, i16x16;
-    u16x8: 8;
+    u16x32, i16x32: 32, bytes i8x32;
+    u16x16, i16x16: 16, bytes i8x16;
+    u16x8, i16x8: 8;
 }
 
 /// Adds to a vector of columns' counts the change from `K` spans' leaving and
-/// entering pixels.
+/// entering pixels, as the ordinal image holds them.
 ///
 /// Written with explicit vectors: LLVM's default tuning for Intel AVX-512
 /// CPUs keeps autovectorised loops at 256 bits, which halves the columns each
@@ -337,33 +348,36 @@ count_vector! {
 fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
     count: &mut [u16; N],
     value: &[O; N],
-    spans: [(&[O; N], &[O; N]); K],
+    spans: [SpanLanes<'_, O::Stored, N>; K],
 ) {
+    // Indexed rather than `value.map(...)`, as in `add_wide_lanes`.
+    let value: [O::Stored; N] = std::array::from_fn(|lane| value[lane].store());
     if O::BYTES {
-        let value = O::as_bytes(value);
+        let value = O::stored_bytes(&value);
         // A loop rather than `array::map`, as in `add_spans`.
         let mut bytes = [(value, value); K];
         for (slot, (leaving, entering)) in zip(&mut bytes, spans) {
-            *slot = (O::as_bytes(leaving), O::as_bytes(entering));
+            *slot = (O::stored_bytes(leaving), O::stored_bytes(entering));
         }
         V::add_byte_spans(count, value, bytes);
     } else {
-        add_wide_lanes::<V, O, N, K>(count, value, spans);
+        add_wide_lanes::<V, O::Stored, N, K>(count, &value, spans);
     }
 }
 
-/// `add_span_lanes` with the ordinals widened to the counts' 16-bit lanes.
+/// `add_span_lanes` with the stored ordinals widened to the counts' 16-bit
+/// lanes.
 #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
 #[inline(always)]
-fn add_wide_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
+fn add_wide_lanes<V: CountVector<N>, S: Copy + Into<i16>, const N: usize, const K: usize>(
     count: &mut [u16; N],
-    value: &[O; N],
-    spans: [(&[O; N], &[O; N]); K],
+    value: &[S; N],
+    spans: [SpanLanes<'_, S, N>; K],
 ) {
     // Indexed rather than `pixels.map(...)`: LLVM moves a short array by
     // value through a general register and widens it a lane at a time,
-    // where indexing gives one zero-extending load.
-    let lanes = |pixels: &[O; N]| V::new(std::array::from_fn(|lane| pixels[lane].into()));
+    // where indexing gives one widening load.
+    let lanes = |pixels: &[S; N]| std::array::from_fn(|lane| pixels[lane].into());
     let value = lanes(value);
 
     // A true comparison is all ones, or -1, so subtracting an entering pixel's
@@ -371,7 +385,7 @@ fn add_wide_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
     let updated = spans
         .iter()
         .fold(V::new(*count), |count, (leaving, entering)| {
-            count - lanes(entering).simd_lt(value) + lanes(leaving).simd_lt(value)
+            count - V::below(lanes(entering), value) + V::below(lanes(leaving), value)
         });
     *count = updated.to_array();
 }
