@@ -2,13 +2,12 @@
 //! and `y` lanes, block bitmasks and `trn` transposes.
 
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vandq_u8, vcnt_u8, vcreate_u8, vget_lane_u64, vgetq_lane_u64, vld1q_u8,
-    vpaddq_u8, vreinterpret_u64_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
-    vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u64_u8,
-    vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64, vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
-    vuzp1q_u8,
+    uint8x16_t, vandq_u8, vcnt_u8, vcreate_u8, vget_lane_u64, vgetq_lane_u64, vpaddq_u8,
+    vreinterpret_u64_u8, vreinterpretq_u64_u8, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64,
+    vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64, vuzp1q_u8,
 };
 
+use bytemuck::Pod;
 use wide::{i8x16, i16x8, i16x16, u16x32};
 
 use super::Arch;
@@ -40,12 +39,16 @@ impl Arch for Neon {
     /// fits 16 bits because tiles keep every difference within
     /// `MAX_COORD_DIFF`.
     ///
-    /// Plain code gets all of that from LLVM: the loop over interleaved
-    /// pairs vectorizes to two-way loads, `max - min` of bytes is LLVM's
-    /// pattern for a byte absolute difference, and squares of widened bytes
-    /// summed in 16 bits are its pattern for widening multiplies. Rust's
-    /// `abs_diff` is neither absolute-difference pattern, and LLVM widens
-    /// before taking it.
+    /// The default, through `square_pairs`, would work, but takes half again
+    /// as many instructions per block: it splits each lane's bytes apart
+    /// with masks and shifts after loading them together.
+    ///
+    /// This is plain code too, which LLVM compiles to those instructions:
+    /// the loop over interleaved pairs vectorizes to two-way loads, `max -
+    /// min` of bytes is LLVM's pattern for a byte absolute difference, and
+    /// squares of widened bytes summed in 16 bits are its pattern for
+    /// widening multiplies. Rust's `abs_diff` is neither absolute-difference
+    /// pattern, and LLVM widens before taking it.
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -73,11 +76,13 @@ impl Arch for Neon {
     /// each eight lanes across a register and merges the results.
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
-        let vectors: [uint16x8_t; 8] = bytemuck::must_cast(flags);
-        let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        // Each lane's low byte, then its high one: unzipping the even bytes
+        // of two vectors narrows their lanes.
+        let vectors: [uint8x16_t; 8] = bytemuck::must_cast(flags);
+        let mut weights: uint8x16_t =
+            bytemuck::must_cast::<[u8; 16], _>(std::array::from_fn(|i| 1 << (i % 8)));
         // SAFETY: this module is only compiled where the target enables NEON.
         unsafe {
-            let mut weights = vld1q_u8(weights.as_ptr());
             // Hidden from LLVM, which otherwise sees that the weighted bytes
             // have no bits in common and splits each pairwise add into two
             // unzips and an OR. An empty, pure `asm!` hides the value
@@ -89,12 +94,11 @@ impl Arch for Neon {
                 weights = inout(vreg) weights,
                 options(pure, nomem, nostack, preserves_flags),
             );
-            let bytes = |pair: usize| {
-                let [first, second] = [vectors[2 * pair], vectors[2 * pair + 1]];
-                let bytes = vuzp1q_u8(vreinterpretq_u8_u16(first), vreinterpretq_u8_u16(second));
-                vandq_u8(bytes, weights)
-            };
-            let halves = [vpaddq_u8(bytes(0), bytes(1)), vpaddq_u8(bytes(2), bytes(3))];
+            let bytes: [uint8x16_t; 4] = std::array::from_fn(|pair| {
+                vandq_u8(vuzp1q_u8(vectors[2 * pair], vectors[2 * pair + 1]), weights)
+            });
+            let halves: [uint8x16_t; 2] =
+                std::array::from_fn(|half| vpaddq_u8(bytes[2 * half], bytes[2 * half + 1]));
             let quarters = vpaddq_u8(halves[0], halves[1]);
             let mut eighths = vpaddq_u8(quarters, quarters);
             // Hidden from LLVM like the weights: it otherwise turns this
@@ -117,12 +121,8 @@ impl Arch for Neon {
     /// Each half of the rows on its own.
     #[inline]
     fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        let half = |half: usize| -> [i16x8; 8] {
-            bytemuck::must_cast(transpose_trn::<8>(std::array::from_fn(|row| {
-                bytemuck::must_cast(rows[half * 8 + row])
-            })))
-        };
-        let (upper, lower) = (half(0), half(1));
+        let halves: [[uint8x16_t; 8]; 2] = bytemuck::must_cast(rows);
+        let [upper, lower]: [[i16x8; 8]; 2] = bytemuck::must_cast(halves.map(transpose_trn::<8>));
         std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
     }
 }
@@ -143,41 +143,22 @@ fn transpose_trn<const N: usize>(rows: [uint8x16_t; N]) -> [uint8x16_t; N] {
         rows = std::array::from_fn(|i| {
             let (a, b) = (rows[i & !distance], rows[i | distance]);
             let first = i & distance == 0;
-            // SAFETY: this module is only compiled where the target enables
-            // NEON.
-            unsafe {
-                match (unit, first) {
-                    (1, true) => vtrn1q_u8(a, b),
-                    (1, false) => vtrn2q_u8(a, b),
-                    (2, true) => vreinterpretq_u8_u16(vtrn1q_u16(
-                        vreinterpretq_u16_u8(a),
-                        vreinterpretq_u16_u8(b),
-                    )),
-                    (2, false) => vreinterpretq_u8_u16(vtrn2q_u16(
-                        vreinterpretq_u16_u8(a),
-                        vreinterpretq_u16_u8(b),
-                    )),
-                    (4, true) => vreinterpretq_u8_u32(vtrn1q_u32(
-                        vreinterpretq_u32_u8(a),
-                        vreinterpretq_u32_u8(b),
-                    )),
-                    (4, false) => vreinterpretq_u8_u32(vtrn2q_u32(
-                        vreinterpretq_u32_u8(a),
-                        vreinterpretq_u32_u8(b),
-                    )),
-                    (8, true) => vreinterpretq_u8_u64(vtrn1q_u64(
-                        vreinterpretq_u64_u8(a),
-                        vreinterpretq_u64_u8(b),
-                    )),
-                    (8, false) => vreinterpretq_u8_u64(vtrn2q_u64(
-                        vreinterpretq_u64_u8(a),
-                        vreinterpretq_u64_u8(b),
-                    )),
-                    _ => unreachable!("vectors hold 16 bytes"),
-                }
+            match unit {
+                1 => trn(a, b, if first { vtrn1q_u8 } else { vtrn2q_u8 }),
+                2 => trn(a, b, if first { vtrn1q_u16 } else { vtrn2q_u16 }),
+                4 => trn(a, b, if first { vtrn1q_u32 } else { vtrn2q_u32 }),
+                8 => trn(a, b, if first { vtrn1q_u64 } else { vtrn2q_u64 }),
+                _ => unreachable!("vectors hold 16 bytes"),
             }
         });
         distance *= 2;
     }
     rows
+}
+
+/// `a` and `b` transposed by `trn`, a `trn1` or `trn2` of the units of `T`.
+#[inline]
+fn trn<T: Pod>(a: uint8x16_t, b: uint8x16_t, trn: unsafe fn(T, T) -> T) -> uint8x16_t {
+    // SAFETY: this module is only compiled where the target enables NEON.
+    bytemuck::must_cast(unsafe { trn(bytemuck::must_cast(a), bytemuck::must_cast(b)) })
 }

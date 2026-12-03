@@ -17,9 +17,10 @@ impl Arch for Avx512 {
     /// `pmaddubsw`, as for SSSE3, four times as wide.
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
+        let diff = diff.into();
         // SAFETY: this module is only compiled where the target enables
         // AVX-512BW.
-        unsafe { _mm512_maddubs_epi16(diff.into(), diff.into()) }.into()
+        unsafe { _mm512_maddubs_epi16(diff, diff) }.into()
     }
 
     /// AVX-512BW moves a mask out of 16-bit lanes directly.

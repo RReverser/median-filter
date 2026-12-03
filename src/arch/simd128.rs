@@ -2,7 +2,6 @@
 //! coordinate copies and lane sums.
 
 use std::arch::wasm32::{i8x16_popcnt, u64x2_extract_lane, u64x2_splat};
-use std::iter::zip;
 
 use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x16, u16x32};
 
@@ -31,9 +30,8 @@ impl Arch for Simd128 {
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         let pairs: [i16x16; 4] = bytemuck::must_cast(flags);
-        zip(0.., pairs).fold(0, |mask, (pair, flags)| {
-            let bytes = i8x16::from_i16x16_saturate(flags);
-            mask | u64::from(bytes.to_bitmask()) << (16 * pair)
+        pairs.iter().rev().fold(0, |mask, &flags| {
+            mask << 16 | u64::from(i8x16::from_i16x16_saturate(flags).to_bitmask())
         })
     }
 

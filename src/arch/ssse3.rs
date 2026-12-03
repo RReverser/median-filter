@@ -1,6 +1,6 @@
 //! x86-64 with SSSE3, for `pmaddubsw`.
 
-use std::arch::x86_64::_mm_maddubs_epi16;
+use std::arch::x86_64::{__m128i, _mm_maddubs_epi16};
 
 use wide::{u8x64, u16x32};
 
@@ -22,11 +22,9 @@ impl Arch for Ssse3 {
     /// first and lowered to `pmaddwd` at three to five times the cost.
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
-        let quarters: [wide::u8x16; 4] = bytemuck::must_cast(diff);
+        let quarters: [__m128i; 4] = bytemuck::must_cast(diff);
         // SAFETY: this module is only compiled where the target enables SSSE3.
-        let sums = quarters.map(|diff| -> wide::u16x8 {
-            unsafe { _mm_maddubs_epi16(diff.into(), diff.into()) }.into()
-        });
+        let sums = quarters.map(|diff| unsafe { _mm_maddubs_epi16(diff, diff) });
         bytemuck::must_cast(sums)
     }
 }

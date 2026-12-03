@@ -237,9 +237,9 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
         let rows: [wide::u8x16; 16] = bytemuck::must_cast(rows);
         let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
-            std::array::from_fn(|pair| {
-                bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
-            })
+            let pairs: [wide::u8x16; 8] =
+                std::array::from_fn(|pair| unpack(rows[2 * pair], rows[2 * pair + 1]));
+            bytemuck::must_cast(pairs)
         };
         bytemuck::must_cast([
             wide::u16x8::transpose(pairs(wide::u8x16::unpack_low)),
@@ -251,12 +251,11 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// of the rows on its own.
     #[inline]
     fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        let half = |half: usize| -> [i16x8; 8] {
-            bytemuck::must_cast(wide::u16x8::transpose(std::array::from_fn(|row| {
-                bytemuck::must_cast(rows[half * 8 + row])
-            })))
-        };
-        let (upper, lower) = (half(0), half(1));
+        let [upper, lower]: [[wide::u16x8; 8]; 2] = bytemuck::must_cast(rows);
+        // Two calls rather than `array::map`, which wasm builds leave out of
+        // line.
+        let [upper, lower]: [[i16x8; 8]; 2] =
+            bytemuck::must_cast([wide::u16x8::transpose(upper), wide::u16x8::transpose(lower)]);
         std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
     }
 

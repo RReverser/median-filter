@@ -20,11 +20,9 @@ impl Arch for Avx2 {
     /// `pmaddubsw`, as for SSSE3, twice as wide.
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
-        let halves: [wide::u8x32; 2] = bytemuck::must_cast(diff);
+        let halves: [__m256i; 2] = bytemuck::must_cast(diff);
         // SAFETY: this module is only compiled where the target enables AVX2.
-        let sums = halves.map(|diff| -> wide::u16x16 {
-            unsafe { _mm256_maddubs_epi16(diff.into(), diff.into()) }.into()
-        });
+        let sums = halves.map(|diff| unsafe { _mm256_maddubs_epi16(diff, diff) });
         bytemuck::must_cast(sums)
     }
 
@@ -36,21 +34,20 @@ impl Arch for Avx2 {
     /// a full transpose would only part what the permute joins.
     #[inline]
     fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
-        let rows = join_halves(rows.map(Into::into));
+        let rows = join_halves(bytemuck::must_cast(rows));
         let pairs = interleave::<8>(rows, |k| (2 * k, 2 * k + 1));
         // The low halves' interleaves first, then the high ones'; only
         // renames registers.
         let pairs = std::array::from_fn(|i| pairs[i % 4 * 2 + i / 4]);
-        let steps = interleave_units(pairs)
-            .map(|steps| bytemuck::must_cast::<_, u64x4>(steps).shuffle(u64x4::new([0, 2, 1, 3])));
-        bytemuck::must_cast(steps)
+        let steps: [u64x4; 8] = bytemuck::must_cast(interleave_units(pairs));
+        bytemuck::must_cast(steps.map(|steps| steps.shuffle(u64x4::new([0, 2, 1, 3]))))
     }
 
     /// Each vector holds a row from each half of the block, so one
     /// transpose moves both halves, a 128-bit lane each.
     #[inline]
     fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        bytemuck::must_cast(transpose_lanes(join_halves(rows.map(Into::into))))
+        bytemuck::must_cast(transpose_lanes(join_halves(bytemuck::must_cast(rows))))
     }
 }
 
