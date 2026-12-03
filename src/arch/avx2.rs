@@ -37,15 +37,10 @@ impl Arch for Avx2 {
     #[inline]
     fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
         let rows = join_halves(rows.map(Into::into));
-        // SAFETY: this module is only compiled where the target enables AVX2.
-        let pairs = std::array::from_fn(|i| unsafe {
-            let (x, y) = (rows[i % 4 * 2], rows[i % 4 * 2 + 1]);
-            if i < 4 {
-                _mm256_unpacklo_epi8(x, y)
-            } else {
-                _mm256_unpackhi_epi8(x, y)
-            }
-        });
+        let pairs = interleave::<8>(rows, |k| (2 * k, 2 * k + 1));
+        // The low halves' interleaves first, then the high ones'; only
+        // renames registers.
+        let pairs = std::array::from_fn(|i| pairs[i % 4 * 2 + i / 4]);
         let steps = interleave_units(pairs)
             .map(|steps| bytemuck::must_cast::<_, u64x4>(steps).shuffle(u64x4::new([0, 2, 1, 3])));
         bytemuck::must_cast(steps)
@@ -74,30 +69,20 @@ fn join_halves(rows: [__m128i; TRANSPOSE_BLOCK]) -> [__m256i; 8] {
 /// `j + 4` of these interleaved, and vector `2 * j + 1` their high ones.
 #[inline]
 fn interleave_units(rows: [__m256i; 8]) -> [__m256i; 8] {
-    // SAFETY: this module is only compiled where the target enables AVX2.
-    unsafe {
-        let pairs: [_; 8] = std::array::from_fn(|i| {
-            let (x, y) = (rows[i & !1], rows[i | 1]);
-            if i % 2 == 0 {
-                _mm256_unpacklo_epi16(x, y)
-            } else {
-                _mm256_unpackhi_epi16(x, y)
-            }
-        });
-        std::array::from_fn(|i| {
-            let first = i / 4 * 4 + i % 4 / 2;
-            let (x, y) = (pairs[first], pairs[first + 2]);
-            if i % 2 == 0 {
-                _mm256_unpacklo_epi32(x, y)
-            } else {
-                _mm256_unpackhi_epi32(x, y)
-            }
-        })
-    }
+    let pairs = interleave::<16>(rows, |k| (2 * k, 2 * k + 1));
+    interleave::<32>(pairs, |k| (k / 2 * 4 + k % 2, k / 2 * 4 + k % 2 + 2))
 }
 
 /// Transposes the 16-bit pixels of each 128-bit lane of eight vectors, as
 /// `wide::u16x8::transpose` does for one lane.
+#[inline]
+fn transpose_lanes(rows: [__m256i; 8]) -> [__m256i; 8] {
+    interleave::<64>(interleave_units(rows), |k| (k, k + 4))
+}
+
+/// Interleaves the `UNIT`-bit units of each 128-bit lane of the vectors
+/// `pair(k)`, for `k` from 0 to 3: vector `2 * k` of the result from the
+/// lanes' low halves, and `2 * k + 1` from their high ones.
 ///
 /// The interleaves are called by name. `wide`'s 256-bit interleaves
 /// interleave the halves of whole vectors, a different shuffle, and it has
@@ -107,15 +92,51 @@ fn interleave_units(rows: [__m256i; 8]) -> [__m256i; 8] {
 /// lane, which do fold into one instruction each, they stay 128-bit: LLVM
 /// doesn't join the two lanes' instructions into one.
 #[inline]
-fn transpose_lanes(rows: [__m256i; 8]) -> [__m256i; 8] {
-    let quads = interleave_units(rows);
-    // SAFETY: this module is only compiled where the target enables AVX2.
-    std::array::from_fn(|i| unsafe {
-        let (x, y) = (quads[i / 2], quads[i / 2 + 4]);
+fn interleave<const UNIT: usize>(
+    rows: [__m256i; 8],
+    pair: impl Fn(usize) -> (usize, usize),
+) -> [__m256i; 8] {
+    std::array::from_fn(|i| {
+        let (x, y) = pair(i / 2);
+        let (x, y) = (rows[x], rows[y]);
         if i % 2 == 0 {
-            _mm256_unpacklo_epi64(x, y)
+            unpack_lo::<UNIT>(x, y)
         } else {
-            _mm256_unpackhi_epi64(x, y)
+            unpack_hi::<UNIT>(x, y)
         }
     })
+}
+
+/// Interleaves the `UNIT`-bit units of the low halves of each 128-bit lane
+/// of `x` and `y`.
+#[inline]
+fn unpack_lo<const UNIT: usize>(x: __m256i, y: __m256i) -> __m256i {
+    const { assert!(matches!(UNIT, 8 | 16 | 32 | 64)) };
+    // SAFETY: this module is only compiled where the target enables AVX2.
+    unsafe {
+        match UNIT {
+            8 => _mm256_unpacklo_epi8(x, y),
+            16 => _mm256_unpacklo_epi16(x, y),
+            32 => _mm256_unpacklo_epi32(x, y),
+            64 => _mm256_unpacklo_epi64(x, y),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Interleaves the `UNIT`-bit units of the high halves of each 128-bit lane
+/// of `x` and `y`.
+#[inline]
+fn unpack_hi<const UNIT: usize>(x: __m256i, y: __m256i) -> __m256i {
+    const { assert!(matches!(UNIT, 8 | 16 | 32 | 64)) };
+    // SAFETY: this module is only compiled where the target enables AVX2.
+    unsafe {
+        match UNIT {
+            8 => _mm256_unpackhi_epi8(x, y),
+            16 => _mm256_unpackhi_epi16(x, y),
+            32 => _mm256_unpackhi_epi32(x, y),
+            64 => _mm256_unpackhi_epi64(x, y),
+            _ => unreachable!(),
+        }
+    }
 }
