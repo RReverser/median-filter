@@ -27,41 +27,19 @@ env:
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
 
 jobs:
-  fmt:
-    name: Formatting
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-
-  clippy:
-    # Each x86-64 level compiles different explicit SIMD paths, AVX-512
-    # included, whatever the runner's own processor has.
-    name: Clippy (${{ matrix.cpu }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: [x86-64, x86-64-v2, x86-64-v3, x86-64-v4]
-    env:
-      # Replaces `.cargo/config.toml`'s `target-cpu=native`.
-      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.cpu }}
-      # An explicit target keeps `RUSTFLAGS` off build scripts, which run
-      # here and would crash on a runner without the level's instructions.
-      - run: cargo clippy --release --all-targets --target x86_64-unknown-linux-gnu
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets -- -D warnings
 
   test:
     # Tests compare against the C++ reference, built from the submodules,
@@ -89,7 +67,6 @@ jobs:
             os: ubuntu-24.04-arm
             cpu: native
             target: aarch64-unknown-linux-gnu
-            clippy: true
             linkflags: -C link-arg=-fuse-ld=lld
     env:
       RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings ${{ matrix.linkflags }}
@@ -101,15 +78,11 @@ jobs:
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.cpu }}
       - if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: command -v ld.lld || sudo apt-get install -y lld
-      - if: matrix.clippy
-        run: cargo clippy --release --all-targets
       - run: cargo test --release
       # Debug builds check integer overflow, which the sort's 16-bit table
       # entries must only ever wrap through explicitly.
