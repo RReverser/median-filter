@@ -189,8 +189,10 @@ impl OrdinalType for u8 {
         stored
     }
 
-    /// Each pair of rows' bytes, interleaved, make one 16-bit lane, so two
-    /// 16-bit transposes move a block of 16 rows by 16 steps.
+    /// A block of 16 rows by 16 steps: two permutes of whole rows with
+    /// AVX-512 VBMI, interleaves within 128-bit lanes with AVX2, `trn`
+    /// stages with NEON, and elsewhere two 16-bit transposes of pairs of
+    /// rows' bytes, interleaved into one 16-bit lane each.
     #[inline]
     fn transpose_rows(
         rows: [&[i8]; TRANSPOSE_BLOCK],
@@ -210,7 +212,48 @@ impl OrdinalType for u8 {
                 // block, a 128-bit lane each, and each lane's transpose
                 // leaves a step's upper rows and the step 8 later's, which
                 // one permute per vector brings together with the lower rows.
-                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                // With AVX-512, `wide`'s two-vector permutes move the block
+                // in two stages; see `permute_indices`.
+                #[cfg(target_feature = "avx512vbmi")]
+                {
+                    use wide::{ShuffleExt, u8x64};
+                    const fn narrow(indices: [u16; 64]) -> u8x64 {
+                        let mut bytes = [0; 64];
+                        let mut i = 0;
+                        while i < 64 {
+                            #[expect(clippy::cast_possible_truncation, reason = "below 128")]
+                            {
+                                bytes[i] = indices[i] as u8;
+                            }
+                            i += 1;
+                        }
+                        u8x64::new(bytes)
+                    }
+                    const INDICES: [[u8x64; 2]; 2] = [
+                        [narrow(permute_indices(0, 0)), narrow(permute_indices(0, 1))],
+                        [narrow(permute_indices(1, 0)), narrow(permute_indices(1, 1))],
+                    ];
+                    let rows: [u8x64; 4] = std::array::from_fn(|i| {
+                        bytemuck::must_cast([
+                            *rows[4 * i],
+                            *rows[4 * i + 1],
+                            *rows[4 * i + 2],
+                            *rows[4 * i + 3],
+                        ])
+                    });
+                    let halves: [u8x64; 4] = std::array::from_fn(|i| {
+                        [rows[i & !1], rows[i | 1]].shuffle(INDICES[0][i % 2])
+                    });
+                    let steps: [u8x64; 4] = std::array::from_fn(|i| {
+                        [halves[i / 2], halves[i / 2 + 2]].shuffle(INDICES[1][i % 2])
+                    });
+                    bytemuck::must_cast(steps)
+                }
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    not(target_feature = "avx512vbmi")
+                ))]
                 {
                     use std::arch::x86_64::{
                         __m256i, _mm256_permute4x64_epi64, _mm256_unpackhi_epi8,
@@ -236,17 +279,26 @@ impl OrdinalType for u8 {
                 }
                 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
                 {
-                    let rows: [wide::u8x16; 16] =
-                        std::array::from_fn(|row| bytemuck::must_cast(*rows[row]));
-                    let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
-                        std::array::from_fn(|pair| {
-                            bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
-                        })
-                    };
-                    bytemuck::must_cast([
-                        wide::u16x8::transpose(pairs(wide::u8x16::unpack_low)),
-                        wide::u16x8::transpose(pairs(wide::u8x16::unpack_high)),
-                    ])
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    {
+                        bytemuck::must_cast(transpose_trn::<16>(std::array::from_fn(|row| {
+                            bytemuck::must_cast(*rows[row])
+                        })))
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                    {
+                        let rows: [wide::u8x16; 16] =
+                            std::array::from_fn(|row| bytemuck::must_cast(*rows[row]));
+                        let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
+                            std::array::from_fn(|pair| {
+                                bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
+                            })
+                        };
+                        bytemuck::must_cast([
+                            wide::u16x8::transpose(pairs(wide::u8x16::unpack_low)),
+                            wide::u16x8::transpose(pairs(wide::u8x16::unpack_high)),
+                        ])
+                    }
                 }
             },
         )
@@ -379,7 +431,9 @@ impl OrdinalType for u16 {
 
     type Stored = i16;
 
-    /// Each half of a block of 16 rows by 8 steps transposes on its own.
+    /// A block of 16 rows by 8 steps: two permutes of whole rows with
+    /// AVX-512BW, interleaves within 128-bit lanes with AVX2, and elsewhere
+    /// each half of the rows on its own, by `trn` stages with NEON.
     #[inline]
     fn transpose_rows(
         rows: [&[i16]; TRANSPOSE_BLOCK],
@@ -398,7 +452,42 @@ impl OrdinalType for u16 {
                 // With AVX2, each vector holds a row from each half of the
                 // block, so one transpose moves both halves, a 128-bit lane
                 // each.
-                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                // With AVX-512, `wide`'s two-vector permutes move the block
+                // in two stages; see `permute_indices`.
+                #[cfg(target_feature = "avx512bw")]
+                {
+                    use wide::{ShuffleExt, u16x32};
+                    const INDICES: [[u16x32; 2]; 2] = [
+                        [
+                            u16x32::new(permute_indices(0, 0)),
+                            u16x32::new(permute_indices(0, 1)),
+                        ],
+                        [
+                            u16x32::new(permute_indices(1, 0)),
+                            u16x32::new(permute_indices(1, 1)),
+                        ],
+                    ];
+                    let rows: [u16x32; 4] = std::array::from_fn(|i| {
+                        bytemuck::must_cast([
+                            *rows[4 * i],
+                            *rows[4 * i + 1],
+                            *rows[4 * i + 2],
+                            *rows[4 * i + 3],
+                        ])
+                    });
+                    let halves: [u16x32; 4] = std::array::from_fn(|i| {
+                        [rows[i & !1], rows[i | 1]].shuffle(INDICES[0][i % 2])
+                    });
+                    let steps: [u16x32; 4] = std::array::from_fn(|i| {
+                        [halves[i / 2], halves[i / 2 + 2]].shuffle(INDICES[1][i % 2])
+                    });
+                    bytemuck::must_cast(steps)
+                }
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    not(target_feature = "avx512bw")
+                ))]
                 {
                     bytemuck::must_cast(transpose_lanes(std::array::from_fn(|row| {
                         bytemuck::must_cast([*rows[row], *rows[row + 8]])
@@ -406,10 +495,19 @@ impl OrdinalType for u16 {
                 }
                 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
                 {
-                    let half = |half: usize| {
-                        wide::u16x8::transpose(std::array::from_fn(|row| {
-                            bytemuck::must_cast(*rows[half * 8 + row])
-                        }))
+                    let half = |half: usize| -> [[i16; 8]; 8] {
+                        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                        {
+                            bytemuck::must_cast(transpose_trn::<8>(std::array::from_fn(|row| {
+                                bytemuck::must_cast(*rows[half * 8 + row])
+                            })))
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                        {
+                            bytemuck::must_cast(wide::u16x8::transpose(std::array::from_fn(
+                                |row| bytemuck::must_cast(*rows[half * 8 + row]),
+                            )))
+                        }
                     };
                     let (upper, lower) = (half(0), half(1));
                     std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
@@ -550,11 +648,45 @@ impl OrdinalType for u16 {
     }
 }
 
+/// Indices of one of two stages of permutes that transpose 16 rows held
+/// four to a vector of `LANES` pixels, each row a quarter of the vector's
+/// steps, into the vector's steps of 16 rows each.
+///
+/// The first stage takes two vectors of four rows each into eight rows of
+/// half the steps, the first or second `half`, step after step. The second
+/// takes two such vectors, of the upper and lower eight rows, into all 16
+/// rows of a quarter of the steps, the first or second `half` of theirs.
+#[cfg(target_feature = "avx512bw")]
+const fn permute_indices<const LANES: usize>(stage: usize, half: usize) -> [u16; LANES] {
+    let steps = LANES / 4;
+    let mut indices = [0; LANES];
+    let mut lane = 0;
+    while lane < LANES {
+        let index = if stage == 0 {
+            let (step, row) = (half * steps / 2 + lane / 8, lane % 8);
+            row / 4 * LANES + row % 4 * steps + step
+        } else {
+            let (step, row) = (half * steps / 4 + lane / 16, lane % 16);
+            row / 8 * LANES + step * 8 + row % 8
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "indices are below 128")]
+        {
+            indices[lane] = index as u16;
+        }
+        lane += 1;
+    }
+    indices
+}
+
 /// Transposes the 16-bit pixels of each 128-bit lane of eight vectors, as
 /// `wide::u16x8::transpose` does for one lane. `wide` has no interleaves
 /// within 128-bit lanes, and its shuffles with constant indices don't fold
 /// into them.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512vbmi")
+))]
 #[inline]
 fn transpose_lanes(rows: [std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64::__m256i; 8] {
     use std::arch::x86_64::{
@@ -591,6 +723,68 @@ fn transpose_lanes(rows: [std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64:
     }
 }
 
+/// Transposes `N` vectors of `N` pixels each, 16 bytes or 8 16-bit ones,
+/// by transposing 2x2 blocks of ever wider units, as NEON's `trn`
+/// instructions do. `wide`'s interleaves and transposes reach NEON through
+/// halves of vectors, which take extra instructions to put back together,
+/// and plain code doesn't form these shuffles.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn transpose_trn<const N: usize>(
+    rows: [std::arch::aarch64::uint8x16_t; N],
+) -> [std::arch::aarch64::uint8x16_t; N] {
+    use std::arch::aarch64::{
+        vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8,
+        vreinterpretq_u32_u8, vreinterpretq_u64_u8, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64,
+        vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
+    };
+    let mut rows = rows;
+    // Each stage pairs vectors `distance` apart, in units of as many bytes
+    // as a pixel times `distance`.
+    let mut distance = 1;
+    while distance < N {
+        let unit = 16 / N * distance;
+        rows = std::array::from_fn(|i| {
+            let (a, b) = (rows[i & !distance], rows[i | distance]);
+            let first = i & distance == 0;
+            // SAFETY: only compiled where the target enables NEON.
+            unsafe {
+                match (unit, first) {
+                    (1, true) => vtrn1q_u8(a, b),
+                    (1, false) => vtrn2q_u8(a, b),
+                    (2, true) => vreinterpretq_u8_u16(vtrn1q_u16(
+                        vreinterpretq_u16_u8(a),
+                        vreinterpretq_u16_u8(b),
+                    )),
+                    (2, false) => vreinterpretq_u8_u16(vtrn2q_u16(
+                        vreinterpretq_u16_u8(a),
+                        vreinterpretq_u16_u8(b),
+                    )),
+                    (4, true) => vreinterpretq_u8_u32(vtrn1q_u32(
+                        vreinterpretq_u32_u8(a),
+                        vreinterpretq_u32_u8(b),
+                    )),
+                    (4, false) => vreinterpretq_u8_u32(vtrn2q_u32(
+                        vreinterpretq_u32_u8(a),
+                        vreinterpretq_u32_u8(b),
+                    )),
+                    (8, true) => vreinterpretq_u8_u64(vtrn1q_u64(
+                        vreinterpretq_u64_u8(a),
+                        vreinterpretq_u64_u8(b),
+                    )),
+                    (8, false) => vreinterpretq_u8_u64(vtrn2q_u64(
+                        vreinterpretq_u64_u8(a),
+                        vreinterpretq_u64_u8(b),
+                    )),
+                    _ => unreachable!("vectors hold 16 bytes"),
+                }
+            }
+        });
+        distance *= 2;
+    }
+    rows
+}
+
 /// `OrdinalType::transpose_rows` for blocks of `STEPS` steps, which
 /// `transpose` turns into each step's pixels by row.
 #[inline]
@@ -602,18 +796,23 @@ fn transpose_blocks<S: Copy, const STEPS: usize>(
     first_row: usize,
     transpose: impl Fn([&[S; STEPS]; TRANSPOSE_BLOCK]) -> [[S; TRANSPOSE_BLOCK]; STEPS],
 ) -> usize {
-    // Every step's rows fit, so none needs checking.
-    assert!(first_row + TRANSPOSE_BLOCK <= stride);
+    // A padded row is short enough that a block of them can't overflow, and
+    // every step's rows fit in one, so neither needs checking per step.
+    let stride = usize::from(u16::try_from(stride).expect("padded rows are short"));
+    assert!(
+        stride
+            .checked_sub(first_row)
+            .is_some_and(|room| room >= TRANSPOSE_BLOCK)
+    );
     // Every row cut to `steps`, so its blocks provably number `blocks`.
     let blocks = steps / STEPS;
     let rows: [&[[S; STEPS]]; TRANSPOSE_BLOCK] =
         std::array::from_fn(|row| rows[row][..steps].as_chunks().0);
-    // Checked, so that each block provably splits into `STEPS` steps.
-    let block_len = STEPS.checked_mul(stride).expect("a block fits in memory");
+    let block_len = STEPS * stride;
     for (block, dst) in zip(0..blocks, dst.chunks_exact_mut(block_len)) {
         let pixels = transpose(std::array::from_fn(|row| &rows[row][block]));
-        for (pixels, dst) in zip(pixels, dst.chunks_exact_mut(stride)) {
-            dst[first_row..][..TRANSPOSE_BLOCK].copy_from_slice(&pixels);
+        for (step, pixels) in pixels.iter().enumerate() {
+            dst[step * stride + first_row..][..TRANSPOSE_BLOCK].copy_from_slice(pixels);
         }
     }
     blocks * STEPS
