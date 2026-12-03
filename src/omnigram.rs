@@ -37,7 +37,13 @@ impl CoordBlock {
     #[expect(clippy::cast_possible_truncation)]
     pub const LEN_U16: u16 = Self::LEN as u16;
 
-    /// The coordinates as 16-bit lanes, each `x | y << 8`.
+    /// An item's coordinates as one 16-bit lane, `x` then `y` in memory.
+    #[inline]
+    const fn lane(coord: TileCoord) -> u16 {
+        u16::from_ne_bytes(coord.0.0)
+    }
+
+    /// The coordinates as 16-bit lanes, one per item.
     #[inline]
     const fn lanes(&self) -> [u16x32; 2] {
         bytemuck::must_cast(self.0)
@@ -70,7 +76,7 @@ impl CoordBlock {
         reason = "the threshold fits 15 bits"
     )]
     fn inside(&self, region: CircularRegion<'_>) -> [u16x32; 2] {
-        let center = wide::u8x64::from_ne_bytes(bytemuck::must_cast([region.center; 32]));
+        let center: wide::u8x64 = bytemuck::must_cast(u16x32::splat(Self::lane(region.center)));
         // Compared as signed, as `threshold + 1 > distance`: one instruction,
         // where an unsigned `distance <= threshold` takes two without
         // AVX-512. Both fit 15 bits: a squared distance of clamped
@@ -119,11 +125,11 @@ impl CoordBlock {
         reason = "the threshold fits 15 bits"
     )]
     fn inside_neon(&self, region: CircularRegion<'_>) -> [u16x32; 2] {
-        let items: &[[u8; 2]; Self::LEN] = bytemuck::must_cast_ref(&self.0);
+        use crate::geometry::Vec2;
         let [x, y] = region.center.0.0;
         let threshold = region.kernel.threshold as u16;
         let mut flags = [0; Self::LEN];
-        for (flag, &[item_x, item_y]) in flags.iter_mut().zip(items) {
+        for (flag, &TileCoord(Vec2([item_x, item_y]))) in flags.iter_mut().zip(&self.0) {
             let dx = u16::from(item_x.max(x) - item_x.min(x));
             let dy = u16::from(item_y.max(y) - item_y.min(y));
             *flag = if dx * dx + dy * dy <= threshold {
@@ -139,7 +145,7 @@ impl CoordBlock {
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
     fn position(&self, target: TileCoord) -> Option<u16> {
-        let target = u16x32::splat(bytemuck::must_cast(target));
+        let target = u16x32::splat(Self::lane(target));
         let matches = Self::bitmask(self.lanes().map(|coords| coords.simd_eq(target)));
         (matches != 0).then(|| matches.trailing_zeros() as u16)
     }
@@ -169,7 +175,7 @@ impl CoordBlock {
             // before narrowing.
             #[inline]
             fn bits(flags: u16x32) -> u64 {
-                let lanes: [u16; 32] = bytemuck::must_cast(flags);
+                let lanes = flags.to_array();
                 #[expect(clippy::cast_possible_truncation, reason = "mask lanes")]
                 let bytes = std::array::from_fn(|lane| lanes[lane] as i8);
                 u64::from(wide::i8x32::new(bytes).to_bitmask())
