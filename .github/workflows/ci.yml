@@ -153,10 +153,8 @@ jobs:
 
   bench:
     # Real timings on each architecture: Rust against the C++ reference,
-    # which has its own AVX2, AVX-512 and NEON paths. Apple's cores time
-    # differently from Neoverse ones, so macOS runs here though not in
-    # `test`. Shared runners are noisy, so compare runs on the same runner
-    # rather than across them.
+    # which has its own AVX2, AVX-512 and NEON paths. Shared runners are
+    # noisy, so compare runs on the same runner rather than across them.
     name: Benchmark (${{ matrix.name }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
@@ -171,9 +169,6 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             linkflags: -C link-arg=-fuse-ld=lld
-          - name: AArch64 macOS
-            os: macos-latest
-            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -182,7 +177,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: command -v ld.lld || sudo apt-get install -y lld
-      - run: lscpu || sysctl -n machdep.cpu.brand_string
+      - run: lscpu
       - run: cargo bench --bench median_bench -- "$BENCH"
         env:
           BENCH: ${{ inputs.bench }}
