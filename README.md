@@ -59,7 +59,32 @@ the demo locally, and `npm test` checks the module in Chromium.
 
 ## Performance
 
-<!-- BENCHMARKS -->
+Median filter times on `examples/rincon.png` (2240×2240), in milliseconds,
+from `cargo bench --bench median_bench -- "rust|cpp"`. The C++ reference is
+built with clang for the same target CPU. These were run on a 4-core Intel
+Xeon at 2.30 GHz with AVX-512, built once for that CPU (`native`) and once
+for AVX2 (`x86-64-v3`):
+
+| Radius | C++ 8-bit | Rust 8-bit | C++ 16-bit | Rust 16-bit |
+| -----: | --------: | ---------: | ---------: | ----------: |
+| **AVX-512** |       |            |            |             |
+|      1 |      40.8 |       29.1 |       50.0 |        39.8 |
+|      2 |      33.1 |       23.3 |       39.1 |        30.9 |
+|      4 |      29.9 |       21.8 |       37.2 |        27.5 |
+|      8 |      31.6 |       24.1 |       37.3 |        26.9 |
+|     16 |      36.3 |       29.3 |       36.1 |        30.2 |
+|     25 |      38.8 |       30.8 |       40.1 |        33.6 |
+|     50 |      53.8 |       43.5 |       56.3 |        44.4 |
+|    100 |     127.4 |      103.5 |      143.3 |       109.1 |
+| **AVX2** |          |            |            |             |
+|      1 |      39.7 |       31.1 |       51.0 |        43.9 |
+|      2 |      33.0 |       27.2 |       40.9 |        36.1 |
+|      4 |      30.0 |       23.4 |       35.9 |        30.4 |
+|      8 |      30.4 |       25.4 |       37.2 |        30.1 |
+|     16 |      35.0 |       31.1 |       39.8 |        35.2 |
+|     25 |      39.9 |       34.5 |       40.6 |        40.4 |
+|     50 |      65.8 |       51.0 |       66.5 |        48.7 |
+|    100 |     133.7 |      104.9 |      150.6 |       117.9 |
 
 ## What's different from the reference implementation
 
