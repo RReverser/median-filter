@@ -139,7 +139,10 @@ fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
 )]
 fn byte_popcounts(mask: u64) -> u64 {
     // NEON counts each byte's bits in one instruction, which LLVM doesn't
-    // form from the shifts and masks below.
+    // form from the shifts and masks below. Its vectorizers count the bits
+    // of bytes loaded from memory, but the bytes of a word in a register
+    // reach them as shifts and truncations, which they vectorize as such
+    // before counting. `wide` has no byte popcount.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         use std::arch::aarch64::{vcnt_u8, vcreate_u8, vget_lane_u64, vreinterpret_u64_u8};

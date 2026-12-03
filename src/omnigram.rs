@@ -180,7 +180,9 @@ impl CoordBlock {
         // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
         // narrowing and a byte mask each; narrowing two vectors at once
         // first gives one byte mask per 16 items instead of two. Truncating
-        // as above becomes a general byte shuffle instead.
+        // as above becomes a general byte shuffle instead, even clamped to
+        // `i8` first as LLVM's pattern for the narrowing has it: LLVM drops
+        // the clamp from lanes it knows are all ones or all zeros.
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let (low, high) = {
             use std::arch::wasm32::{i8x16_bitmask, i8x16_narrow_i16x8, v128};
@@ -257,7 +259,8 @@ fn square_pairs(diff: wide::u8x64) -> u16x32 {
     // `pmaddubsw` multiplies unsigned by signed bytes and adds adjacent
     // products, which is exactly this for bytes that are valid either way.
     // It has to be called by name: LLVM only forms it from plain code that
-    // multiplies a zero- by a sign-extended byte, and every way of writing
+    // multiplies a zero- by a sign-extended byte of each even and each odd
+    // byte and saturates their sum to 16 bits, and every way of writing
     // that here either lets it prove the signed byte non-negative (the
     // clamp does) and fold the extension away, or gets widened to 32 bits
     // first and lowered to `pmaddwd` at three to five times the cost.
