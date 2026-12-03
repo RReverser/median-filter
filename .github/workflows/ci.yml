@@ -14,6 +14,12 @@ on:
         description: Extra Rust flags for the benchmarks, such as target features to turn off
         default: ''
 
+# A newer run for the same ref and event cancels the older one. Keyed on the
+# event too, so pushes don't cancel benchmarks started by hand.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   # The C++ reference's NEON code passes vectors between intrinsics of other
