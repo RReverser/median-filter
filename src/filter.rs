@@ -6,7 +6,7 @@ use image::{GenericImageView, ImageBuffer, Luma};
 use rayon::prelude::*;
 
 use crate::MAX_RADIUS;
-use crate::bits::BitSelect;
+use crate::arch::{self, Arch, Native};
 use crate::kernel::CircularKernel;
 use crate::omnigram::Omnigram;
 use crate::ordinal::OrdinalType;
@@ -20,8 +20,6 @@ pub struct MedianFilter {
     /// Which of each window's values to select, from 0 for the smallest to 1
     /// for the largest.
     percentile: f32,
-    /// How to find a set bit by its rank on this processor.
-    select: BitSelect,
 }
 
 /// Output tile and block dimensions chosen for a kernel and ordinal type.
@@ -67,7 +65,6 @@ impl MedianFilter {
         Self {
             kernel: CircularKernel::new(radius),
             percentile,
-            select: BitSelect::detect(),
         }
     }
 
@@ -77,7 +74,7 @@ impl MedianFilter {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn tile_layout<O: OrdinalType, C: OrdinalType>(&self) -> TileLayout {
+    fn tile_layout<O: OrdinalType, C: OrdinalType, A: Arch>(&self) -> TileLayout {
         debug_assert!(self.kernel.radius <= MAX_RADIUS as usize);
 
         // Output tiles are squares: everything that depends on their shape
@@ -88,15 +85,12 @@ impl MedianFilter {
         let balanced = Self::TILE_SIDE_SCALE as f64 * (self.kernel.radius as f64).powf(2.0 / 3.0);
         let side = max(balanced.round() as usize, C::MIN_TILE_SIDE);
         let side = min(side, O::MAX_INPUT_SIDE - self.kernel.diameter());
-        // NEON adds squared coordinate differences in 16 bits without
-        // saturating, so no difference may exceed `NEON_MAX_DIFF`. Window
-        // centers lie a radius into the input tile, so a difference is at
-        // most the side plus the radius, less one.
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let side = min(
-            side,
-            crate::omnigram::CoordBlock::NEON_MAX_DIFF + 1 - self.kernel.radius,
-        );
+        // Some window tests handle coordinate differences only up to
+        // `Arch::MAX_COORD_DIFF`. Window centers lie a radius into the input
+        // tile, so a difference is at most the side plus the radius, less one.
+        let side = A::MAX_COORD_DIFF.map_or(side, |max_diff| {
+            min(side, max_diff + 1 - self.kernel.radius)
+        });
         let tile_side = side - side % Self::TILE_SIDE_ALIGNMENT;
 
         // Blocks are stacks of tiles rather than entire columns. (The finer
@@ -118,6 +112,7 @@ impl MedianFilter {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn process_block<O: OrdinalType, C: OrdinalType>(
         &self,
+        arch: impl Arch,
         input_block: PaddedView<C>,
         tile_side: usize,
         output_rows: ViewMut<C>,
@@ -138,16 +133,15 @@ impl MedianFilter {
 
             let input_tile =
                 input_block.sub(top..top + solved_rows + diameter, 0..input_block.cols);
-            let tile = Omnigram::transform(input_tile, &mut scratch.tile);
+            let tile = Omnigram::transform(input_tile, &mut scratch.tile, arch);
 
-            OrdinalFilter::new(&self.kernel, self.percentile, &tile.omnigram, self.select)
-                .apply::<O, C>(
-                    tile.image,
-                    top > 0,
-                    has_next_tile,
-                    output_tile,
-                    &mut scratch.filter,
-                );
+            OrdinalFilter::new(&self.kernel, self.percentile, &tile.omnigram, arch).apply::<O, C>(
+                tile.image,
+                top > 0,
+                has_next_tile,
+                output_tile,
+                &mut scratch.filter,
+            );
         }
     }
 
@@ -157,8 +151,9 @@ impl MedianFilter {
     /// tiles side by side. Both levels run in parallel, and every block
     /// writes straight into its part of the output.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn apply_array_impl<O: OrdinalType, C: OrdinalType>(
+    fn apply_array_impl<O: OrdinalType, C: OrdinalType, A: Arch>(
         &self,
+        arch: A,
         input: PaddedView<C>,
         output: &mut [C],
     ) {
@@ -169,7 +164,7 @@ impl MedianFilter {
         let TileLayout {
             tile_side,
             block_rows,
-        } = self.tile_layout::<O, C>();
+        } = self.tile_layout::<O, C, A>();
 
         ViewMut::new(output, cols)
             .par_bands(block_rows)
@@ -187,19 +182,33 @@ impl MedianFilter {
                             top..top + rows + diameter,
                             left..left + output_block.cols + diameter,
                         );
-                        self.process_block::<O, C>(input_block, tile_side, output_block, scratch);
+                        self.process_block::<O, C>(
+                            arch,
+                            input_block,
+                            tile_side,
+                            output_block,
+                            scratch,
+                        );
                     },
                 );
             });
     }
 
     /// Chooses the compact or exact ordinal representation for the image radius.
-    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>()))]
-    fn apply_array<C: OrdinalType>(&self, input: PaddedView<C>, output: &mut [C]) {
+    #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), A = type_name::<A>()))]
+    fn apply_with<C: OrdinalType, A: Arch>(&self, arch: A, input: PaddedView<C>, output: &mut [C]) {
         if C::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
-            self.apply_array_impl::<u8, _>(input, output);
+            self.apply_array_impl::<u8, _, _>(arch, input, output);
         } else {
-            self.apply_array_impl::<u16, _>(input, output);
+            self.apply_array_impl::<u16, _, _>(arch, input, output);
+        }
+    }
+
+    /// Filters with the best implementation of `Arch` for this processor.
+    fn apply_array<C: OrdinalType>(&self, input: PaddedView<C>, output: &mut [C]) {
+        match arch::fast_pdep() {
+            Some(arch) => self.apply_with(arch, input, output),
+            None => self.apply_with(Native::default(), input, output),
         }
     }
 

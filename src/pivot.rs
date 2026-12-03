@@ -7,7 +7,8 @@ use bytemuck::Zeroable;
 use itertools::izip;
 use wide::{u16x8, u16x16, u16x32};
 
-use crate::bits::{BitSelect, count_ones};
+use crate::arch::Arch;
+use crate::bits::count_ones;
 use crate::filter::MedianFilter;
 use crate::geometry::{CircularRegion, PixelOffset, TileCoord};
 use crate::kernel::{CircularKernel, KernelSpan};
@@ -400,7 +401,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
         center: TileCoord,
         rank: u16,
         omnigram: &Omnigram,
-        select: BitSelect,
+        arch: impl Arch,
     ) -> u16 {
         let region = CircularRegion { kernel, center };
         let mut count_val = *self.count;
@@ -412,7 +413,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
 
         if count_val >= rank {
             for chunk in lo.iter().rev() {
-                let cmp = chunk.cmp(region);
+                let cmp = chunk.cmp(region, arch);
 
                 let cmp_count = count_ones(cmp);
 
@@ -428,7 +429,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     // The `count_val - rank + 1`th item from the block's top,
                     // counted from its bottom instead: no bits to reverse.
                     return pivot_val - CoordBlock::LEN_U16
-                        + select.nth(cmp, cmp_count - (count_val - rank));
+                        + arch.nth_set_bit(cmp, cmp_count - (count_val - rank));
                 }
 
                 pivot_val -= CoordBlock::LEN_U16;
@@ -436,7 +437,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
             }
         } else {
             for chunk in hi {
-                let cmp = chunk.cmp(region);
+                let cmp = chunk.cmp(region, arch);
 
                 let cmp_count = count_ones(cmp);
 
@@ -446,7 +447,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     *self.value = O::cast_from_u16(pivot_val);
                     *self.count = count_val;
 
-                    return pivot_val + select.nth(cmp, rank - count_val);
+                    return pivot_val + arch.nth_set_bit(cmp, rank - count_val);
                 }
 
                 pivot_val += CoordBlock::LEN_U16;

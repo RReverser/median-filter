@@ -71,6 +71,7 @@ use filter::MedianFilter;
 use ordinal::OrdinalType;
 use tile::MAX_TILE_SIDE;
 
+mod arch;
 mod bits;
 mod filter;
 mod geometry;

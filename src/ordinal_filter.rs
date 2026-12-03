@@ -3,7 +3,7 @@ use std::iter::{once, zip};
 
 use itertools::izip;
 
-use crate::bits::BitSelect;
+use crate::arch::Arch;
 use crate::filter::MedianFilter;
 use crate::geometry::{PixelOffset, Vec2};
 use crate::kernel::CircularKernel;
@@ -17,18 +17,18 @@ use crate::tile::MAX_TILE_SIDE;
 use crate::view::{View, ViewMut};
 
 /// Holds the kernel, rank, and inverse map used to scan an ordinal tile.
-pub struct OrdinalFilter<'a> {
+pub struct OrdinalFilter<'a, A: Arch> {
     /// Circular geometry used to scan this tile.
     kernel: &'a CircularKernel,
     /// One-based position of the requested value within the window support.
     rank: u16,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
     omnigram: &'a Omnigram<'a>,
-    /// How to find a set bit by its rank on this processor.
-    select: BitSelect,
+    /// The processor's own ways of doing some steps.
+    arch: A,
 }
 
-impl<'a> OrdinalFilter<'a> {
+impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Prepares row buffers for the first horizontal window sweep.
     ///
     /// The first output row steps the circular kernel horizontally, adding
@@ -97,6 +97,7 @@ impl<'a> OrdinalFilter<'a> {
             }
 
             let done = O::transpose_rows(
+                self.arch,
                 std::array::from_fn(|row| sides[row].0),
                 steps,
                 leaving,
@@ -104,6 +105,7 @@ impl<'a> OrdinalFilter<'a> {
                 first_row,
             );
             O::transpose_rows(
+                self.arch,
                 std::array::from_fn(|row| sides[row].1),
                 steps,
                 entering,
@@ -159,7 +161,7 @@ impl<'a> OrdinalFilter<'a> {
             self.omnigram,
             first_region,
             first_window,
-            self.select,
+            self.arch,
         );
 
         *first_output = self.omnigram.pixel(ordinal_output);
@@ -173,7 +175,8 @@ impl<'a> OrdinalFilter<'a> {
         let first_pivot = once(cur_pivot);
         let steps = izip!(1.., rest_output, transposed).map(
             |(col, cardinal_output, (leaving, entering))| {
-                let count_diff = O::count_change(entering, leaving, cur_pivot.value.store());
+                let count_diff =
+                    O::count_change(self.arch, entering, leaving, cur_pivot.value.store());
 
                 cur_pivot.count = cur_pivot.count.wrapping_add_signed(count_diff);
 
@@ -183,7 +186,7 @@ impl<'a> OrdinalFilter<'a> {
                     region.center,
                     self.rank,
                     self.omnigram,
-                    self.select,
+                    self.arch,
                 );
 
                 *cardinal_output = self.omnigram.pixel(ordinal_output);
@@ -220,6 +223,7 @@ impl<'a> OrdinalFilter<'a> {
                     self.rank,
                     self.omnigram,
                     region,
+                    self.arch,
                 );
 
                 *cardinal_output = self.omnigram.pixel(ordinal_output);
@@ -237,7 +241,7 @@ impl<'a> OrdinalFilter<'a> {
         kernel: &'a CircularKernel,
         percentile: f32,
         omnigram: &'a Omnigram,
-        select: BitSelect,
+        arch: A,
     ) -> Self {
         debug_assert!((0.0..=1.0).contains(&percentile));
 
@@ -252,7 +256,7 @@ impl<'a> OrdinalFilter<'a> {
             kernel,
             rank,
             omnigram,
-            select,
+            arch,
         }
     }
 
@@ -353,7 +357,7 @@ impl<'a> OrdinalFilter<'a> {
                     region.center,
                     self.rank,
                     self.omnigram,
-                    self.select,
+                    self.arch,
                 ),
             }
         })

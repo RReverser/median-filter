@@ -4,7 +4,8 @@ use std::ops::{Add, IndexMut, RangeFull, RangeInclusive, Sub};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::bits::{BitSelect, count_ones};
+use crate::arch::Arch;
+use crate::bits::count_ones;
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock};
@@ -48,6 +49,7 @@ pub trait OrdinalType:
     /// `dst[step * stride + first_row + row]`, in blocks of steps, and
     /// returns how many steps the blocks covered.
     fn transpose_rows(
+        arch: impl Arch,
         rows: [&[Self::Stored]; TRANSPOSE_BLOCK],
         steps: usize,
         dst: &mut [Self::Stored],
@@ -58,6 +60,7 @@ pub trait OrdinalType:
     /// How many more of `entering` than of `leaving` lie below `pivot`, for
     /// rows of the same whole number of `TRANSPOSED_ROW_ALIGNMENT`s.
     fn count_change(
+        arch: impl Arch,
         entering: &[Self::Stored],
         leaving: &[Self::Stored],
         pivot: Self::Stored,
@@ -140,7 +143,7 @@ pub trait OrdinalType:
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
-        select: BitSelect,
+        arch: impl Arch,
     ) -> SolvedColumn<Self>;
 
     /// Rebuilds a column's solution and pivot state from a forwarded pixel.
@@ -154,6 +157,7 @@ pub trait OrdinalType:
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
+        arch: impl Arch,
     ) -> SolvedColumn<Self>;
 
     /// Largest radius at which filtering this pixel type compresses ordinals
@@ -199,9 +203,10 @@ impl OrdinalType for u8 {
     }
 
     #[inline]
-    fn count_change(entering: &[i8], leaving: &[i8], pivot: i8) -> i16 {
+    fn count_change(arch: impl Arch, entering: &[i8], leaving: &[i8], pivot: i8) -> i16 {
         let pivot = wide::i8x16::splat(pivot);
         count_change(
+            arch,
             entering,
             leaving,
             |pixels| wide::i8x16::new(*pixels).simd_lt(pivot),
@@ -209,119 +214,19 @@ impl OrdinalType for u8 {
         )
     }
 
-    /// A block of 16 rows by 16 steps: two permutes of whole rows with
-    /// AVX-512 VBMI, interleaves within 128-bit lanes with AVX2, `trn`
-    /// stages with NEON, and elsewhere two 16-bit transposes of pairs of
-    /// rows' bytes, interleaved into one 16-bit lane each.
+    /// A block of 16 rows by 16 steps.
     #[inline]
     fn transpose_rows(
+        arch: impl Arch,
         rows: [&[i8]; TRANSPOSE_BLOCK],
         steps: usize,
         dst: &mut [i8],
         stride: usize,
         first_row: usize,
     ) -> usize {
-        transpose_blocks(
-            rows,
-            steps,
-            dst,
-            stride,
-            first_row,
-            |rows: [&[i8; 16]; 16]| {
-                // With AVX2, each vector holds a row from each half of the
-                // block, a 128-bit lane each, and each lane's transpose
-                // leaves a step's upper rows and the step 8 later's, which
-                // one permute per vector brings together with the lower rows.
-                // With AVX-512, `wide`'s two-vector permutes move the block
-                // in two stages; see `permute_indices`.
-                #[cfg(target_feature = "avx512vbmi")]
-                {
-                    use wide::{ShuffleExt, u8x64};
-                    const fn narrow(indices: [u16; 64]) -> u8x64 {
-                        let mut bytes = [0; 64];
-                        let mut i = 0;
-                        while i < 64 {
-                            #[expect(clippy::cast_possible_truncation, reason = "below 128")]
-                            {
-                                bytes[i] = indices[i] as u8;
-                            }
-                            i += 1;
-                        }
-                        u8x64::new(bytes)
-                    }
-                    const INDICES: [[u8x64; 2]; 2] = [
-                        [narrow(permute_indices(0, 0)), narrow(permute_indices(0, 1))],
-                        [narrow(permute_indices(1, 0)), narrow(permute_indices(1, 1))],
-                    ];
-                    let rows: [u8x64; 4] = std::array::from_fn(|i| {
-                        bytemuck::must_cast([
-                            *rows[4 * i],
-                            *rows[4 * i + 1],
-                            *rows[4 * i + 2],
-                            *rows[4 * i + 3],
-                        ])
-                    });
-                    let halves: [u8x64; 4] = std::array::from_fn(|i| {
-                        [rows[i & !1], rows[i | 1]].shuffle(INDICES[0][i % 2])
-                    });
-                    let steps: [u8x64; 4] = std::array::from_fn(|i| {
-                        [halves[i / 2], halves[i / 2 + 2]].shuffle(INDICES[1][i % 2])
-                    });
-                    bytemuck::must_cast(steps)
-                }
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx2",
-                    not(target_feature = "avx512vbmi")
-                ))]
-                {
-                    use std::arch::x86_64::{
-                        __m256i, _mm256_permute4x64_epi64, _mm256_unpackhi_epi8,
-                        _mm256_unpacklo_epi8,
-                    };
-                    let rows: [__m256i; 8] = std::array::from_fn(|row| {
-                        bytemuck::must_cast([*rows[row], *rows[row + 8]])
-                    });
-                    // SAFETY: only compiled where the target enables AVX2.
-                    let pairs = std::array::from_fn(|i| unsafe {
-                        let (x, y) = (rows[i % 4 * 2], rows[i % 4 * 2 + 1]);
-                        if i < 4 {
-                            _mm256_unpacklo_epi8(x, y)
-                        } else {
-                            _mm256_unpackhi_epi8(x, y)
-                        }
-                    });
-                    let steps = transpose_lanes(pairs)
-                        // SAFETY: as above.
-                        .map(|steps| unsafe { _mm256_permute4x64_epi64::<0b11_01_10_00>(steps) });
-                    let halves: [[[i8; 16]; 2]; 8] = bytemuck::must_cast(steps);
-                    std::array::from_fn(|step| halves[step % 8][step / 8])
-                }
-                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-                {
-                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                    {
-                        bytemuck::must_cast(transpose_trn::<16>(std::array::from_fn(|row| {
-                            bytemuck::must_cast(*rows[row])
-                        })))
-                    }
-                    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-                    {
-                        let rows: [wide::u8x16; 16] =
-                            std::array::from_fn(|row| bytemuck::must_cast(*rows[row]));
-                        let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
-                            std::array::from_fn(|pair| {
-                                bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
-                            })
-                        };
-                        bytemuck::must_cast([
-                            wide::u16x8::transpose(pairs(wide::u8x16::unpack_low)),
-                            wide::u16x8::transpose(pairs(wide::u8x16::unpack_high)),
-                        ])
-                    }
-                }
-            },
-        )
+        transpose_blocks(rows, steps, dst, stride, first_row, |rows| {
+            arch.transpose_bytes(rows)
+        })
     }
 
     // Pivots are block-aligned ordinals, so their low `log2(block length)`
@@ -378,7 +283,7 @@ impl OrdinalType for u8 {
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
-        select: BitSelect,
+        arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // Makes a histogram of the top left circular ROI.
         let mut hist = [0u16; 256];
@@ -402,7 +307,7 @@ impl OrdinalType for u8 {
         let OrdinalInBlock {
             block, block_start, ..
         } = omnigram.block_of(pivot.value.cast_to_u16());
-        let ordinal = block_start + select.nth(block.cmp(region), rank - pivot.count);
+        let ordinal = block_start + arch.nth_set_bit(block.cmp(region, arch), rank - pivot.count);
 
         SolvedColumn { ordinal, pivot }
     }
@@ -418,6 +323,7 @@ impl OrdinalType for u8 {
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
+        arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // The quantized ordinal is already a block-aligned pivot, but only
         // approximates the solution: the exact ordinal is somewhere in the
@@ -428,12 +334,12 @@ impl OrdinalType for u8 {
             block_start,
             index,
         } = omnigram
-            .locate_coord_from(solution.cast_to_u16(), target)
+            .locate_coord_from(solution.cast_to_u16(), target, arch)
             .unwrap_or_else(|| unreachable!());
 
         // The window values below the pivot are those below the solution,
         // less the ones that share its block.
-        let below_in_block = block.cmp(region) & !(u64::MAX << index);
+        let below_in_block = block.cmp(region, arch) & !(u64::MAX << index);
 
         SolvedColumn {
             ordinal: block_start + index,
@@ -452,9 +358,10 @@ impl OrdinalType for u16 {
     type Stored = i16;
 
     #[inline]
-    fn count_change(entering: &[i16], leaving: &[i16], pivot: i16) -> i16 {
+    fn count_change(arch: impl Arch, entering: &[i16], leaving: &[i16], pivot: i16) -> i16 {
         let pivot = wide::i16x16::splat(pivot);
         count_change(
+            arch,
             entering,
             leaving,
             |pixels| wide::i16x16::new(*pixels).simd_lt(pivot),
@@ -462,89 +369,19 @@ impl OrdinalType for u16 {
         )
     }
 
-    /// A block of 16 rows by 8 steps: two permutes of whole rows with
-    /// AVX-512BW, interleaves within 128-bit lanes with AVX2, and elsewhere
-    /// each half of the rows on its own, by `trn` stages with NEON.
+    /// A block of 16 rows by 8 steps.
     #[inline]
     fn transpose_rows(
+        arch: impl Arch,
         rows: [&[i16]; TRANSPOSE_BLOCK],
         steps: usize,
         dst: &mut [i16],
         stride: usize,
         first_row: usize,
     ) -> usize {
-        transpose_blocks(
-            rows,
-            steps,
-            dst,
-            stride,
-            first_row,
-            |rows: [&[i16; 8]; 16]| {
-                // With AVX2, each vector holds a row from each half of the
-                // block, so one transpose moves both halves, a 128-bit lane
-                // each.
-                // With AVX-512, `wide`'s two-vector permutes move the block
-                // in two stages; see `permute_indices`.
-                #[cfg(target_feature = "avx512bw")]
-                {
-                    use wide::{ShuffleExt, u16x32};
-                    const INDICES: [[u16x32; 2]; 2] = [
-                        [
-                            u16x32::new(permute_indices(0, 0)),
-                            u16x32::new(permute_indices(0, 1)),
-                        ],
-                        [
-                            u16x32::new(permute_indices(1, 0)),
-                            u16x32::new(permute_indices(1, 1)),
-                        ],
-                    ];
-                    let rows: [u16x32; 4] = std::array::from_fn(|i| {
-                        bytemuck::must_cast([
-                            *rows[4 * i],
-                            *rows[4 * i + 1],
-                            *rows[4 * i + 2],
-                            *rows[4 * i + 3],
-                        ])
-                    });
-                    let halves: [u16x32; 4] = std::array::from_fn(|i| {
-                        [rows[i & !1], rows[i | 1]].shuffle(INDICES[0][i % 2])
-                    });
-                    let steps: [u16x32; 4] = std::array::from_fn(|i| {
-                        [halves[i / 2], halves[i / 2 + 2]].shuffle(INDICES[1][i % 2])
-                    });
-                    bytemuck::must_cast(steps)
-                }
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx2",
-                    not(target_feature = "avx512bw")
-                ))]
-                {
-                    bytemuck::must_cast(transpose_lanes(std::array::from_fn(|row| {
-                        bytemuck::must_cast([*rows[row], *rows[row + 8]])
-                    })))
-                }
-                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-                {
-                    let half = |half: usize| -> [[i16; 8]; 8] {
-                        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                        {
-                            bytemuck::must_cast(transpose_trn::<8>(std::array::from_fn(|row| {
-                                bytemuck::must_cast(*rows[half * 8 + row])
-                            })))
-                        }
-                        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-                        {
-                            bytemuck::must_cast(wide::u16x8::transpose(std::array::from_fn(
-                                |row| bytemuck::must_cast(*rows[half * 8 + row]),
-                            )))
-                        }
-                    };
-                    let (upper, lower) = (half(0), half(1));
-                    std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
-                }
-            },
-        )
+        transpose_blocks(rows, steps, dst, stride, first_row, |rows| {
+            arch.transpose_words(rows)
+        })
     }
 
     #[inline]
@@ -607,7 +444,7 @@ impl OrdinalType for u16 {
         _omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
         window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
-        _select: BitSelect,
+        _arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // Gathers pixels from the top left circular ROI.
         let pixels = region.rows(ordinal_input).flatten();
@@ -650,6 +487,7 @@ impl OrdinalType for u16 {
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
+        arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // The ordinal is exact, so it is the solution; all that's left is to
         // move the pivot to a block boundary for SIMD-friendliness.
@@ -659,7 +497,7 @@ impl OrdinalType for u16 {
             block_start,
             index: ordinal_in_block,
         } = omnigram.block_of(solution);
-        let members = block.cmp(region);
+        let members = block.cmp(region, arch);
         let from_solution = u64::MAX << ordinal_in_block;
 
         // Aligns to the start of this block, dropping the window values below
@@ -678,143 +516,6 @@ impl OrdinalType for u16 {
     }
 }
 
-/// Indices of one of two stages of permutes that transpose 16 rows held
-/// four to a vector of `LANES` pixels, each row a quarter of the vector's
-/// steps, into the vector's steps of 16 rows each.
-///
-/// The first stage takes two vectors of four rows each into eight rows of
-/// half the steps, the first or second `half`, step after step. The second
-/// takes two such vectors, of the upper and lower eight rows, into all 16
-/// rows of a quarter of the steps, the first or second `half` of theirs.
-#[cfg(target_feature = "avx512bw")]
-const fn permute_indices<const LANES: usize>(stage: usize, half: usize) -> [u16; LANES] {
-    let steps = LANES / 4;
-    let mut indices = [0; LANES];
-    let mut lane = 0;
-    while lane < LANES {
-        let index = if stage == 0 {
-            let (step, row) = (half * steps / 2 + lane / 8, lane % 8);
-            row / 4 * LANES + row % 4 * steps + step
-        } else {
-            let (step, row) = (half * steps / 4 + lane / 16, lane % 16);
-            row / 8 * LANES + step * 8 + row % 8
-        };
-        #[expect(clippy::cast_possible_truncation, reason = "indices are below 128")]
-        {
-            indices[lane] = index as u16;
-        }
-        lane += 1;
-    }
-    indices
-}
-
-/// Transposes the 16-bit pixels of each 128-bit lane of eight vectors, as
-/// `wide::u16x8::transpose` does for one lane. `wide` has no interleaves
-/// within 128-bit lanes, and its shuffles with constant indices don't fold
-/// into them.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(target_feature = "avx512vbmi")
-))]
-#[inline]
-fn transpose_lanes(rows: [std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64::__m256i; 8] {
-    use std::arch::x86_64::{
-        _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16,
-        _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-    };
-    // SAFETY: only compiled where the target enables AVX2.
-    unsafe {
-        let pairs: [_; 8] = std::array::from_fn(|i| {
-            let (x, y) = (rows[i & !1], rows[i | 1]);
-            if i % 2 == 0 {
-                _mm256_unpacklo_epi16(x, y)
-            } else {
-                _mm256_unpackhi_epi16(x, y)
-            }
-        });
-        let quads: [_; 8] = std::array::from_fn(|i| {
-            let first = i / 4 * 4 + i % 4 / 2;
-            let (x, y) = (pairs[first], pairs[first + 2]);
-            if i % 2 == 0 {
-                _mm256_unpacklo_epi32(x, y)
-            } else {
-                _mm256_unpackhi_epi32(x, y)
-            }
-        });
-        std::array::from_fn(|i| {
-            let (x, y) = (quads[i / 2], quads[i / 2 + 4]);
-            if i % 2 == 0 {
-                _mm256_unpacklo_epi64(x, y)
-            } else {
-                _mm256_unpackhi_epi64(x, y)
-            }
-        })
-    }
-}
-
-/// Transposes `N` vectors of `N` pixels each, 16 bytes or 8 16-bit ones,
-/// by transposing 2x2 blocks of ever wider units, as NEON's `trn`
-/// instructions do. `wide`'s interleaves and transposes reach NEON through
-/// halves of vectors, which take extra instructions to put back together,
-/// and plain code doesn't form these shuffles.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline]
-fn transpose_trn<const N: usize>(
-    rows: [std::arch::aarch64::uint8x16_t; N],
-) -> [std::arch::aarch64::uint8x16_t; N] {
-    use std::arch::aarch64::{
-        vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8,
-        vreinterpretq_u32_u8, vreinterpretq_u64_u8, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64,
-        vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
-    };
-    let mut rows = rows;
-    // Each stage pairs vectors `distance` apart, in units of as many bytes
-    // as a pixel times `distance`.
-    let mut distance = 1;
-    while distance < N {
-        let unit = 16 / N * distance;
-        rows = std::array::from_fn(|i| {
-            let (a, b) = (rows[i & !distance], rows[i | distance]);
-            let first = i & distance == 0;
-            // SAFETY: only compiled where the target enables NEON.
-            unsafe {
-                match (unit, first) {
-                    (1, true) => vtrn1q_u8(a, b),
-                    (1, false) => vtrn2q_u8(a, b),
-                    (2, true) => vreinterpretq_u8_u16(vtrn1q_u16(
-                        vreinterpretq_u16_u8(a),
-                        vreinterpretq_u16_u8(b),
-                    )),
-                    (2, false) => vreinterpretq_u8_u16(vtrn2q_u16(
-                        vreinterpretq_u16_u8(a),
-                        vreinterpretq_u16_u8(b),
-                    )),
-                    (4, true) => vreinterpretq_u8_u32(vtrn1q_u32(
-                        vreinterpretq_u32_u8(a),
-                        vreinterpretq_u32_u8(b),
-                    )),
-                    (4, false) => vreinterpretq_u8_u32(vtrn2q_u32(
-                        vreinterpretq_u32_u8(a),
-                        vreinterpretq_u32_u8(b),
-                    )),
-                    (8, true) => vreinterpretq_u8_u64(vtrn1q_u64(
-                        vreinterpretq_u64_u8(a),
-                        vreinterpretq_u64_u8(b),
-                    )),
-                    (8, false) => vreinterpretq_u8_u64(vtrn2q_u64(
-                        vreinterpretq_u64_u8(a),
-                        vreinterpretq_u64_u8(b),
-                    )),
-                    _ => unreachable!("vectors hold 16 bytes"),
-                }
-            }
-        });
-        distance *= 2;
-    }
-    rows
-}
-
 /// `OrdinalType::count_change`, with `below` comparing a row's
 /// `TRANSPOSED_ROW_ALIGNMENT` pixels to the pivot as a vector, all ones in
 /// each lane that lies below, and `widen` taking such lanes to 16 bits.
@@ -825,6 +526,7 @@ fn transpose_trn<const N: usize>(
 /// the row's vectors, which gathers each lane a pixel at a time.
 #[inline]
 fn count_change<S: Pod, V: Pod + Add<Output = V> + Sub<Output = V>>(
+    arch: impl Arch,
     entering: &[S],
     leaving: &[S],
     below: impl Fn(&[S; TRANSPOSED_ROW_ALIGNMENT]) -> V,
@@ -837,28 +539,7 @@ fn count_change<S: Pod, V: Pod + Add<Output = V> + Sub<Output = V>>(
         lanes - below(entering) + below(leaving)
     });
     let [low, high]: [wide::i16x8; 2] = bytemuck::must_cast(widen(lanes));
-    sum_lanes(low + high)
-}
-
-/// The sum of `lanes`, which is known to fit them.
-///
-/// Wasm SIMD adds pairs of lanes into 32-bit lanes in one instruction,
-/// `wide`'s `dot` with ones, where LLVM, and `wide`'s `reduce_add`, take
-/// out every lane on its own. Elsewhere LLVM reduces the vector in vectors.
-#[inline]
-fn sum_lanes(lanes: wide::i16x8) -> i16 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let pairs = lanes.dot(wide::i16x8::splat(1)).to_array();
-        #[expect(clippy::cast_possible_truncation, reason = "the sum fits")]
-        {
-            pairs.iter().sum::<i32>() as i16
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        lanes.to_array().iter().sum()
-    }
+    arch.sum_lanes(low + high)
 }
 
 /// `OrdinalType::transpose_rows` for blocks of `STEPS` steps, which
