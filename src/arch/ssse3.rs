@@ -13,7 +13,8 @@ pub struct Ssse3;
 impl Arch for Ssse3 {
     /// `pmaddubsw` multiplies unsigned by signed bytes and adds adjacent
     /// products, which is exactly this for bytes that are valid either way.
-    /// It has to be called by name: LLVM only forms it from plain code that
+    /// It has to be called by name: `wide` has no multiply-add of bytes, and
+    /// LLVM only forms it from plain code that
     /// multiplies a zero- by a sign-extended byte of each even and each odd
     /// byte and saturates their sum to 16 bits, and every way of writing
     /// that here either lets it prove the signed byte non-negative (the

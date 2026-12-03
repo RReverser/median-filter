@@ -133,6 +133,9 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Produces the first output row and initializes each column's pivot state.
     ///
     /// Later rows reuse those pivots as the circular window moves downward.
+    ///
+    /// Kept out of line for the searches' sake, as `write_row` is.
+    #[inline(never)]
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn solve_first_row<O: OrdinalType, C: OrdinalType>(
         &self,
@@ -316,10 +319,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
             // Output rows first: once they run out, the next window is left
             // for the forwarded row below.
             for (cardinal_output, (row, ordinal_input)) in zip(output_rows, rows.by_ref()) {
-                let solutions = self.solve_row(ordinal_input, row, &mut pivot);
-                for (cardinal_output, solved) in zip(cardinal_output, solutions) {
-                    *cardinal_output = self.omnigram.pixel(solved.ordinal);
-                }
+                self.write_row(ordinal_input, row, &mut pivot, cardinal_output);
             }
         }
 
@@ -328,10 +328,46 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
         if has_next_tile {
             let _span = tracing::debug_span!("process_last_row_offsets").entered();
             let (row, ordinal_input) = rows.next().expect("tile has no row to forward");
-            let solutions = self.solve_row(ordinal_input, row, &mut pivot);
-            for (offset, SolvedPixel { region, ordinal }) in zip(offsets, solutions) {
-                *offset = region.offset_of(self.omnigram.coord(ordinal));
-            }
+            self.forward_row(ordinal_input, row, &mut pivot, offsets);
+        }
+    }
+
+    /// Solves output row `row` into `cardinal_output`, as `solve_row`.
+    ///
+    /// Kept out of line, where the searches have the registers to
+    /// themselves: inlined into `apply`, with everything else that it inlines,
+    /// LLVM can be left spilling a search's constants and reloading them for
+    /// every block.
+    #[inline(never)]
+    fn write_row<O: OrdinalType, C: OrdinalType>(
+        &self,
+        ordinal_input: View<O::Stored>,
+        row: usize,
+        pivot: &mut Pivots<'_, O>,
+        cardinal_output: &mut [C],
+    ) {
+        let solutions = self.solve_row(ordinal_input, row, pivot);
+        for (cardinal_output, solved) in zip(cardinal_output, solutions) {
+            *cardinal_output = self.omnigram.pixel(solved.ordinal);
+        }
+    }
+
+    /// Solves output row `row`, the next tile's first, into the offset of
+    /// each column's solution within its window, for the next tile to
+    /// start from.
+    ///
+    /// Kept out of line for the searches' sake, as `write_row` is.
+    #[inline(never)]
+    fn forward_row<O: OrdinalType>(
+        &self,
+        ordinal_input: View<O::Stored>,
+        row: usize,
+        pivot: &mut Pivots<'_, O>,
+        offsets: &mut [PixelOffset],
+    ) {
+        let solutions = self.solve_row(ordinal_input, row, pivot);
+        for (offset, SolvedPixel { region, ordinal }) in zip(offsets, solutions) {
+            *offset = region.offset_of(self.omnigram.coord(ordinal));
         }
     }
 

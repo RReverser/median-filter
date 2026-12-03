@@ -9,7 +9,7 @@ use std::arch::aarch64::{
     vuzp1q_u8,
 };
 
-use wide::u16x32;
+use wide::{i8x16, i16x8, i16x16, u16x32};
 
 use super::Arch;
 use crate::geometry::{CircularRegion, TileCoord, Vec2};
@@ -25,7 +25,7 @@ impl Arch for Neon {
     const MAX_COORD_DIFF: Option<usize> = Some((u16::MAX as usize / 2).isqrt());
 
     /// One `cnt`, which LLVM doesn't form from the shifts and masks of the
-    /// plain code.
+    /// plain code, and which `wide` has no method for.
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         // SAFETY: this module is only compiled where the target enables NEON.
@@ -110,18 +110,16 @@ impl Arch for Neon {
     }
 
     #[inline]
-    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [[i8; TRANSPOSE_BLOCK]; 16] {
-        bytemuck::must_cast(transpose_trn::<16>(std::array::from_fn(|row| {
-            bytemuck::must_cast(*rows[row])
-        })))
+    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
+        bytemuck::must_cast(transpose_trn::<16>(bytemuck::must_cast(rows)))
     }
 
     /// Each half of the rows on its own.
     #[inline]
-    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [[i16; TRANSPOSE_BLOCK]; 8] {
-        let half = |half: usize| -> [[i16; 8]; 8] {
+    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
+        let half = |half: usize| -> [i16x8; 8] {
             bytemuck::must_cast(transpose_trn::<8>(std::array::from_fn(|row| {
-                bytemuck::must_cast(*rows[half * 8 + row])
+                bytemuck::must_cast(rows[half * 8 + row])
             })))
         };
         let (upper, lower) = (half(0), half(1));

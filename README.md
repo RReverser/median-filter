@@ -136,11 +136,14 @@ the window. Most of the speed-ups are in how that work is laid out:
   with each byte's population from NEON's or WebAssembly's byte popcount,
   instead of halving with popcounts and a table lookup.
 - **One portable code base.** Most hot loops are written for the
-  autovectorizer or with [`wide`](https://crates.io/crates/wide), with
-  explicit intrinsics only where the compiler can't find the right
-  instruction: `pmaddubsw` and relaxed SIMD's dot product for squaring
-  coordinates, NEON and WebAssembly SIMD for block bitmasks and byte
-  popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
+  autovectorizer or with [`wide`](https://crates.io/crates/wide). What a
+  processor does better with its own instructions is in one trait, whose
+  default methods are the plain code, overridden per set of target
+  features, with intrinsics only where `wide` has no equivalent or LLVM
+  compiles it poorly: `pmaddubsw` and relaxed SIMD's dot product for
+  squaring coordinates, NEON's block bitmasks, NEON's and WebAssembly's
+  byte popcounts, `pdep`, and the AVX2 and NEON transposes of the first
+  rows.
 - **Threads over bands and blocks.** The output is split into bands of
   rows and each band into blocks of tiles, both in parallel with Rayon, each
   thread with scratch memory reused from block to block, where the

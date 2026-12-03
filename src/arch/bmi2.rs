@@ -2,7 +2,7 @@
 
 use std::arch::x86_64::{__cpuid, _pdep_u64};
 
-use wide::{i16x8, u8x64, u16x32};
+use wide::{i8x16, i16x8, i16x16, u8x64, u16x32};
 
 use super::Arch;
 use crate::geometry::{CircularRegion, TileCoord};
@@ -54,7 +54,8 @@ impl<A: Arch> Arch for FastPdep<A> {
     }
 
     /// One `pdep` deposits the `n`th lowest bit of a run at the mask's
-    /// `n`th set bit.
+    /// `n`th set bit. LLVM doesn't form `pdep` from plain code, and `wide`
+    /// has only vector operations.
     #[inline]
     fn nth_set_bit(self, mask: u64, n: u16) -> u16 {
         debug_assert!((1..=mask.count_ones()).contains(&u32::from(n)));
@@ -90,12 +91,12 @@ impl<A: Arch> Arch for FastPdep<A> {
     }
 
     #[inline]
-    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [[i8; TRANSPOSE_BLOCK]; 16] {
+    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
         self.0.transpose_bytes(rows)
     }
 
     #[inline]
-    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [[i16; TRANSPOSE_BLOCK]; 8] {
+    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
         self.0.transpose_words(rows)
     }
 

@@ -1,11 +1,10 @@
 //! WebAssembly with fixed-width SIMD, for byte popcounts, block bitmasks,
 //! coordinate copies and lane sums.
 
-use std::arch::wasm32::{
-    i8x16_bitmask, i8x16_narrow_i16x8, i8x16_popcnt, u64x2_extract_lane, u64x2_splat, v128,
-};
+use std::arch::wasm32::{i8x16_popcnt, u64x2_extract_lane, u64x2_splat};
+use std::iter::zip;
 
-use wide::{ShuffleExt, i16x8, u8x16, u16x32};
+use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x16, u16x32};
 
 use super::Arch;
 use crate::geometry::TileCoord;
@@ -17,7 +16,7 @@ pub struct Simd128;
 
 impl Arch for Simd128 {
     /// One `i8x16.popcnt`, which LLVM doesn't form from the shifts and masks
-    /// of the plain code.
+    /// of the plain code, and which `wide` has no method for.
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         u64x2_extract_lane::<0>(i8x16_popcnt(u64x2_splat(mask)))
@@ -31,10 +30,10 @@ impl Arch for Simd128 {
     /// the clamp from lanes it knows are all ones or all zeros.
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
-        let vectors: [v128; 8] = bytemuck::must_cast(flags);
-        (0..4).fold(0, |mask, pair| {
-            let bytes = i8x16_narrow_i16x8(vectors[2 * pair], vectors[2 * pair + 1]);
-            mask | u64::from(i8x16_bitmask(bytes)) << (16 * pair)
+        let pairs: [i16x16; 4] = bytemuck::must_cast(flags);
+        zip(0.., pairs).fold(0, |mask, (pair, flags)| {
+            let bytes = i8x16::from_i16x16_saturate(flags);
+            mask | u64::from(bytes.to_bitmask()) << (16 * pair)
         })
     }
 

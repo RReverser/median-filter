@@ -12,7 +12,7 @@
 //! implementation it may run with: the target's, and on x86-64 with BMI2,
 //! that one with a fast `pdep` too, which takes asking the processor.
 
-use wide::{i16x8, u8x64, u16x32};
+use wide::{i8x16, i16x8, i16x16, u8x64, u16x32};
 
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
@@ -234,8 +234,8 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// Two 16-bit transposes of pairs of rows' bytes, interleaved into one
     /// 16-bit lane each.
     #[inline]
-    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [[i8; TRANSPOSE_BLOCK]; 16] {
-        let rows: [wide::u8x16; 16] = std::array::from_fn(|row| bytemuck::must_cast(*rows[row]));
+    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
+        let rows: [wide::u8x16; 16] = bytemuck::must_cast(rows);
         let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
             std::array::from_fn(|pair| {
                 bytemuck::must_cast(unpack(rows[2 * pair], rows[2 * pair + 1]))
@@ -250,10 +250,10 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// Transposes a block of 16 rows by 8 steps of 16-bit pixels, each half
     /// of the rows on its own.
     #[inline]
-    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [[i16; TRANSPOSE_BLOCK]; 8] {
-        let half = |half: usize| -> [[i16; 8]; 8] {
+    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
+        let half = |half: usize| -> [i16x8; 8] {
             bytemuck::must_cast(wide::u16x8::transpose(std::array::from_fn(|row| {
-                bytemuck::must_cast(*rows[half * 8 + row])
+                bytemuck::must_cast(rows[half * 8 + row])
             })))
         };
         let (upper, lower) = (half(0), half(1));
@@ -350,6 +350,38 @@ mod tests {
                     );
                 }
             }
+        }
+        check(Portable);
+        check(Native::default());
+        if let Some(arch) = fast_pdep() {
+            check(arch);
+        }
+    }
+
+    /// Every way to transpose a block agrees with moving its pixels one at
+    /// a time.
+    #[test]
+    fn transposes() {
+        fn check(arch: impl Arch) {
+            let bytes: [[i8; 16]; 16] = std::array::from_fn(|row| {
+                std::array::from_fn(|step| u8::try_from(row * 16 + step).unwrap().cast_signed())
+            });
+            let steps: [[i8; 16]; 16] =
+                bytemuck::must_cast(arch.transpose_bytes(bytemuck::must_cast(bytes)));
+            assert_eq!(
+                steps,
+                std::array::from_fn(|step| std::array::from_fn(|row| bytes[row][step]))
+            );
+
+            let words: [[i16; 8]; 16] = std::array::from_fn(|row| {
+                std::array::from_fn(|step| i16::try_from(row * 8 + step).unwrap())
+            });
+            let steps: [[i16; 16]; 8] =
+                bytemuck::must_cast(arch.transpose_words(bytemuck::must_cast(words)));
+            assert_eq!(
+                steps,
+                std::array::from_fn(|step| std::array::from_fn(|row| words[row][step]))
+            );
         }
         check(Portable);
         check(Native::default());

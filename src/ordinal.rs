@@ -225,7 +225,9 @@ impl OrdinalType for u8 {
         first_row: usize,
     ) -> usize {
         transpose_blocks(rows, steps, dst, stride, first_row, |rows| {
-            arch.transpose_bytes(rows)
+            bytemuck::must_cast(
+                arch.transpose_bytes(std::array::from_fn(|row| wide::i8x16::new(*rows[row]))),
+            )
         })
     }
 
@@ -380,7 +382,9 @@ impl OrdinalType for u16 {
         first_row: usize,
     ) -> usize {
         transpose_blocks(rows, steps, dst, stride, first_row, |rows| {
-            arch.transpose_words(rows)
+            bytemuck::must_cast(
+                arch.transpose_words(std::array::from_fn(|row| wide::i16x8::new(*rows[row]))),
+            )
         })
     }
 

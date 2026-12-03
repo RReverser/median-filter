@@ -3,7 +3,7 @@
 
 use std::arch::x86_64::_mm512_maddubs_epi16;
 
-use wide::{ShuffleExt, u8x64, u16x32};
+use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x64, u16x32};
 
 use super::Arch;
 use super::avx2::Avx2;
@@ -31,14 +31,14 @@ impl Arch for Avx512 {
 
     /// Byte permutes take AVX-512 VBMI, without which AVX2's interleaves do.
     #[inline]
-    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [[i8; TRANSPOSE_BLOCK]; 16] {
+    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
         Avx2.transpose_bytes(rows)
     }
 
     /// `wide`'s two-vector permutes move the block in two stages; see
     /// `permute_indices`.
     #[inline]
-    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [[i16; TRANSPOSE_BLOCK]; 8] {
+    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
         const INDICES: [[u16x32; 2]; 2] = [
             [
                 u16x32::new(permute_indices(0, 0)),
@@ -49,14 +49,7 @@ impl Arch for Avx512 {
                 u16x32::new(permute_indices(1, 1)),
             ],
         ];
-        let rows: [u16x32; 4] = std::array::from_fn(|i| {
-            bytemuck::must_cast([
-                *rows[4 * i],
-                *rows[4 * i + 1],
-                *rows[4 * i + 2],
-                *rows[4 * i + 3],
-            ])
-        });
+        let rows: [u16x32; 4] = bytemuck::must_cast(rows);
         let halves: [u16x32; 4] =
             std::array::from_fn(|i| [rows[i & !1], rows[i | 1]].shuffle(INDICES[0][i % 2]));
         let steps: [u16x32; 4] =
