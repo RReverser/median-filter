@@ -105,6 +105,13 @@ impl CoordBlock {
     /// neither the clamp nor the signed compare of the portable path. The
     /// sum fits 16 bits because NEON tiles keep every difference within
     /// `NEON_MAX_DIFF`.
+    ///
+    /// Plain code gets all of that from LLVM: the loop over interleaved
+    /// pairs vectorizes to two-way loads, `max - min` of bytes is LLVM's
+    /// pattern for a byte absolute difference, and squares of widened bytes
+    /// summed in 16 bits are its pattern for widening multiplies. Rust's
+    /// `abs_diff` is neither absolute-difference pattern, and LLVM widens
+    /// before taking it.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     #[expect(
@@ -112,27 +119,18 @@ impl CoordBlock {
         reason = "the threshold fits 15 bits"
     )]
     fn inside_neon(&self, region: CircularRegion<'_>) -> [u16x32; 2] {
-        use std::arch::aarch64::{
-            uint16x8_t, vabdq_u8, vcleq_u16, vdupq_n_u8, vdupq_n_u16, vget_low_u8, vld2q_u8,
-            vmlal_high_u8, vmlal_u8, vmull_high_u8, vmull_u8,
-        };
-        let bytes: &[u8; 2 * Self::LEN] = bytemuck::must_cast_ref(&self.0);
+        let items: &[[u8; 2]; Self::LEN] = bytemuck::must_cast_ref(&self.0);
         let [x, y] = region.center.0.0;
-        let mut flags = [[0; 8]; 8].map(bytemuck::must_cast::<[u16; 8], uint16x8_t>);
-        // SAFETY: only compiled where the target enables NEON, and each load
-        // reads 32 of the block's bytes.
-        unsafe {
-            let (x, y) = (vdupq_n_u8(x), vdupq_n_u8(y));
-            let threshold = vdupq_n_u16(region.kernel.threshold as u16);
-            for (sixteen, flags) in flags.chunks_exact_mut(2).enumerate() {
-                let coords = vld2q_u8(bytes.as_ptr().add(32 * sixteen));
-                let (dx, dy) = (vabdq_u8(coords.0, x), vabdq_u8(coords.1, y));
-                let (low_x, low_y) = (vget_low_u8(dx), vget_low_u8(dy));
-                let low = vmlal_u8(vmull_u8(low_x, low_x), low_y, low_y);
-                let high = vmlal_high_u8(vmull_high_u8(dx, dx), dy, dy);
-                flags[0] = vcleq_u16(low, threshold);
-                flags[1] = vcleq_u16(high, threshold);
-            }
+        let threshold = region.kernel.threshold as u16;
+        let mut flags = [0; Self::LEN];
+        for (flag, &[item_x, item_y]) in flags.iter_mut().zip(items) {
+            let dx = u16::from(item_x.max(x) - item_x.min(x));
+            let dy = u16::from(item_y.max(y) - item_y.min(y));
+            *flag = if dx * dx + dy * dy <= threshold {
+                u16::MAX
+            } else {
+                0
+            };
         }
         bytemuck::must_cast(flags)
     }
