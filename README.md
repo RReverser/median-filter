@@ -122,8 +122,9 @@ the window. Most of the speed-ups are in how that work is laid out:
 - **One portable code base.** Most hot loops are written for the
   autovectorizer or with [`wide`](https://crates.io/crates/wide), with
   explicit intrinsics only where the compiler can't find the right
-  instruction: AVX-512, AVX2, SSSE3, NEON and WebAssembly SIMD for squaring
-  and testing coordinates.
+  instruction: `pmaddubsw` and relaxed SIMD's dot product for squaring
+  coordinates, NEON and WebAssembly SIMD for block bitmasks and byte
+  popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
 - **Threads over bands and blocks.** The output is split into bands of
   rows and each band into blocks of tiles, both in parallel with Rayon, each
   with scratch memory reused from tile to tile.
