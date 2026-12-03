@@ -9,7 +9,7 @@ use wide::{u16x8, u16x16, u16x32};
 
 use crate::bits::{BitSelect, count_ones};
 use crate::filter::MedianFilter;
-use crate::geometry::{CircularRegion, PixelOffset};
+use crate::geometry::{CircularRegion, PixelOffset, TileCoord};
 use crate::kernel::{CircularKernel, KernelSpan};
 use crate::omnigram::{CoordBlock, Omnigram};
 use crate::ordinal::OrdinalType;
@@ -384,14 +384,20 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     ///
     /// Searches whole blocks in the required direction, updating the cached
     /// aligned pivot and count when it finds the block containing the result.
+    ///
+    /// Takes the region's kernel and center apart rather than the region:
+    /// the region, a reference and a two-byte array, is passed through
+    /// memory, where each of these goes in a register.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn search_up_down(
         self,
-        region: CircularRegion<'_>,
+        kernel: &CircularKernel,
+        center: TileCoord,
         rank: u16,
         omnigram: &Omnigram,
         select: BitSelect,
     ) -> u16 {
+        let region = CircularRegion { kernel, center };
         let mut count_val = *self.count;
         let mut pivot_val = self.value.cast_to_u16();
 

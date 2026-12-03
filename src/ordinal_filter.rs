@@ -142,7 +142,8 @@ impl<'a> OrdinalFilter<'a> {
 
                 let region = self.kernel.region_at_output(Vec2([col, 0]));
                 let ordinal_output = cur_pivot.as_mut().search_up_down(
-                    region,
+                    region.kernel,
+                    region.center,
                     self.rank,
                     self.omnigram,
                     self.select,
@@ -309,7 +310,13 @@ impl<'a> OrdinalFilter<'a> {
             let region = self.kernel.region_at_output(Vec2([col, row]));
             SolvedPixel {
                 region,
-                ordinal: pivot.search_up_down(region, self.rank, self.omnigram, self.select),
+                ordinal: pivot.search_up_down(
+                    region.kernel,
+                    region.center,
+                    self.rank,
+                    self.omnigram,
+                    self.select,
+                ),
             }
         })
     }
