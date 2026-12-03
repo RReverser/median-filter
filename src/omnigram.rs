@@ -467,7 +467,24 @@ impl Omnigram<'_> {
             &mut coords[..blocks],
             tuples.as_chunks::<{ CoordBlock::LEN }>().0,
         ) {
-            block.0 = items.map(|item| item.coord);
+            // Wasm takes each eight items' coordinates in one shuffle of
+            // their bytes, while LLVM narrows them from 32-bit lanes with
+            // shifts and three shuffles.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use wide::{ShuffleExt, u8x16};
+                let coord_bytes =
+                    u8x16::new([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
+                let items: [u8x16; CoordBlock::LEN / 4] = bytemuck::must_cast(*items);
+                let coords: [u8x16; CoordBlock::LEN / 8] = std::array::from_fn(|pair| {
+                    [items[2 * pair], items[2 * pair + 1]].shuffle(coord_bytes)
+                });
+                block.0 = bytemuck::must_cast(coords);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                block.0 = items.map(|item| item.coord);
+            }
         }
 
         OrdinalTile {

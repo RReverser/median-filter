@@ -11,9 +11,10 @@ use crate::{MAX_RADIUS, median_filter};
 use image::GrayImage;
 use js_sys::Uint8ClampedArray;
 use rayon::prelude::*;
-use std::marker::PhantomData;
+use std::iter::zip;
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::ImageData;
+use wide::u8x16;
 
 pub use wasm_bindgen_rayon::init_thread_pool;
 
@@ -49,17 +50,20 @@ pub fn median_filter_image_data(image: &ImageData, radius: u32) -> Result<ImageD
             JsError::new("`ImageData` holds a different number of pixels than its size").into(),
         );
     }
-    // The channels are independent, so they are filtered side by side, and
-    // each task writes its own back as soon as it is ready.
-    let [red, green, blue, _alpha] = Channel::split(&mut rgba);
-    [red, green, blue]
+    // The channels are split out of whole pixels and back, and filtered
+    // side by side in between.
+    let [red, green, blue, alpha] = split_channels(&rgba);
+    let [red, green, blue] = [red, green, blue]
         .into_par_iter()
-        .try_for_each(|mut channel| {
-            let plane =
-                GrayImage::from_raw(width, height, channel.read()).expect("size checked above");
-            median_filter(&plane, radius).map(|filtered| channel.write(filtered.as_raw()))
+        .map(|plane| {
+            let plane = GrayImage::from_raw(width, height, plane).expect("size checked above");
+            median_filter(&plane, radius).map(GrayImage::into_raw)
         })
-        .map_err(JsError::from)?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(JsError::from)?
+        .try_into()
+        .expect("three channels");
+    join_channels(&mut rgba, [&red, &green, &blue, &alpha]);
     // Copied out of the module's memory first: `ImageData` keeps the array
     // it is given, and a view into memory that Rust frees on return would
     // be overwritten by the next allocation.
@@ -67,46 +71,57 @@ pub fn median_filter_image_data(image: &ImageData, radius: u32) -> Result<ImageD
     ImageData::new_with_js_u8_clamped_array_and_sh(&rgba, width, height)
 }
 
-/// One channel of an RGBA image: every fourth byte, from the channel's own.
-/// Its bytes interleave with the other channels', so no slice can hold them
-/// apart from the others', but each channel can be read and written on its
-/// own thread.
-struct Channel<'a> {
-    start: *mut u8,
-    pixels: usize,
-    image: PhantomData<&'a mut [u8]>,
+/// Sixteen pixels' worth of bytes, in four vectors.
+type Block = [u8x16; 4];
+
+/// Interleaves the first vector with the third, and the second with the
+/// fourth. Indexing a block's bytes with six bits, vector then lane, this
+/// rotates each byte's index left by one bit, so twice takes the channels'
+/// bytes into pixels and four times takes pixels' bytes into channels.
+/// LLVM forms no better shuffles for wasm from plain code, which it
+/// vectorizes into a byte at a time.
+fn interleave([first, second, third, fourth]: Block) -> Block {
+    [
+        u8x16::unpack_low(first, third),
+        u8x16::unpack_high(first, third),
+        u8x16::unpack_low(second, fourth),
+        u8x16::unpack_high(second, fourth),
+    ]
 }
 
-// SAFETY: a `Channel` is the only access to its bytes while it lives, as if
-// it held a `&mut` to each of them.
-unsafe impl Send for Channel<'_> {}
-
-impl<'a> Channel<'a> {
-    /// The red, green, blue and alpha of the whole pixels in `rgba`.
-    fn split(rgba: &'a mut [u8]) -> [Self; 4] {
-        let start = rgba.as_mut_ptr();
-        let pixels = rgba.len() / 4;
-        std::array::from_fn(|channel| Self {
-            start: start.wrapping_add(channel),
-            pixels,
-            image: PhantomData,
-        })
+/// The red, green, blue and alpha of the pixels in `rgba`, each in order.
+fn split_channels(rgba: &[u8]) -> [Vec<u8>; 4] {
+    let mut channels: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0; rgba.len() / 4]);
+    let (blocks, pixels) = rgba.as_chunks::<64>();
+    let [red, green, blue, alpha] = channels
+        .each_mut()
+        .map(|channel| channel.as_chunks_mut::<16>());
+    let vectors = zip(zip(red.0, green.0), zip(blue.0, alpha.0));
+    for (block, ((red, green), (blue, alpha))) in zip(blocks, vectors) {
+        let block = bytemuck::must_cast(*block);
+        [*red, *green, *blue, *alpha] =
+            bytemuck::must_cast(interleave(interleave(interleave(interleave(block)))));
     }
-
-    /// The channel's bytes, in order.
-    fn read(&self) -> Vec<u8> {
-        // SAFETY: the `pixels` bytes 4 apart from `start` are this channel's
-        // and within the image, which `split` borrows for as long as this.
-        (0..self.pixels)
-            .map(|pixel| unsafe { *self.start.add(4 * pixel) })
-            .collect()
+    let values = zip(zip(red.1, green.1), zip(blue.1, alpha.1));
+    for (&[pixel_red, pixel_green, pixel_blue, pixel_alpha], ((red, green), (blue, alpha))) in
+        zip(pixels.as_chunks::<4>().0, values)
+    {
+        [*red, *green, *blue, *alpha] = [pixel_red, pixel_green, pixel_blue, pixel_alpha];
     }
+    channels
+}
 
-    /// Replaces the channel's bytes, in order, with `values`.
-    fn write(&mut self, values: &[u8]) {
-        for (pixel, &value) in values.iter().take(self.pixels).enumerate() {
-            // SAFETY: as in `read`.
-            unsafe { *self.start.add(4 * pixel) = value };
-        }
+/// Writes `channels`, as `split_channels` returns them, back into `rgba`.
+fn join_channels(rgba: &mut [u8], channels: [&[u8]; 4]) {
+    let (blocks, pixels) = rgba.as_chunks_mut::<64>();
+    let [red, green, blue, alpha] = channels.map(<[u8]>::as_chunks::<16>);
+    let vectors = zip(zip(red.0, green.0), zip(blue.0, alpha.0));
+    for (block, ((red, green), (blue, alpha))) in zip(blocks, vectors) {
+        let channels = [red, green, blue, alpha].map(|&bytes| u8x16::new(bytes));
+        *block = bytemuck::must_cast(interleave(interleave(channels)));
+    }
+    let values = zip(zip(red.1, green.1), zip(blue.1, alpha.1));
+    for (pixel, ((&red, &green), (&blue, &alpha))) in zip(pixels.as_chunks_mut::<4>().0, values) {
+        *pixel = [red, green, blue, alpha];
     }
 }

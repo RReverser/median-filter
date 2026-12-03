@@ -134,22 +134,33 @@ fn nth_bit_pos_broadword(mask: u64, n: u16) -> u16 {
 /// The set bits of each byte of `mask`, in that byte.
 #[inline]
 #[cfg_attr(
-    not(all(target_arch = "aarch64", target_feature = "neon")),
-    expect(clippy::missing_const_for_fn, reason = "not const with NEON")
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
+    expect(clippy::missing_const_for_fn, reason = "not const with SIMD")
 )]
 fn byte_popcounts(mask: u64) -> u64 {
-    // NEON counts each byte's bits in one instruction, which LLVM doesn't
-    // form from the shifts and masks below. Its vectorizers count the bits
-    // of bytes loaded from memory, but the bytes of a word in a register
-    // reach them as shifts and truncations, which they vectorize as such
-    // before counting. `wide` has no byte popcount.
+    // NEON and wasm SIMD count each byte's bits in one instruction, which
+    // LLVM doesn't form from the shifts and masks below. Its vectorizers
+    // count the bits of bytes loaded from memory, but the bytes of a word in
+    // a register reach them as shifts and truncations, which they vectorize
+    // as such before counting. `wide` has no byte popcount.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         use std::arch::aarch64::{vcnt_u8, vcreate_u8, vget_lane_u64, vreinterpret_u64_u8};
         // SAFETY: only compiled where the target enables NEON.
         unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(mask)))) }
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::{i8x16_popcnt, u64x2_extract_lane, u64x2_splat};
+        u64x2_extract_lane::<0>(i8x16_popcnt(u64x2_splat(mask)))
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         // Set bits per pair, nibble and byte.
         let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
