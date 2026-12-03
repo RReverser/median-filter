@@ -97,13 +97,15 @@ the window. Most of the speed-ups are in how that work is laid out:
 - **Tile size from a cost model.** Output tiles are squares with a side of
   about 8·r^(2/3), the optimum of a count of the work involved (pixels
   sorted, tiles, blocks searched) rather than of timings on one machine.
-- **One counting pass over a tile's own values.** A tile's pixels are
-  sorted by counting them in a table restricted to the range of values the
-  tile contains, found in a pass of its own, and the table is kept zero
-  between tiles by clearing only that range. For 16-bit pixels the
-  reference sorts small tiles' (value, coordinate) tuples with `std::sort`,
-  and for larger ones allocates, clears and prefix-sums all 65,536 entries
-  of its table for every tile.
+- **16-bit tiles sorted over their own values.** A tile's pixels are
+  counted in a table indexed by plain value, restricted to the range of
+  values the tile contains, found in a pass of its own, and kept zero
+  between tiles by clearing only that range. The reference allocates and
+  clears its whole 65,536-entry table for every tile, and indexes it with
+  the low byte's halves swapped, which makes its prefix sum cheaper per
+  entry but costs every pixel an extra instruction to count and to place.
+  The reference comes out ahead only on tiles that span most of the 16-bit
+  range at the smallest radii.
 - **Ordinals stored ready to compare.** The sort writes each ordinal with
   its top bit flipped, so count updates compare it signed in one
   instruction; the reference flips them for AVX2 in a separate scalar pass.
