@@ -118,9 +118,14 @@ the window. Most of the speed-ups are in how that work is laid out:
   zeros around it described rather than stored, and every tile writes
   straight into its part of the output, so neither the input nor unaligned
   blocks are copied.
-- **Count updates for any tile width.** Columns after the last whole
-  vector are updated in shorter vectors, so tiles needn't be padded to a
-  multiple of the vector width, and need no case per width.
+- **Count updates in whole vectors.** Only the counts are padded to a
+  multiple of the vector width: the pixels past each row are the next
+  row's, or spare ones after the last, so tiles of any width are updated
+  without copies, shorter vectors or a scalar tail.
+- **Masked count updates on AVX-512.** Its comparisons give masks, which
+  masked adds take directly, 64 byte or 32 16-bit columns at a time, where
+  adding a comparison's result takes another instruction to make a vector
+  of the mask.
 - **One instruction per window test step.** On x86, each pair of byte
   coordinate differences is squared and summed by a single `pmaddubsw`, and
   with relaxed WebAssembly SIMD by its dot product, where the reference
