@@ -120,6 +120,23 @@ impl<O: OrdinalType> Pivots<'_, O> {
     /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn update_counts(&mut self, ordinal_input: View<O::Stored>, kernel: &CircularKernel) {
+        if O::BYTES && Native::WIDE_BYTE_COUNTS {
+            self.update_counts_by::<ByteLanes, 64>(ordinal_input, kernel);
+        } else {
+            self.update_counts_by::<u16x32, COUNT_LANES>(ordinal_input, kernel);
+        }
+    }
+
+    /// `update_counts` with whole vectors of `N` columns updated by `V`:
+    /// byte ordinals 64 columns at a time where the target compares them so
+    /// (see `Arch::WIDE_BYTE_COUNTS`), and all others 32 at a time.
+    #[expect(clippy::inline_always, reason = "only ever called once")]
+    #[inline(always)]
+    fn update_counts_by<V: VectorUpdate<N>, const N: usize>(
+        &mut self,
+        ordinal_input: View<O::Stored>,
+        kernel: &CircularKernel,
+    ) {
         let pivot_len = self.values.len();
 
         // The circle is symmetric, so its row spans double as column spans.
@@ -141,25 +158,27 @@ impl<O: OrdinalType> Pivots<'_, O> {
                 .count();
             if filled < SPANS_PER_PASS {
                 for &span in &group[..filled] {
-                    self.add_spans([span]);
+                    self.add_spans::<V, N, 1>([span]);
                 }
                 break;
             }
-            self.add_spans(group);
+            self.add_spans::<V, N, SPANS_PER_PASS>(group);
         }
     }
 
     /// Adds to each column's count the change from `K` spans' leaving and
     /// entering pixels.
     ///
-    /// Byte ordinals are taken 64 columns at a time where the target compares
-    /// them so (see `Arch::WIDE_BYTE_COUNTS`), and then 32 at a time; other
-    /// ordinals, and bytes elsewhere, 32 at a time. Columns after the last
-    /// whole vector are taken 16 and then 8 at a time in shorter vectors
-    /// before a scalar loop finishes the rest: the scalar loop over up to
-    /// `COUNT_LANES - 1` columns cost as much as all the vectors before it.
+    /// Whole vectors of `N` columns are updated by `V`, and any whole vector of
+    /// `COUNT_LANES` after them by `add_span_lanes`. Columns after that are
+    /// taken 16 and then 8 at a time in shorter vectors before a scalar loop
+    /// finishes the rest: the scalar loop over up to `COUNT_LANES - 1`
+    /// columns cost as much as all the vectors before it.
     #[inline]
-    fn add_spans<const K: usize>(&mut self, spans: [Span<'_, O::Stored>; K]) {
+    fn add_spans<V: VectorUpdate<N>, const N: usize, const K: usize>(
+        &mut self,
+        spans: [Span<'_, O::Stored>; K],
+    ) {
         let len = self.counts.len();
         assert!(
             spans
@@ -167,36 +186,6 @@ impl<O: OrdinalType> Pivots<'_, O> {
                 .all(|(leaving, entering)| leaving.len() == len && entering.len() == len)
         );
 
-        let start = if O::BYTES && Native::WIDE_BYTE_COUNTS {
-            let start = self.add_vectors::<64, K>(spans, add_byte_lanes::<O, K>);
-            self.add_short_spans::<u16x32, 32, K>(spans, start)
-        } else {
-            self.add_vectors::<COUNT_LANES, K>(spans, add_span_lanes::<u16x32, O, COUNT_LANES, K>)
-        };
-        let start = self.add_short_spans::<u16x16, 16, K>(spans, start);
-        let start = self.add_short_spans::<u16x8, 8, K>(spans, start);
-        for column in start..len {
-            let value = self.values[column];
-            let change: i16 = spans
-                .iter()
-                .map(|(leaving, entering)| {
-                    let value = value.store();
-                    i16::from(entering[column] < value) - i16::from(leaving[column] < value)
-                })
-                .sum();
-            self.counts[column] = self.counts[column].wrapping_add_signed(change);
-        }
-    }
-
-    /// Like `add_spans` for the columns in whole vectors of `N`, each
-    /// updated by `update`; returns the column after them.
-    #[expect(clippy::inline_always, reason = "as `add_short_spans`")]
-    #[inline(always)]
-    fn add_vectors<const N: usize, const K: usize>(
-        &mut self,
-        spans: [Span<'_, O::Stored>; K],
-        update: impl Fn(&mut [u16; N], &[O; N], [SpanLanes<'_, O::Stored, N>; K]),
-    ) -> usize {
         let (counts, _) = self.counts.as_chunks_mut::<N>();
         let (values, _) = self.values.as_chunks::<N>();
         let vectors = counts.len();
@@ -229,10 +218,28 @@ impl<O: OrdinalType> Pivots<'_, O> {
                     )
                 };
             }
-            update(count, value, spans);
+            V::update::<O, K>(count, value, spans);
         }
 
-        vectors * N
+        let start = vectors * N;
+        let start = if N > COUNT_LANES {
+            self.add_short_spans::<u16x32, COUNT_LANES, K>(spans, start)
+        } else {
+            start
+        };
+        let start = self.add_short_spans::<u16x16, 16, K>(spans, start);
+        let start = self.add_short_spans::<u16x8, 8, K>(spans, start);
+        for column in start..len {
+            let value = self.values[column];
+            let change: i16 = spans
+                .iter()
+                .map(|(leaving, entering)| {
+                    let value = value.store();
+                    i16::from(entering[column] < value) - i16::from(leaving[column] < value)
+                })
+                .sum();
+            self.counts[column] = self.counts[column].wrapping_add_signed(change);
+        }
     }
 
     /// Like `add_spans` for the `N` columns from `start` in one vector `V`,
@@ -248,7 +255,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
             return start;
         };
         let values = self.values[start..].first_chunk().unwrap();
-        // A loop rather than `array::map`, as in `add_vectors`.
+        // A loop rather than `array::map`, as in `add_spans`.
         let placeholder = [O::Stored::default(); N];
         let mut chunks = [(&placeholder, &placeholder); K];
         for (slot, (leaving, entering)) in zip(&mut chunks, spans) {
@@ -343,6 +350,53 @@ count_vector! {
     u16x8, i16x8: 8;
 }
 
+/// How `add_spans` updates each whole vector of `N` columns.
+///
+/// A trait rather than a closure or function passed in: LLVM inlines those
+/// calls later, which changed the loops' code on other targets, such as
+/// AVX2's single-span loop, where the counts' loads no longer folded into
+/// the additions.
+trait VectorUpdate<const N: usize> {
+    fn update<O: OrdinalType, const K: usize>(
+        count: &mut [u16; N],
+        value: &[O; N],
+        spans: [SpanLanes<'_, O::Stored, N>; K],
+    );
+}
+
+impl<V: CountVector<N>, const N: usize> VectorUpdate<N> for V {
+    #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
+    #[inline(always)]
+    fn update<O: OrdinalType, const K: usize>(
+        count: &mut [u16; N],
+        value: &[O; N],
+        spans: [SpanLanes<'_, O::Stored, N>; K],
+    ) {
+        add_span_lanes::<V, O, N, K>(count, value, spans);
+    }
+}
+
+/// 64 columns of byte ordinals, by `Arch::byte_count_changes`.
+struct ByteLanes;
+
+impl VectorUpdate<64> for ByteLanes {
+    #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
+    #[inline(always)]
+    fn update<O: OrdinalType, const K: usize>(
+        count: &mut [u16; 64],
+        value: &[O; 64],
+        spans: [SpanLanes<'_, O::Stored, 64>; K],
+    ) {
+        let value = O::store_bytes(value);
+        let change = Native::default().byte_count_changes(&value, span_bytes::<O, 64, K>(spans));
+        // Widened by halves: `wide` has no wider vectors to widen into.
+        let [low, high]: [i8x32; 2] = bytemuck::must_cast(change);
+        let changes: [u16x32; 2] = bytemuck::must_cast([i16x32::from(low), i16x32::from(high)]);
+        let counts: [u16x32; 2] = bytemuck::must_cast(*count);
+        *count = bytemuck::must_cast([counts[0] + changes[0], counts[1] + changes[1]]);
+    }
+}
+
 /// Adds to a vector of columns' counts the change from `K` spans' leaving and
 /// entering pixels, as the ordinal image holds them.
 ///
@@ -370,31 +424,13 @@ fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
     }
 }
 
-/// `add_span_lanes` for 64 columns of byte ordinals, by
-/// `Arch::byte_count_changes`.
-#[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
-#[inline(always)]
-fn add_byte_lanes<O: OrdinalType, const K: usize>(
-    count: &mut [u16; 64],
-    value: &[O; 64],
-    spans: [SpanLanes<'_, O::Stored, 64>; K],
-) {
-    let value = O::store_bytes(value);
-    let change = Native::default().byte_count_changes(&value, span_bytes::<O, 64, K>(spans));
-    // Widened by halves: `wide` has no wider vectors to widen into.
-    let [low, high]: [i8x32; 2] = bytemuck::must_cast(change);
-    let changes: [u16x32; 2] = bytemuck::must_cast([i16x32::from(low), i16x32::from(high)]);
-    let counts: [u16x32; 2] = bytemuck::must_cast(*count);
-    *count = bytemuck::must_cast([counts[0] + changes[0], counts[1] + changes[1]]);
-}
-
 /// Byte ordinals' spans as bytes.
 #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
 #[inline(always)]
 fn span_bytes<O: OrdinalType, const N: usize, const K: usize>(
     spans: [SpanLanes<'_, O::Stored, N>; K],
 ) -> [SpanLanes<'_, i8, N>; K] {
-    // A loop rather than `array::map`, as in `add_vectors`.
+    // A loop rather than `array::map`, as in `add_spans`.
     let placeholder = &[0; N];
     let mut bytes = [(placeholder, placeholder); K];
     for (slot, (leaving, entering)) in zip(&mut bytes, spans) {
