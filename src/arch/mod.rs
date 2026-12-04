@@ -180,10 +180,8 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         // and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
         let inside = |coords: i8x64| -> u16x32 {
-            let [ahead, behind]: [u8x64; 2] = bytemuck::must_cast([
-                coords.saturating_sub(center),
-                center.saturating_sub(coords),
-            ]);
+            let [ahead, behind]: [u8x64; 2] =
+                bytemuck::must_cast([coords.saturating_sub(center), center.saturating_sub(coords)]);
             let diff = ahead.min(behind);
             let distance: i16x32 = bytemuck::must_cast(self.square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))

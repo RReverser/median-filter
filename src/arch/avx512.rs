@@ -42,7 +42,8 @@ impl Arch for Avx512 {
         let threshold = u16x32::splat(region.kernel.threshold as u16);
         let inside = |coords: i8x64| -> u16x32 {
             let diff = coords.saturating_sub(center).abs();
-            self.square_pairs(bytemuck::must_cast(diff)).simd_le(threshold)
+            self.square_pairs(bytemuck::must_cast(diff))
+                .simd_le(threshold)
         };
         // Two calls rather than `array::map`, as by default.
         let [first, second] = block.bytes();

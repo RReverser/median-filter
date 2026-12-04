@@ -38,7 +38,10 @@ impl<'a, T: Copy> View<'a, T> {
     /// Views `data` as `rows` rows of `cols` pixels, with what follows them
     /// spare, for `row_run`.
     pub const fn with_spare(data: &'a [T], cols: usize, rows: usize) -> Self {
-        let spare = data.len().checked_sub(rows * cols).expect("rows past the data");
+        let spare = data
+            .len()
+            .checked_sub(rows * cols)
+            .expect("rows past the data");
         Self {
             data,
             stride: cols,
