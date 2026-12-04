@@ -4,6 +4,8 @@ use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use super::Arch;
 use super::avx512::{Avx512, permute_indices};
+use crate::geometry::CircularRegion;
+use crate::omnigram::CoordBlock;
 use crate::pivot::TRANSPOSE_BLOCK;
 use crate::tile::SortPosition;
 
@@ -35,6 +37,11 @@ impl Arch for Avx512Vbmi {
         spans: [([i16; 32], [i16; 32]); K],
     ) -> i16x32 {
         Avx512.word_count_changes(value, spans)
+    }
+
+    #[inline]
+    fn inside(self, block: &CoordBlock, region: CircularRegion<'_>) -> [u16x32; 2] {
+        Avx512.inside(block, region)
     }
 
     #[inline]

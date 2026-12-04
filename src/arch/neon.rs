@@ -11,7 +11,7 @@ use bytemuck::Pod;
 use wide::{i8x16, i16x8, i16x16, u16x32};
 
 use super::Arch;
-use crate::geometry::{CircularRegion, TileCoord, Vec2};
+use crate::geometry::CircularRegion;
 use crate::omnigram::CoordBlock;
 use crate::pivot::TRANSPOSE_BLOCK;
 
@@ -47,20 +47,22 @@ impl Arch for Neon {
     /// the loop over interleaved pairs vectorizes to two-way loads, `max -
     /// min` of bytes is LLVM's pattern for a byte absolute difference, and
     /// squares of widened bytes summed in 16 bits are its pattern for
-    /// widening multiplies. Rust's `abs_diff` is neither absolute-difference
-    /// pattern, and LLVM widens before taking it.
+    /// widening multiplies, here signed, as blocks store coordinates (see
+    /// `CoordBlock`): the difference wraps to the distance as an unsigned
+    /// byte. Rust's `abs_diff` is neither absolute-difference pattern, and
+    /// LLVM widens before taking it.
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the threshold fits 15 bits"
     )]
     fn inside(self, block: &CoordBlock, region: CircularRegion<'_>) -> [u16x32; 2] {
-        let [x, y] = region.center.0.0;
+        let [x, y] = CoordBlock::signed(region.center);
         let threshold = region.kernel.threshold as u16;
+        let diff = |a: i8, b: i8| u16::from(a.max(b).wrapping_sub(a.min(b)).cast_unsigned());
         let mut flags = [0; CoordBlock::LEN];
-        for (flag, &TileCoord(Vec2([item_x, item_y]))) in flags.iter_mut().zip(&block.0) {
-            let dx = u16::from(item_x.max(x) - item_x.min(x));
-            let dy = u16::from(item_y.max(y) - item_y.min(y));
+        for (flag, &[item_x, item_y]) in flags.iter_mut().zip(block.items()) {
+            let (dx, dy) = (diff(item_x, x), diff(item_y, y));
             *flag = if dx * dx + dy * dy <= threshold {
                 u16::MAX
             } else {

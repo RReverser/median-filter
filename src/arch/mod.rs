@@ -166,19 +166,25 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         reason = "the threshold fits 15 bits"
     )]
     fn inside(self, block: &CoordBlock, region: CircularRegion<'_>) -> [u16x32; 2] {
-        let center: u8x64 = bytemuck::must_cast(u16x32::splat(CoordBlock::lane(region.center)));
+        let center: i8x64 = bytemuck::must_cast(u16x32::splat(CoordBlock::lane(region.center)));
         // Compared as signed, as `threshold + 1 > distance`: one instruction,
         // where an unsigned `distance <= threshold` takes two without
         // AVX-512. Both fit 15 bits: a squared distance of clamped
         // differences is at most `2 * i8::MAX²`, and the threshold is below
         // `i8::MAX²` (see `MAX_RADIUS`).
         let above = i16x32::splat(region.kernel.threshold as i16 + 1);
-        // Clamping the difference keeps it a valid signed byte for the
-        // multiply, and a clamped difference is outside every window (see
+        // The coordinates order as signed bytes (see `CoordBlock`). Of the
+        // two saturating differences, the one that isn't negative is the
+        // smaller as unsigned bytes, and is the distance clamped to
+        // `i8::MAX`. Clamping keeps it a valid signed byte for the multiply,
+        // and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
-        let limit = u8x64::splat(i8::MAX.cast_unsigned());
-        let inside = |coords: u8x64| -> u16x32 {
-            let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
+        let inside = |coords: i8x64| -> u16x32 {
+            let [ahead, behind]: [u8x64; 2] = bytemuck::must_cast([
+                coords.saturating_sub(center),
+                center.saturating_sub(coords),
+            ]);
+            let diff = ahead.min(behind);
             let distance: i16x32 = bytemuck::must_cast(self.square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
         };
@@ -373,6 +379,9 @@ mod tests {
     use std::iter::zip;
 
     use super::{Arch, Native, Portable, SortPosition, fast_pdep};
+    use crate::geometry::{CircularRegion, TileCoord, Vec2};
+    use crate::kernel::CircularKernel;
+    use crate::omnigram::CoordBlock;
 
     /// Every way to select a bit agrees with counting bits one at a time,
     /// for every set bit of masks from a fixed pseudo-random sequence and of
@@ -410,6 +419,46 @@ mod tests {
         if let Some(arch) = fast_pdep() {
             check(arch);
         }
+    }
+
+    /// Every architecture's window test agrees with exact squared distances,
+    /// for items at every coordinate, around centers at both ends of the
+    /// range and in its middle, at the smallest and largest radii.
+    #[test]
+    fn inside() {
+        fn check(arch: impl Arch) {
+            for radius in [0, 1, 5, crate::MAX_RADIUS as usize] {
+                let kernel = CircularKernel::new(radius);
+                for center in [[0, 0], [0, 255], [255, 0], [127, 128], [200, 17]] {
+                    let center = TileCoord(Vec2(center));
+                    let region = CircularRegion {
+                        kernel: &kernel,
+                        center,
+                    };
+                    for start in (0..256 * 256).step_by(CoordBlock::LEN) {
+                        let coords: [TileCoord; CoordBlock::LEN] = std::array::from_fn(|i| {
+                            let [x, y] = u16::try_from(start + i).unwrap().to_le_bytes();
+                            TileCoord(Vec2([x, y.wrapping_mul(97)]))
+                        });
+                        let block = CoordBlock::new(coords);
+                        let expected = coords.iter().rev().fold(0, |mask, item| {
+                            let distance: usize = zip(item.0.0, center.0.0)
+                                .map(|(a, b)| usize::from(a.abs_diff(b)).pow(2))
+                                .sum();
+                            mask << 1 | u64::from(distance <= kernel.threshold)
+                        });
+                        assert_eq!(
+                            arch.bitmask(arch.inside(&block, region)),
+                            expected,
+                            "radius {radius}, center {:?}, from item {start}",
+                            center.0.0,
+                        );
+                    }
+                }
+            }
+        }
+        check(Portable);
+        check(Native::default());
     }
 
     /// Every architecture's prefix sums agree with summing one entry at a

@@ -22,14 +22,17 @@ pub struct OmnigramItem {
     pub coord: TileCoord,
 }
 
-/// The coordinates of one SIMD-sized range of ordinals, two bytes each.
+/// The coordinates of one SIMD-sized range of ordinals, two bytes each,
+/// with each byte's top bit flipped. So stored, coordinates order as signed
+/// bytes, whose saturating differences give a window test's distances in
+/// fewer instructions than unsigned bytes' do; see `Arch::inside`.
 #[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C, align(128))]
 #[expect(
     clippy::use_self,
     reason = "the derives repeat the field type where `Self` means nothing"
 )]
-pub struct CoordBlock(pub [TileCoord; CoordBlock::LEN]);
+pub struct CoordBlock([TileCoord; CoordBlock::LEN]);
 
 impl CoordBlock {
     /// Number of items, and so of consecutive ordinals, in each block.
@@ -39,10 +42,34 @@ impl CoordBlock {
     #[expect(clippy::cast_possible_truncation)]
     pub const LEN_U16: u16 = Self::LEN as u16;
 
-    /// An item's coordinates as one 16-bit lane, `x` then `y` in memory.
+    /// The top bit of each coordinate byte of a lane.
+    const FLIP: u16 = 0x8080;
+
+    /// A block of `coords`.
+    #[inline]
+    pub fn new(coords: [TileCoord; Self::LEN]) -> Self {
+        let lanes: [u16x32; 2] = bytemuck::must_cast(coords);
+        bytemuck::must_cast(lanes.map(|lanes| lanes ^ u16x32::splat(Self::FLIP)))
+    }
+
+    /// An item's coordinates as one 16-bit lane of a block, `x` then `y` in
+    /// memory.
     #[inline]
     pub const fn lane(coord: TileCoord) -> u16 {
-        u16::from_ne_bytes(coord.0.0)
+        u16::from_ne_bytes(coord.0.0) ^ Self::FLIP
+    }
+
+    /// An item's coordinates as a block holds them, `x` then `y`.
+    #[inline]
+    pub const fn signed(coord: TileCoord) -> [i8; 2] {
+        let [x, y] = coord.0.0;
+        [(x ^ 0x80).cast_signed(), (y ^ 0x80).cast_signed()]
+    }
+
+    /// The items' coordinates as `signed` gives them.
+    #[inline]
+    pub const fn items(&self) -> &[[i8; 2]; Self::LEN] {
+        bytemuck::must_cast_ref(&self.0)
     }
 
     /// The coordinates as 16-bit lanes, one per item.
@@ -51,9 +78,10 @@ impl CoordBlock {
         bytemuck::must_cast(self.0)
     }
 
-    /// The coordinates as bytes, `x` then `y` for each item.
+    /// The coordinates as bytes, `x` then `y` for each item, as `signed`
+    /// gives them.
     #[inline]
-    pub const fn bytes(&self) -> [wide::u8x64; 2] {
+    pub const fn bytes(&self) -> [wide::i8x64; 2] {
         bytemuck::must_cast(self.0)
     }
 
@@ -234,7 +262,7 @@ impl Omnigram<'_> {
             &mut coords[..blocks],
             tuples.as_chunks::<{ CoordBlock::LEN }>().0,
         ) {
-            block.0 = arch.copy_coords(items);
+            *block = CoordBlock::new(arch.copy_coords(items));
         }
 
         OrdinalTile {

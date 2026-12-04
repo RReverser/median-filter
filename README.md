@@ -132,6 +132,13 @@ the window. Most of the speed-ups are in how that work is laid out:
   widens to 16 bits and multiplies each. The sum is then tested against the
   radius with a single signed compare, as both sides fit 15 bits, where
   the reference's AVX2 code saturates, subtracts and compares with zero.
+- **Signed coordinates for window tests.** The search blocks store
+  coordinates with their top bits flipped, so that they order as signed
+  bytes: the smaller of two saturating differences, as unsigned bytes, is
+  then each distance, already clamped for the multiply, in three
+  instructions where unsigned bytes take four. AVX-512, which compares
+  unsigned 16-bit lanes in one instruction, takes the absolute value of one
+  difference instead, in two, and doesn't clamp.
 - **Vector work where the reference loops.** Solutions forwarded from the
   tile above, and an 8-bit tile's first pixel, are resolved with one test
   of a block's items and a popcount or select, where the reference walks

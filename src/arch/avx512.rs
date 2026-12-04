@@ -12,6 +12,8 @@ use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use super::Arch;
 use super::avx2::Avx2;
+use crate::geometry::CircularRegion;
+use crate::omnigram::CoordBlock;
 use crate::pivot::TRANSPOSE_BLOCK;
 use crate::tile::SortPosition;
 
@@ -21,6 +23,31 @@ pub struct Avx512;
 
 impl Arch for Avx512 {
     const MASKED_COUNTS: bool = true;
+
+    /// As by default, but compared unsigned, which AVX-512 does in one
+    /// instruction, and so without clamping the differences.
+    ///
+    /// The absolute values of the saturating differences are at most 128.
+    /// The differences that saturate lie outside every window (see
+    /// `MAX_RADIUS`), and so do their squares' sums: up to 127 they square
+    /// as any other, and 128, taken as -128 by `pmaddubsw`'s signed operand,
+    /// makes the sum negative, which compares above any threshold unsigned.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the threshold fits 15 bits"
+    )]
+    fn inside(self, block: &CoordBlock, region: CircularRegion<'_>) -> [u16x32; 2] {
+        let center: i8x64 = bytemuck::must_cast(u16x32::splat(CoordBlock::lane(region.center)));
+        let threshold = u16x32::splat(region.kernel.threshold as u16);
+        let inside = |coords: i8x64| -> u16x32 {
+            let diff = coords.saturating_sub(center).abs();
+            self.square_pairs(bytemuck::must_cast(diff)).simd_le(threshold)
+        };
+        // Two calls rather than `array::map`, as by default.
+        let [first, second] = block.bytes();
+        [inside(first), inside(second)]
+    }
 
     /// `pmaddubsw`, as for SSSE3, four times as wide.
     #[inline]
