@@ -186,8 +186,9 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
             let distance: i16x32 = bytemuck::must_cast(self.square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
         };
-        // Two calls rather than `array::map`, which AArch64 builds leave out
-        // of line, calling the closure through a loop per half.
+        // Two calls rather than `array::map`, whose closure builds with
+        // several codegen units, as by default, leave out of line, calling
+        // it through a loop per half.
         let [first, second] = block.bytes();
         [inside(first), inside(second)]
     }
@@ -309,8 +310,7 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     #[inline]
     fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
         let [upper, lower]: [[wide::u16x8; 8]; 2] = bytemuck::must_cast(rows);
-        // Two calls rather than `array::map`, which wasm builds leave out of
-        // line.
+        // Two calls rather than `array::map`, as in `inside`.
         let [upper, lower]: [[i16x8; 8]; 2] =
             bytemuck::must_cast([wide::u16x8::transpose(upper), wide::u16x8::transpose(lower)]);
         std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))

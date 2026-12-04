@@ -81,36 +81,17 @@ impl Arch for Neon {
         // Each lane's low byte, then its high one: unzipping the even bytes
         // of two vectors narrows their lanes.
         let vectors: [uint8x16_t; 8] = bytemuck::must_cast(flags);
-        let mut weights: uint8x16_t =
+        let weights: uint8x16_t =
             bytemuck::must_cast::<[u8; 16], _>(std::array::from_fn(|i| 1 << (i % 8)));
         // SAFETY: this module is only compiled where the target enables NEON.
         unsafe {
-            // Hidden from LLVM, which otherwise sees that the weighted bytes
-            // have no bits in common and splits each pairwise add into two
-            // unzips and an OR. An empty, pure `asm!` hides the value
-            // without touching memory, so the weights stay in a register
-            // across blocks, where `black_box` would store and reload them,
-            // and everything else, every block.
-            std::arch::asm!(
-                "/* {weights:v} */",
-                weights = inout(vreg) weights,
-                options(pure, nomem, nostack, preserves_flags),
-            );
             let bytes: [uint8x16_t; 4] = std::array::from_fn(|pair| {
                 vandq_u8(vuzp1q_u8(vectors[2 * pair], vectors[2 * pair + 1]), weights)
             });
             let halves: [uint8x16_t; 2] =
                 std::array::from_fn(|half| vpaddq_u8(bytes[2 * half], bytes[2 * half + 1]));
             let quarters = vpaddq_u8(halves[0], halves[1]);
-            let mut eighths = vpaddq_u8(quarters, quarters);
-            // Hidden from LLVM like the weights: it otherwise turns this
-            // pairwise add, of which only the low half is used, into a
-            // narrowing, an unzip and an add.
-            std::arch::asm!(
-                "/* {eighths:v} */",
-                eighths = inout(vreg) eighths,
-                options(pure, nomem, nostack, preserves_flags),
-            );
+            let eighths = vpaddq_u8(quarters, quarters);
             vgetq_lane_u64::<0>(vreinterpretq_u64_u8(eighths))
         }
     }
@@ -123,8 +104,10 @@ impl Arch for Neon {
     /// Each half of the rows on its own.
     #[inline]
     fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        let halves: [[uint8x16_t; 8]; 2] = bytemuck::must_cast(rows);
-        let [upper, lower]: [[i16x8; 8]; 2] = bytemuck::must_cast(halves.map(transpose_trn::<8>));
+        let [upper, lower]: [[uint8x16_t; 8]; 2] = bytemuck::must_cast(rows);
+        // Two calls rather than `array::map`, as in the default `inside`.
+        let [upper, lower]: [[i16x8; 8]; 2] =
+            bytemuck::must_cast([transpose_trn::<8>(upper), transpose_trn::<8>(lower)]);
         std::array::from_fn(|step| bytemuck::must_cast([upper[step], lower[step]]))
     }
 }
