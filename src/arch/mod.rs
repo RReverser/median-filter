@@ -424,7 +424,8 @@ mod tests {
     /// range and in its middle, at the smallest and largest radii.
     #[test]
     fn inside() {
-        fn check(arch: impl Arch) {
+        fn check<A: Arch>(arch: A) {
+            let max_diff = A::MAX_COORD_DIFF.unwrap_or(usize::MAX);
             for radius in [0, 1, 5, crate::MAX_RADIUS as usize] {
                 let kernel = CircularKernel::new(radius);
                 for center in [[0, 0], [0, 255], [255, 0], [127, 128], [200, 17]] {
@@ -445,9 +446,15 @@ mod tests {
                                 .sum();
                             mask << 1 | u64::from(distance <= kernel.threshold)
                         });
+                        // Only items as near the center as tiles keep them.
+                        let checked = coords.iter().rev().fold(0, |mask, item| {
+                            let near = zip(item.0.0, center.0.0)
+                                .all(|(a, b)| usize::from(a.abs_diff(b)) <= max_diff);
+                            mask << 1 | u64::from(near)
+                        });
                         assert_eq!(
-                            arch.bitmask(arch.inside(&block, region)),
-                            expected,
+                            arch.bitmask(arch.inside(&block, region)) & checked,
+                            expected & checked,
                             "radius {radius}, center {:?}, from item {start}",
                             center.0.0,
                         );
