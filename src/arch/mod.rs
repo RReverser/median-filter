@@ -17,6 +17,7 @@ use wide::{i8x16, i16x8, i16x16, u8x64, u16x32};
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::pivot::TRANSPOSE_BLOCK;
+use crate::tile::SortPosition;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod avx2;
@@ -229,6 +230,14 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         items.map(|item| item.coord)
     }
 
+    /// Replaces each count in `entries` with the sum of those before it, 16
+    /// entries at a time: wider vectors take a two-source permute of 16-bit
+    /// lanes across 128-bit lanes, which AVX2 lacks.
+    #[inline]
+    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+        crate::sort::counts_to_positions::<wide::u16x16, 16>(entries);
+    }
+
     /// Transposes a block of 16 rows by 16 steps of byte pixels.
     ///
     /// Two 16-bit transposes of pairs of rows' bytes, interleaved into one
@@ -317,7 +326,9 @@ fn broadword_select(mask: u64, bytes: u64, n: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arch, Native, Portable, fast_pdep};
+    use std::iter::zip;
+
+    use super::{Arch, Native, Portable, SortPosition, fast_pdep};
 
     /// Every way to select a bit agrees with counting bits one at a time,
     /// for every set bit of masks from a fixed pseudo-random sequence and of
@@ -348,6 +359,29 @@ mod tests {
                         "mask {mask:#x}, n {n}"
                     );
                 }
+            }
+        }
+        check(Portable);
+        check(Native::default());
+        if let Some(arch) = fast_pdep() {
+            check(arch);
+        }
+    }
+
+    /// Every architecture's prefix sums agree with summing one entry at a
+    /// time, past whole vectors and through counts that wrap.
+    #[test]
+    fn counts_to_positions() {
+        fn check(arch: impl Arch) {
+            let counts: Vec<SortPosition> = (0..200_u16)
+                .map(|i| i.wrapping_mul(40_503).rotate_left(5))
+                .collect();
+            let mut positions = counts.clone();
+            arch.counts_to_positions(&mut positions);
+            let mut position: SortPosition = 0;
+            for (count, expected) in zip(counts, positions) {
+                assert_eq!(expected, position);
+                position = position.wrapping_add(count);
             }
         }
         check(Portable);

@@ -8,6 +8,7 @@ use super::Arch;
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::pivot::TRANSPOSE_BLOCK;
+use crate::tile::SortPosition;
 
 /// `A` on a processor that runs `pdep` in hardware.
 #[derive(Clone, Copy, Default)]
@@ -88,6 +89,11 @@ impl<A: Arch> Arch for FastPdep<A> {
     #[inline]
     fn copy_coords(self, items: &[OmnigramItem; CoordBlock::LEN]) -> [TileCoord; CoordBlock::LEN] {
         self.0.copy_coords(items)
+    }
+
+    #[inline]
+    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+        self.0.counts_to_positions(entries);
     }
 
     #[inline]

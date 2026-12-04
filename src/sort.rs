@@ -1,7 +1,8 @@
 use std::cmp::{max, min};
 use std::iter::zip;
-use std::ops::{RangeFull, RangeInclusive};
+use std::ops::{Add, AddAssign, RangeFull, RangeInclusive, Sub};
 
+use crate::arch::{Arch, Native};
 use crate::geometry::{TileCoord, Vec2};
 use crate::omnigram::OmnigramItem;
 use crate::ordinal::OrdinalType;
@@ -109,7 +110,9 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 
     // Turns the count of each value that may occur into the position of its
     // first item.
-    counts_to_positions(&mut table[seen.clone()]);
+    // By the target's own features: the sort has no use for those found at
+    // run time, and taking the filter's choice would build it once for each.
+    Native::default().counts_to_positions(&mut table[seen.clone()]);
 
     // Places the items, writing the ordinal image along the way.
     for (y, (row, ordinals)) in
@@ -127,53 +130,103 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 /// Sums modulo the entry's range: every position they give is below 2^16
 /// and so exact, even after a count that wrapped to zero.
 ///
-/// Sixteen entries at a time in a vector, as two halves of eight: adding
-/// each half shifted up by one, two and four lanes gives each entry the sum
-/// of itself and those before it in its half, and adding the first half's
-/// last sum to the second half extends that to the sixteen. Shifts that stay
-/// within halves are single instructions for 128-bit vectors and for each
-/// 128-bit lane of AVX2's, where shifting across halves goes through memory
-/// without AVX2. In explicit vectors with constant shuffles: LLVM turns the
-/// same shifts written over arrays into scalar loads and inserts, or, for
-/// sums done in 64-bit words, into scalar multiplies.
+/// `N` entries at a time in a vector, in groups of eight: adding each group
+/// shifted up by one, two and four lanes gives each entry the sum of itself
+/// and those before it in its group, and adding each pair of groups' first
+/// last sum to its second, then each pair of pairs', extends that to the
+/// whole vector. Shifts that stay within groups of eight are single
+/// instructions for 128-bit vectors and for each 128-bit lane of wider ones;
+/// the steps across groups take a two-source permute, which AVX-512 has for
+/// 16-bit lanes, and which AVX2 has only for 32-bit ones, so it takes 16
+/// lanes there (see `Arch::counts_to_positions`). In explicit vectors with
+/// constant shuffles: LLVM turns the same shifts written over arrays into
+/// scalar loads and inserts, or, for sums done in 64-bit words, into scalar
+/// multiplies.
 #[inline]
-fn counts_to_positions(entries: &mut [SortPosition]) {
-    use wide::u16x16;
-
-    /// Lanes of each half.
-    const HALF: u16 = 8;
+pub fn counts_to_positions<V: PrefixLanes<N>, const N: usize>(entries: &mut [SortPosition]) {
+    /// Lanes of each group.
+    const GROUP: usize = 8;
 
     /// Shuffles each lane from `lane(index)`, or zeros it where that is
     /// `None`.
     #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "lane indices")]
-    fn shuffle(sums: u16x16, lane: impl Fn(u16) -> Option<u16>) -> u16x16 {
-        let lanes = std::array::from_fn(|index| lane(index as u16).unwrap_or(u16::MAX));
-        sums.shuffle_zeroing(u16x16::new(lanes))
+    fn shuffle<V: PrefixLanes<N>, const N: usize>(
+        sums: V,
+        lane: impl Fn(usize) -> Option<usize>,
+    ) -> V {
+        let lanes = std::array::from_fn(|index| lane(index).map_or(u16::MAX, |lane| lane as u16));
+        sums.shuffle_zeroing(V::new(lanes))
     }
 
-    /// Each half shifted up by `S` lanes, zeros shifted in.
+    /// Each group shifted up by `by` lanes, zeros shifted in.
     #[inline]
-    fn shifted_up<const S: u16>(sums: u16x16) -> u16x16 {
-        shuffle(sums, |lane| (lane % HALF >= S).then(|| lane - S))
+    fn shifted_up<V: PrefixLanes<N>, const N: usize>(sums: V, by: usize) -> V {
+        shuffle(sums, |lane| (lane % GROUP >= by).then(|| lane - by))
     }
 
-    let (rows, rest) = entries.as_chunks_mut::<16>();
+    let (rows, rest) = entries.as_chunks_mut::<N>();
     // The position of the row's first entry, in every lane.
-    let mut position = u16x16::ZERO;
+    let mut position = V::ZERO;
     for row in rows {
-        let counts = u16x16::new(*row);
-        let mut sums = counts + shifted_up::<1>(counts);
-        sums += shifted_up::<2>(sums);
-        sums += shifted_up::<4>(sums);
-        sums += shuffle(sums, |lane| (lane >= HALF).then_some(HALF - 1));
+        let counts = V::new(*row);
+        let mut sums = counts + shifted_up(counts, 1);
+        sums += shifted_up(sums, 2);
+        sums += shifted_up(sums, 4);
+        // Each span of `2 * done` lanes adds its first half's last sum to
+        // its second half.
+        let mut done = GROUP;
+        while done < N {
+            let span = 2 * done;
+            sums += shuffle(sums, |lane| {
+                (lane % span >= done).then(|| lane / span * span + done - 1)
+            });
+            done = span;
+        }
         *row = (position + sums - counts).to_array();
-        position += shuffle(sums, |_| Some(2 * HALF - 1));
+        position += shuffle(sums, |_| Some(N - 1));
     }
     let mut position = position.to_array()[0];
     for entry in rest {
         position = position.wrapping_add(std::mem::replace(entry, position));
     }
+}
+
+/// Vectors of `N` sort positions, for `counts_to_positions`.
+pub trait PrefixLanes<const N: usize>:
+    Copy + Add<Output = Self> + Sub<Output = Self> + AddAssign
+{
+    const ZERO: Self;
+    fn new(lanes: [SortPosition; N]) -> Self;
+    fn to_array(self) -> [SortPosition; N];
+    /// Each lane from the lane `indices` names, or zero where that is out
+    /// of range.
+    fn shuffle_zeroing(self, indices: Self) -> Self;
+}
+
+macro_rules! prefix_lanes {
+    ($($vector:ident: $lanes:literal;)*) => {$(
+        impl PrefixLanes<$lanes> for wide::$vector {
+            const ZERO: Self = Self::ZERO;
+            #[inline]
+            fn new(lanes: [SortPosition; $lanes]) -> Self {
+                Self::new(lanes)
+            }
+            #[inline]
+            fn to_array(self) -> [SortPosition; $lanes] {
+                self.to_array()
+            }
+            #[inline]
+            fn shuffle_zeroing(self, indices: Self) -> Self {
+                self.shuffle_zeroing(indices)
+            }
+        }
+    )*};
+}
+
+prefix_lanes! {
+    u16x16: 16;
+    u16x32: 32;
 }
 
 /// Sorts a tile as `sort_in_one` does, its rows split into `K` bands with a

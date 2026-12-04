@@ -8,6 +8,7 @@ use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x64, u16x32};
 use super::Arch;
 use super::avx2::Avx2;
 use crate::pivot::TRANSPOSE_BLOCK;
+use crate::tile::SortPosition;
 
 /// x86-64 with AVX-512BW, and so with AVX2.
 #[derive(Clone, Copy, Default)]
@@ -28,6 +29,13 @@ impl Arch for Avx512 {
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         let [low, high] = flags.map(|flags| u64::from(flags.to_bitmask()));
         low | high << 32
+    }
+
+    /// 32 entries at a time, as `vpermt2w` carries sums across all four
+    /// 128-bit lanes in one instruction a step.
+    #[inline]
+    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+        crate::sort::counts_to_positions::<u16x32, 32>(entries);
     }
 
     /// Byte permutes take AVX-512 VBMI, without which AVX2's interleaves do.

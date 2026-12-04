@@ -5,6 +5,7 @@ use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x64, u16x32};
 use super::Arch;
 use super::avx512::{Avx512, permute_indices};
 use crate::pivot::TRANSPOSE_BLOCK;
+use crate::tile::SortPosition;
 
 /// x86-64 with AVX-512 VBMI, and so with AVX-512BW.
 #[derive(Clone, Copy, Default)]
@@ -19,6 +20,11 @@ impl Arch for Avx512Vbmi {
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         Avx512.bitmask(flags)
+    }
+
+    #[inline]
+    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+        Avx512.counts_to_positions(entries);
     }
 
     /// `wide`'s two-vector permutes move the block in two stages, as for
