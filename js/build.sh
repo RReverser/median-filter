@@ -5,7 +5,7 @@
 #
 # Needs nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target,
 # for the threads' rebuilt `std`, and the `wasm-bindgen` CLI at the version
-# in `Cargo.lock`. Run from the repository root.
+# in `Cargo.lock`. Run from the repository root. Arguments go to Cargo.
 set -eu
 
 build() {
@@ -17,7 +17,7 @@ build() {
     "target/$out/wasm32-unknown-unknown/release/median_filter.wasm"
 }
 
-build pkg
+build pkg "$@"
 # `--config` adds to the target's flags in `.cargo/config.toml`.
 build pkg-relaxed \
-  --config 'target.wasm32-unknown-unknown.rustflags=["-C", "target-feature=+relaxed-simd"]'
+  --config 'target.wasm32-unknown-unknown.rustflags=["-C", "target-feature=+relaxed-simd"]' "$@"

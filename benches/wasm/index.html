@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Median filter: JavaScript benchmark</title>
+<script type="module">
+  // Times each of `?series=` (a filter and a build, such as
+  // `medianFilter:relaxed`) on `examples/rincon.png`, as RGBA `ImageData`,
+  // at each radius in `?radii=`, as the median of `?runs=` runs after one
+  // to warm up; see `run.cjs`.
+  try {
+    const params = new URLSearchParams(location.search);
+    const radii = params.get('radii').split(',').map(Number);
+    const runs = Number(params.get('runs'));
+    const bitmap = await createImageBitmap(await (await fetch('/examples/rincon.png')).blob());
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    const image = context.getImageData(0, 0, bitmap.width, bitmap.height);
+
+    const results = {};
+    let threads;
+    for (const series of params.get('series').split(',')) {
+      const [name, build] = series.split(':');
+      const worker = new Worker('worker.js', { type: 'module' });
+      const call = (message) =>
+        new Promise((resolve, reject) => {
+          worker.onmessage = ({ data }) => (data.error === undefined ? resolve(data) : reject(data.error));
+          worker.onerror = reject;
+          worker.postMessage(message);
+        });
+      ({ threads } = await call({ relaxed: build === 'relaxed' }));
+      const times = [];
+      for (const radius of radii) {
+        await call({ name, image, radius });
+        const samples = [];
+        for (let i = 0; i < runs; i++) {
+          const start = performance.now();
+          await call({ name, image, radius });
+          samples.push(performance.now() - start);
+        }
+        samples.sort((a, b) => a - b);
+        times.push(samples[runs >> 1]);
+      }
+      worker.terminate();
+      results[series] = times;
+    }
+    window.results = { threads, results };
+  } catch (error) {
+    window.results = { error: String(error?.stack ?? error) };
+  }
+</script>

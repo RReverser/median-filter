@@ -8,6 +8,7 @@
     "build": "js/build.sh",
     "demo": "serve --config demo/serve.json",
     "site": "demo/site.sh",
+    "bench": "js/build.sh && node benches/wasm/run.cjs target/wasm-bench.json",
     "test": "cargo run --release --example wasm_cases -- target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases --no-relaxed-simd"
   },
   "dependencies": {

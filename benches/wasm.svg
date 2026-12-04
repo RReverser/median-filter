@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 586 404" width="586" height="404" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="12">
+<title>Median filter, JavaScript in Chromium</title>
+<style>.bg{fill:#ffffff}.t1{fill:#191919}.t2{fill:#666666}.grid{stroke:#e5e5e5}.axis{stroke:#999999}.line{fill:none;stroke-width:2;stroke-linejoin:round}.m{stroke-width:1.5}.dash{stroke-dasharray:6 4}.line.c-ours{stroke:#257de0}.m.c-ours{fill:#257de0;stroke:#ffffff}.m.c-ours.dash{fill:#ffffff;stroke:#257de0}.line.c-cpp{stroke:#f47230}.m.c-cpp{fill:#f47230;stroke:#ffffff}.m.c-cpp.dash{fill:#ffffff;stroke:#f47230}.line.c-itk{stroke:#f2a600}.m.c-itk{fill:#f2a600;stroke:#ffffff}.m.c-itk.dash{fill:#ffffff;stroke:#f2a600}@media (prefers-color-scheme:dark){.bg{fill:#191919}.t1{fill:#efefef}.t2{fill:#9c9c9c}.grid{stroke:#333333}.axis{stroke:#666666}.line.c-ours{stroke:#338ced}.m.c-ours{fill:#338ced;stroke:#191919}.m.c-ours.dash{fill:#191919;stroke:#338ced}.line.c-cpp{stroke:#e76624}.m.c-cpp{fill:#e76624;stroke:#191919}.m.c-cpp.dash{fill:#191919;stroke:#e76624}.line.c-itk{stroke:#d28e05}.m.c-itk{fill:#d28e05;stroke:#191919}.m.c-itk.dash{fill:#191919;stroke:#d28e05}}</style>
+<rect class="bg" width="586" height="404" rx="8"/>
+<text class="t1" x="56" y="24" font-size="15" font-weight="600">Median filter, JavaScript in Chromium</text>
+<text class="t2" x="56" y="42">Time per 2240×2240 image, log scale; lower is better</text>
+<line class="line c-ours" x1="56" x2="80" y1="58" y2="58"/>
+<circle class="c-ours m" cx="68.0" cy="58.0" r="5"/>
+<text class="t1" x="86" y="62">median-filter, relaxed SIMD</text>
+<line class="line c-ours dash" x1="283.5" x2="307.5" y1="58" y2="58"/>
+<circle class="c-ours dash m" cx="295.5" cy="58.0" r="5"/>
+<text class="t1" x="313.5" y="62">median-filter, SIMD</text>
+<text class="t1" x="56.0" y="84" font-weight="600">RGBA ImageData</text>
+<line class="grid" x1="56.0" x2="386.0" y1="360.0" y2="360.0"/>
+<text class="t2" x="48.0" y="364.0" text-anchor="end">100 ms</text>
+<line class="grid" x1="56.0" x2="386.0" y1="281.7" y2="281.7"/>
+<text class="t2" x="48.0" y="285.7" text-anchor="end">200 ms</text>
+<line class="grid" x1="56.0" x2="386.0" y1="178.3" y2="178.3"/>
+<text class="t2" x="48.0" y="182.3" text-anchor="end">500 ms</text>
+<line class="grid" x1="56.0" x2="386.0" y1="100.0" y2="100.0"/>
+<text class="t2" x="48.0" y="104.0" text-anchor="end">1 s</text>
+<line class="axis" x1="56.0" x2="386.0" y1="360" y2="360"/>
+<text class="t2" x="66.0" y="378" text-anchor="middle">3</text>
+<text class="t2" x="128.0" y="378" text-anchor="middle">5</text>
+<text class="t2" x="190.0" y="378" text-anchor="middle">10</text>
+<text class="t2" x="252.0" y="378" text-anchor="middle">25</text>
+<text class="t2" x="314.0" y="378" text-anchor="middle">50</text>
+<text class="t2" x="376.0" y="378" text-anchor="middle">100</text>
+<text class="t2" x="221.0" y="396" text-anchor="middle">Radius</text>
+<polyline class="line c-ours" points="66.0,283.6 128.0,290.7 190.0,274.9 252.0,267.4 314.0,217.7 376.0,148.1"/>
+<g><circle class="c-ours m" cx="66.0" cy="283.6" r="5"/><title>median-filter, relaxed SIMD, radius 3: 196.7 ms</title></g>
+<g><circle class="c-ours m" cx="128.0" cy="290.7" r="5"/><title>median-filter, relaxed SIMD, radius 5: 184.7 ms</title></g>
+<g><circle class="c-ours m" cx="190.0" cy="274.9" r="5"/><title>median-filter, relaxed SIMD, radius 10: 212.4 ms</title></g>
+<g><circle class="c-ours m" cx="252.0" cy="267.4" r="5"/><title>median-filter, relaxed SIMD, radius 25: 227.0 ms</title></g>
+<g><circle class="c-ours m" cx="314.0" cy="217.7" r="5"/><title>median-filter, relaxed SIMD, radius 50: 352.7 ms</title></g>
+<g><circle class="c-ours m" cx="376.0" cy="148.1" r="5"/><title>median-filter, relaxed SIMD, radius 100: 653.2 ms</title></g>
+<polyline class="line c-ours dash" points="66.0,266.0 128.0,257.4 190.0,259.6 252.0,250.4 314.0,217.1 376.0,153.1"/>
+<g><circle class="c-ours dash m" cx="66.0" cy="266.0" r="5"/><title>median-filter, SIMD, radius 3: 229.9 ms</title></g>
+<g><circle class="c-ours dash m" cx="128.0" cy="257.4" r="5"/><title>median-filter, SIMD, radius 5: 248.1 ms</title></g>
+<g><circle class="c-ours dash m" cx="190.0" cy="259.6" r="5"/><title>median-filter, SIMD, radius 10: 243.3 ms</title></g>
+<g><circle class="c-ours dash m" cx="252.0" cy="250.4" r="5"/><title>median-filter, SIMD, radius 25: 264.0 ms</title></g>
+<g><circle class="c-ours dash m" cx="314.0" cy="217.1" r="5"/><title>median-filter, SIMD, radius 50: 354.6 ms</title></g>
+<g><circle class="c-ours dash m" cx="376.0" cy="153.1" r="5"/><title>median-filter, SIMD, radius 100: 625.0 ms</title></g>
+<text class="t1" x="386.0" y="148.1">median-filter, relaxed SIMD</text>
+<text class="t2" x="386.0" y="162.1">653 ms at r=100</text>
+<text class="t1" x="386.0" y="176.1">median-filter, SIMD</text>
+<text class="t2" x="386.0" y="190.1">625 ms at r=100</text>
+</svg>
