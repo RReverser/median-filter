@@ -12,7 +12,7 @@
 //! implementation it may run with: the target's, and on x86-64 with BMI2,
 //! that one with a fast `pdep` too, which takes asking the processor.
 
-use wide::{i8x16, i16x8, i16x16, u8x64, u16x32};
+use wide::{i8x16, i8x64, i16x8, i16x16, u8x64, u16x32};
 
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
@@ -230,6 +230,32 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         items.map(|item| item.coord)
     }
 
+    /// Whether count updates take byte ordinals 64 columns at a time, through
+    /// `byte_count_changes`, rather than 32 at a time in half-width vectors.
+    /// AVX-512 compares into mask registers, which only its masked adds take
+    /// without an extra instruction per comparison; elsewhere the plain
+    /// comparisons of the narrower vectors cost less per column.
+    const WIDE_BYTE_COUNTS: bool = false;
+
+    /// For each of 64 columns, how many of `spans`' entering pixels are below
+    /// its value, less how many of their leaving pixels are. `spans` must be
+    /// at most `i8::MAX`, so that the change fits.
+    #[inline]
+    fn byte_count_changes<const K: usize>(
+        self,
+        value: &[i8; 64],
+        spans: [(&[i8; 64], &[i8; 64]); K],
+    ) -> i8x64 {
+        let value = i8x64::new(*value);
+        let lower = |pixels: &[i8; 64]| i8x64::new(*pixels).simd_lt(value);
+        // A true comparison is all ones, or -1.
+        spans
+            .iter()
+            .fold(i8x64::ZERO, |change, (leaving, entering)| {
+                change - lower(entering) + lower(leaving)
+            })
+    }
+
     /// Replaces each count in `entries` with the sum of those before it, 16
     /// entries at a time: wider vectors take a two-source permute of 16-bit
     /// lanes across 128-bit lanes, which AVX2 lacks.
@@ -370,6 +396,33 @@ mod tests {
 
     /// Every architecture's prefix sums agree with summing one entry at a
     /// time, past whole vectors and through counts that wrap.
+    #[test]
+    fn byte_count_changes() {
+        fn check(arch: impl Arch) {
+            #[expect(clippy::cast_possible_truncation, reason = "pseudo-random bytes")]
+            let bytes = |seed: u32| -> [i8; 64] {
+                std::array::from_fn(|i| {
+                    ((i as u32).wrapping_mul(2_654_435_761) ^ seed).rotate_left(13) as i8
+                })
+            };
+            let value = bytes(0);
+            let pixels: [[i8; 64]; 8] =
+                std::array::from_fn(|i| bytes(u32::try_from(i).unwrap() + 1));
+            let spans: [_; 4] = std::array::from_fn(|i| (&pixels[2 * i], &pixels[2 * i + 1]));
+            let changes = arch.byte_count_changes(&value, spans).to_array();
+            for (lane, change) in changes.into_iter().enumerate() {
+                let below = |pixels: &[i8; 64]| i8::from(pixels[lane] < value[lane]);
+                let expected: i8 = spans
+                    .iter()
+                    .map(|(leaving, entering)| below(entering) - below(leaving))
+                    .sum();
+                assert_eq!(change, expected, "lane {lane}");
+            }
+        }
+        check(Portable);
+        check(Native::default());
+    }
+
     #[test]
     fn counts_to_positions() {
         fn check(arch: impl Arch) {

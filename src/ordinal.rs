@@ -39,6 +39,14 @@ pub trait OrdinalType:
     /// The ordinal `stored` holds.
     fn load(stored: Self::Stored) -> Self;
 
+    /// 64 ordinals stored as bytes, where `BYTES`, in one 512-bit vector:
+    /// LLVM's tuning for Intel AVX-512 CPUs vectorizes plain code at 256
+    /// bits, and the halves then take an extra instruction to join.
+    #[inline]
+    fn store_bytes(_values: &[Self; 64]) -> [i8; 64] {
+        unreachable!("only byte ordinals are compared as bytes")
+    }
+
     /// Stored ordinals as bytes, where `BYTES`.
     #[inline]
     fn stored_bytes<const N: usize>(_stored: &[Self::Stored; N]) -> &[i8; N] {
@@ -195,6 +203,11 @@ impl OrdinalType for u8 {
     #[inline]
     fn load(stored: Self::Stored) -> Self {
         stored.cast_unsigned() ^ 0x80
+    }
+
+    #[inline]
+    fn store_bytes(values: &[Self; 64]) -> [i8; 64] {
+        bytemuck::must_cast(wide::u8x64::new(*values) ^ wide::u8x64::splat(0x80))
     }
 
     #[inline]
