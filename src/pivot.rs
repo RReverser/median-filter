@@ -5,7 +5,7 @@ use std::ops::{Add, Sub};
 
 use bytemuck::Zeroable;
 use itertools::izip;
-use wide::{i8x32, i16x32, u16x8, u16x16, u16x32};
+use wide::{i8x32, i16x32, u16x32};
 
 use crate::arch::{Arch, Native};
 use crate::bits::count_ones;
@@ -52,10 +52,11 @@ pub struct PivotMut<'a, O> {
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 pub struct FilterScratch<O: OrdinalType> {
-    /// Pivot value of each output column.
-    pub pivot_values: [O; MedianFilter::MAX_OUTPUT_TILE_COLS],
-    /// Pivot count of each output column.
-    pub pivot_counts: [u16; MedianFilter::MAX_OUTPUT_TILE_COLS],
+    /// Pivot value of each output column, and of the columns that pad them
+    /// (see `Pivots::new`).
+    pub pivot_values: [O; MAX_PADDED_COLS],
+    /// Pivot count of each output column, and of the padding.
+    pub pivot_counts: [u16; MAX_PADDED_COLS],
     /// Source pixel of each column's solution for the row a tile forwards
     /// to the next one, which starts its first row from them.
     pub forwarded: [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS],
@@ -93,24 +94,86 @@ const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 /// where the two are equal.
 pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
 
+/// Most columns that pad a tile's output columns for count updates.
+pub const MAX_COLUMN_PADDING: usize = 64;
+
+/// Most output columns with their padding.
+const MAX_PADDED_COLS: usize =
+    MedianFilter::MAX_OUTPUT_TILE_COLS.next_multiple_of(MAX_COLUMN_PADDING);
+
 /// Pivots of a tile's output columns, with values and counts kept apart so
 /// that updating the counts vectorises.
 pub struct Pivots<'a, O> {
-    pub values: &'a mut [O],
-    pub counts: &'a mut [u16],
+    /// Values of the output columns and the padding after them.
+    values: &'a mut [O],
+    /// Counts of the output columns and the padding after them.
+    counts: &'a mut [u16],
+    /// Output columns, before the padding.
+    columns: usize,
+}
+
+impl<'a, O: OrdinalType> Pivots<'a, O> {
+    /// Pivots of `columns` output columns, padded to whole vectors of count
+    /// updates (see `count_columns`), in the scratch buffers.
+    ///
+    /// Count updates then read whole vectors of every span, past the end of
+    /// its row into the next row or, after the last row, into the ordinal
+    /// image's spare ordinals; and they leave nonsense in the padding's
+    /// counts, which nothing reads. So neither needs clearing.
+    pub fn new(
+        values: &'a mut [O; MAX_PADDED_COLS],
+        counts: &'a mut [u16; MAX_PADDED_COLS],
+        columns: usize,
+    ) -> Self {
+        let padded = columns.next_multiple_of(count_columns::<O>());
+        Self {
+            values: &mut values[..padded],
+            counts: &mut counts[..padded],
+            columns,
+        }
+    }
+}
+
+/// Columns that count updates take at once for ordinals `O`, and so pad
+/// the output columns to a multiple of: 64 for byte ordinals where the
+/// target compares them so (see `Arch::WIDE_BYTE_COUNTS`), and 32 for all
+/// others.
+const fn count_columns<O: OrdinalType>() -> usize {
+    if O::BYTES && Native::WIDE_BYTE_COUNTS {
+        64
+    } else {
+        COUNT_LANES
+    }
 }
 
 impl<O: OrdinalType> Pivots<'_, O> {
+    /// The output columns' values and counts, without the padding.
+    #[inline]
+    fn columns(&mut self) -> (&mut [O], &mut [u16]) {
+        debug_assert!(self.columns <= self.values.len() && self.columns <= self.counts.len());
+        // SAFETY: `new` pads both past `columns`. Unchecked, as the checks
+        // otherwise stay in the loops over first rows' columns.
+        unsafe {
+            (
+                self.values.get_unchecked_mut(..self.columns),
+                self.counts.get_unchecked_mut(..self.columns),
+            )
+        }
+    }
+
     /// Sets every column's pivot.
     pub fn store(&mut self, pivots: impl Iterator<Item = Pivot<O>>) {
-        let stored = izip!(&mut *self.values, &mut *self.counts, pivots)
+        let (values, counts) = self.columns();
+        let columns = values.len();
+        let stored = izip!(values, counts, pivots)
             .map(|(value, count, pivot)| (*value, *count) = (pivot.value, pivot.count))
             .count();
-        debug_assert_eq!(stored, self.values.len());
+        debug_assert_eq!(stored, columns);
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = PivotMut<'_, O>> {
-        zip(&mut *self.values, &mut *self.counts).map(|(value, count)| PivotMut { value, count })
+        let (values, counts) = self.columns();
+        zip(values, counts).map(|(value, count)| PivotMut { value, count })
     }
 
     /// Updates below-pivot counts while circular windows advance one row.
@@ -127,9 +190,8 @@ impl<O: OrdinalType> Pivots<'_, O> {
         }
     }
 
-    /// `update_counts` with whole vectors of `N` columns updated by `V`:
-    /// byte ordinals 64 columns at a time where the target compares them so
-    /// (see `Arch::WIDE_BYTE_COUNTS`), and all others 32 at a time.
+    /// `update_counts` with whole vectors of `N` columns updated by `V`, `N`
+    /// being `count_columns`.
     #[expect(clippy::inline_always, reason = "only ever called once")]
     #[inline(always)]
     fn update_counts_by<V: VectorUpdate<N>, const N: usize>(
@@ -137,14 +199,15 @@ impl<O: OrdinalType> Pivots<'_, O> {
         ordinal_input: View<O::Stored>,
         kernel: &CircularKernel,
     ) {
+        debug_assert_eq!(N, count_columns::<O>());
         let pivot_len = self.values.len();
 
         // The circle is symmetric, so its row spans double as column spans.
-        // Sliced to the pivots' exact length so that the loops over them
-        // need no checks.
+        // Sliced to the padded pivots' exact length, past the rows' ends
+        // (see `Pivots::new`), so that the loops over them need no checks.
         let mut spans = kernel.row_spans().map(|KernelSpan { offset, extent }| {
-            let leaving = &ordinal_input.row(*extent.start())[offset..][..pivot_len];
-            let entering = &ordinal_input.row(*extent.end() + 1)[offset..][..pivot_len];
+            let leaving = ordinal_input.row_run(*extent.start(), offset, pivot_len);
+            let entering = ordinal_input.row_run(*extent.end() + 1, offset, pivot_len);
             (leaving, entering)
         });
 
@@ -169,11 +232,8 @@ impl<O: OrdinalType> Pivots<'_, O> {
     /// Adds to each column's count the change from `K` spans' leaving and
     /// entering pixels.
     ///
-    /// Whole vectors of `N` columns are updated by `V`, and any whole vector of
-    /// `COUNT_LANES` after them by `add_span_lanes`. Columns after that are
-    /// taken 16 and then 8 at a time in shorter vectors before a scalar loop
-    /// finishes the rest: the scalar loop over up to `COUNT_LANES - 1`
-    /// columns cost as much as all the vectors before it.
+    /// Whole vectors of `N` columns are updated by `V`, which covers them
+    /// all, as they are padded to a multiple of `N` (see `Pivots::new`).
     #[inline]
     fn add_spans<V: VectorUpdate<N>, const N: usize, const K: usize>(
         &mut self,
@@ -221,51 +281,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
             V::update::<O, K>(count, value, spans);
         }
 
-        let start = vectors * N;
-        let start = if N > COUNT_LANES {
-            self.add_short_spans::<u16x32, COUNT_LANES, K>(spans, start)
-        } else {
-            start
-        };
-        let start = self.add_short_spans::<u16x16, 16, K>(spans, start);
-        let start = self.add_short_spans::<u16x8, 8, K>(spans, start);
-        for column in start..len {
-            let value = self.values[column];
-            let change: i16 = spans
-                .iter()
-                .map(|(leaving, entering)| {
-                    let value = value.store();
-                    i16::from(entering[column] < value) - i16::from(leaving[column] < value)
-                })
-                .sum();
-            self.counts[column] = self.counts[column].wrapping_add_signed(change);
-        }
-    }
-
-    /// Like `add_spans` for the `N` columns from `start` in one vector `V`,
-    /// if there are that many; returns the column after those updated.
-    #[expect(clippy::inline_always, reason = "keeps the spans' slices in registers")]
-    #[inline(always)]
-    fn add_short_spans<V: CountVector<N>, const N: usize, const K: usize>(
-        &mut self,
-        spans: [Span<'_, O::Stored>; K],
-        start: usize,
-    ) -> usize {
-        let Some(counts) = self.counts[start..].first_chunk_mut::<N>() else {
-            return start;
-        };
-        let values = self.values[start..].first_chunk().unwrap();
-        // A loop rather than `array::map`, as in `add_spans`.
-        let placeholder = [O::Stored::default(); N];
-        let mut chunks = [(&placeholder, &placeholder); K];
-        for (slot, (leaving, entering)) in zip(&mut chunks, spans) {
-            *slot = (
-                leaving[start..].first_chunk().unwrap(),
-                entering[start..].first_chunk().unwrap(),
-            );
-        }
-        add_span_lanes::<V, O, N, K>(counts, values, chunks);
-        start + N
+        debug_assert_eq!(vectors * N, len, "columns are padded to whole vectors");
     }
 }
 
@@ -346,8 +362,6 @@ macro_rules! count_vector {
 
 count_vector! {
     u16x32, i16x32: 32, bytes i8x32;
-    u16x16, i16x16: 16, bytes i8x16;
-    u16x8, i16x8: 8;
 }
 
 /// How `add_spans` updates each whole vector of `N` columns.

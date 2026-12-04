@@ -8,12 +8,16 @@ use rayon::prelude::*;
 /// Borrows a rectangle of a row-major image, each row of which is a slice.
 #[derive(Clone, Copy)]
 pub struct View<'a, T> {
-    /// The image's pixels from the rectangle's first one to its last: empty
-    /// without rows, and otherwise `(rows - 1) * stride + cols` long, with
-    /// `cols <= stride`. Every row below `rows` therefore lies within it.
+    /// The image's pixels from the rectangle's first one on: empty without
+    /// rows, and otherwise at least `(rows - 1) * stride + reach` long, with
+    /// `cols <= stride` and `cols <= reach`. Every row below `rows`
+    /// therefore lies within it.
     data: &'a [T],
     /// Distance in `data` between the starts of consecutive rows.
     stride: usize,
+    /// How far `row_run` may read from the start of any row: past the row
+    /// into the image's next rows, and past the last row into spare pixels.
+    reach: usize,
     pub rows: usize,
     pub cols: usize,
 }
@@ -25,9 +29,39 @@ impl<'a, T: Copy> View<'a, T> {
         Self {
             data: &data[..rows * cols],
             stride: cols,
+            reach: cols,
             rows,
             cols,
         }
+    }
+
+    /// Views `data` as `rows` rows of `cols` pixels, with what follows them
+    /// spare, for `row_run`.
+    pub const fn with_spare(data: &'a [T], cols: usize, rows: usize) -> Self {
+        let spare = data.len().checked_sub(rows * cols).expect("rows past the data");
+        Self {
+            data,
+            stride: cols,
+            // Without rows, `row_run` reads nothing.
+            reach: if rows == 0 { 0 } else { cols + spare },
+            rows,
+            cols,
+        }
+    }
+
+    /// Returns `len` pixels from column `start` of row `y`, which may run on
+    /// past the row into the image's next ones, and past the last row into
+    /// the spare pixels the view was made with.
+    ///
+    /// Checked against how far a run may reach, a value at hand, rather
+    /// than against the data's length, which is the costlier check, as it
+    /// is called for every span of every row's count update.
+    pub fn row_run(self, y: usize, start: usize, len: usize) -> &'a [T] {
+        assert!(y < self.rows && start <= self.reach && len <= self.reach - start);
+        // SAFETY: `data` holds `reach` pixels from the start of every row
+        // below `rows`.
+        let start = y * self.stride + start;
+        unsafe { self.data.get_unchecked(start..start + len) }
     }
 
     /// Returns row `y` of the rectangle.
@@ -50,14 +84,18 @@ impl<'a, T: Copy> View<'a, T> {
         assert!(cols.start <= cols.end);
         assert!(cols.end <= self.cols);
         let start = rows.start * self.stride + cols.start;
-        let len = if rows.is_empty() {
-            0
+        // Keeps what follows the rows too, for `row_run`; a view without
+        // rows keeps nothing, as it may start past the end.
+        let data = if rows.is_empty() {
+            &[]
         } else {
-            (rows.len() - 1) * self.stride + cols.len()
+            &self.data[start..]
         };
         Self {
-            data: &self.data[start..][..len],
+            data,
             stride: self.stride,
+            // `data` lost `cols.start` pixels from the start of each row.
+            reach: self.reach - cols.start,
             rows: rows.len(),
             cols: cols.len(),
         }

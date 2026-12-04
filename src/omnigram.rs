@@ -7,6 +7,7 @@ use wide::u16x32;
 use crate::arch::Arch;
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::ordinal::OrdinalType;
+use crate::pivot::MAX_COLUMN_PADDING;
 use crate::sort::SeenValues;
 use crate::tile::{MAX_TILE_BLOCKS, MAX_TILE_PIXELS, TileScratch};
 use crate::view::{PaddedView, View};
@@ -195,8 +196,10 @@ impl Omnigram<'_> {
             sort_tables: tables,
         } = scratch;
 
-        // Every pixel gets an ordinal below, so stale contents don't matter.
-        let ordinal_image = &mut ordinal_image[..len];
+        // Every pixel gets an ordinal below, so stale contents don't matter,
+        // nor do those of the spare ordinals after them.
+        let spare_len = len + MAX_COLUMN_PADDING;
+        let ordinal_image = &mut ordinal_image[..spare_len];
 
         // The items fill whole blocks, the last of which is padded with zeros:
         // the padding takes part in window tests, and the tile's corner lies
@@ -217,7 +220,13 @@ impl Omnigram<'_> {
         let border = has_border.then_some(&zero[..]);
         let seen = C::SeenValues::covering(padded_input.split().image.rows().chain(border));
 
-        C::sort_tile::<O>(padded_input, &seen, tables, ordinal_image, tuples);
+        C::sort_tile::<O>(
+            padded_input,
+            &seen,
+            tables,
+            &mut ordinal_image[..len],
+            tuples,
+        );
 
         // Copies the coordinates out for the searches, which read nothing
         // else and so scan half the bytes.
@@ -234,7 +243,7 @@ impl Omnigram<'_> {
                 coords,
                 blocks,
             },
-            image: View::new(ordinal_image, cols),
+            image: View::with_spare(ordinal_image, cols, padded_input.rows),
         }
     }
 }

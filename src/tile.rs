@@ -2,7 +2,7 @@ use bytemuck::Zeroable;
 
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::ordinal::OrdinalType;
-use crate::pivot::FilterScratch;
+use crate::pivot::{FilterScratch, MAX_COLUMN_PADDING};
 
 /// Most rows or columns an input tile can have: its pixels' coordinates are
 /// bytes.
@@ -32,8 +32,10 @@ pub struct BlockScratch<O: OrdinalType, C: OrdinalType> {
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 pub struct TileScratch<O: OrdinalType, C: OrdinalType> {
-    /// The current tile's ordinal image, row by row.
-    pub ordinal_image: [O::Stored; MAX_TILE_PIXELS],
+    /// The current tile's ordinal image, row by row, and spare ordinals
+    /// after it that count updates read past its last row (see
+    /// `Pivots::new`).
+    pub ordinal_image: [O::Stored; MAX_TILE_PIXELS + MAX_COLUMN_PADDING],
     /// The current tile's pixels in ordinal order, each with its source
     /// coordinate.
     pub items: [OmnigramItem; MAX_TILE_PIXELS],

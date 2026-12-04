@@ -298,10 +298,11 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
         // the "count" is the number of input pixels within that output pixel's ROI
         // that are strictly below the corresponding 'pivot' value. These arrays are
         // updated as the ROI's sweep from top to bottom of the tile.
-        let mut pivot = Pivots {
-            values: &mut scratch.pivot_values[..output_width],
-            counts: &mut scratch.pivot_counts[..output_width],
-        };
+        let mut pivot = Pivots::new(
+            &mut scratch.pivot_values,
+            &mut scratch.pivot_counts,
+            output_width,
+        );
         let offsets = &mut scratch.forwarded[..output_width];
         if has_previous_tile {
             self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
