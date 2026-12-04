@@ -2,7 +2,7 @@
 
 use std::arch::x86_64::{__cpuid, _pdep_u64};
 
-use wide::{i8x16, i8x64, i16x8, i16x16, u8x64, u16x32};
+use wide::{i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use super::Arch;
 use crate::geometry::{CircularRegion, TileCoord};
@@ -48,7 +48,7 @@ impl<A: Arch> FastPdep<A> {
 
 impl<A: Arch> Arch for FastPdep<A> {
     const MAX_COORD_DIFF: Option<usize> = A::MAX_COORD_DIFF;
-    const WIDE_BYTE_COUNTS: bool = A::WIDE_BYTE_COUNTS;
+    const MASKED_COUNTS: bool = A::MASKED_COUNTS;
 
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
@@ -89,6 +89,15 @@ impl<A: Arch> Arch for FastPdep<A> {
         spans: [(&[i8; 64], &[i8; 64]); K],
     ) -> i8x64 {
         self.0.byte_count_changes(value, spans)
+    }
+
+    #[inline]
+    fn word_count_changes<const K: usize>(
+        self,
+        value: [i16; 32],
+        spans: [([i16; 32], [i16; 32]); K],
+    ) -> i16x32 {
+        self.0.word_count_changes(value, spans)
     }
 
     #[inline]

@@ -3,11 +3,12 @@
 
 use std::arch::asm;
 use std::arch::x86_64::{
-    __m512i, _mm512_cmplt_epi8_mask, _mm512_maddubs_epi16, _mm512_mask_add_epi8,
-    _mm512_mask_sub_epi8, _mm512_setzero_si512,
+    __m512i, _mm512_cmplt_epi8_mask, _mm512_cmplt_epi16_mask, _mm512_maddubs_epi16,
+    _mm512_mask_add_epi8, _mm512_mask_add_epi16, _mm512_mask_sub_epi8, _mm512_mask_sub_epi16,
+    _mm512_setzero_si512,
 };
 
-use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, u8x64, u16x32};
+use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use super::Arch;
 use super::avx2::Avx2;
@@ -19,7 +20,7 @@ use crate::tile::SortPosition;
 pub struct Avx512;
 
 impl Arch for Avx512 {
-    const WIDE_BYTE_COUNTS: bool = true;
+    const MASKED_COUNTS: bool = true;
 
     /// `pmaddubsw`, as for SSSE3, four times as wide.
     #[inline]
@@ -30,42 +31,43 @@ impl Arch for Avx512 {
         unsafe { _mm512_maddubs_epi16(diff, diff) }.into()
     }
 
-    /// Each comparison's mask adds or takes one from the changes of the
-    /// columns it selects, in one masked instruction. `wide` has no masked
-    /// operations: its comparisons give vectors, which AVX-512 makes from
-    /// mask registers with a `vpmovm2b` each.
-    ///
-    /// Written with intrinsics, a masked add of ones is still a `select`
-    /// between `change + 1` and `change` to LLVM, which rewrites it as
-    /// subtracting the sign-extended mask, back in that same form. Passed
-    /// through an empty `asm!`, the ones could be any vector to LLVM, and the
-    /// adds stay masked.
     #[inline]
     fn byte_count_changes<const K: usize>(
         self,
         value: &[i8; 64],
         spans: [(&[i8; 64], &[i8; 64]); K],
     ) -> i8x64 {
-        let mut one: __m512i = bytemuck::must_cast(i8x64::splat(1));
-        // SAFETY: an empty template, which only passes `one` through.
-        unsafe {
-            asm!("/* {0} */", inout(zmm_reg) one, options(pure, nomem, nostack, preserves_flags));
-        };
         let value: __m512i = bytemuck::must_cast(*value);
         // SAFETY: this module is only compiled where the target enables
-        // AVX-512BW.
-        let lower = |pixels: &[i8; 64]| unsafe {
-            _mm512_cmplt_epi8_mask(bytemuck::must_cast(*pixels), value)
-        };
-        let change = spans.iter().fold(
-            // SAFETY: as above.
-            unsafe { _mm512_setzero_si512() },
-            |change, (leaving, entering)| unsafe {
-                let change = _mm512_mask_add_epi8(change, lower(entering), change, one);
-                _mm512_mask_sub_epi8(change, lower(leaving), change, one)
+        // AVX-512BW, as for every intrinsic below.
+        bytemuck::must_cast(masked_changes(
+            bytemuck::must_cast(i8x64::splat(1)),
+            spans,
+            |pixels: &[i8; 64]| unsafe {
+                _mm512_cmplt_epi8_mask(bytemuck::must_cast(*pixels), value)
             },
-        );
-        bytemuck::must_cast(change)
+            |change, below, one| unsafe { _mm512_mask_add_epi8(change, below, change, one) },
+            |change, below, one| unsafe { _mm512_mask_sub_epi8(change, below, change, one) },
+        ))
+    }
+
+    #[inline]
+    fn word_count_changes<const K: usize>(
+        self,
+        value: [i16; 32],
+        spans: [([i16; 32], [i16; 32]); K],
+    ) -> i16x32 {
+        let value: __m512i = bytemuck::must_cast(value);
+        // SAFETY: as for bytes.
+        bytemuck::must_cast(masked_changes(
+            bytemuck::must_cast(i16x32::splat(1)),
+            spans,
+            |pixels: [i16; 32]| unsafe {
+                _mm512_cmplt_epi16_mask(bytemuck::must_cast(pixels), value)
+            },
+            |change, below, one| unsafe { _mm512_mask_add_epi16(change, below, change, one) },
+            |change, below, one| unsafe { _mm512_mask_sub_epi16(change, below, change, one) },
+        ))
     }
 
     /// AVX-512BW moves a mask out of 16-bit lanes directly.
@@ -138,4 +140,36 @@ pub const fn permute_indices<const LANES: usize>(stage: usize, half: usize) -> [
         lane += 1;
     }
     indices
+}
+
+/// The changes of `Arch::byte_count_changes` and `word_count_changes`, in
+/// lanes of ones' width: each comparison's mask, from `below`, adds or
+/// takes one from the changes of the lanes it selects, in one masked
+/// instruction, `add` or `sub`. `wide` has no masked operations: its
+/// comparisons give vectors, which AVX-512 makes from mask registers with a
+/// `vpmovm2b` or `vpmovm2w` each.
+///
+/// Written with intrinsics, a masked add of ones is still a `select`
+/// between `change + 1` and `change` to LLVM, which rewrites it as
+/// subtracting the sign-extended mask, back in that same form. Passed
+/// through an empty `asm!`, the ones could be any vector to LLVM, and the
+/// adds stay masked.
+#[inline]
+fn masked_changes<P: Copy, M: Copy, const K: usize>(
+    mut ones: __m512i,
+    spans: [(P, P); K],
+    below: impl Fn(P) -> M,
+    add: impl Fn(__m512i, M, __m512i) -> __m512i,
+    sub: impl Fn(__m512i, M, __m512i) -> __m512i,
+) -> __m512i {
+    // SAFETY: an empty template, which only passes `ones` through.
+    unsafe {
+        asm!("/* {0} */", inout(zmm_reg) ones, options(pure, nomem, nostack, preserves_flags));
+    };
+    // SAFETY: this module is only compiled where the target enables
+    // AVX-512F.
+    let zero = unsafe { _mm512_setzero_si512() };
+    spans.iter().fold(zero, |change, &(leaving, entering)| {
+        sub(add(change, below(entering), ones), below(leaving), ones)
+    })
 }

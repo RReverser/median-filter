@@ -136,10 +136,10 @@ impl<'a, O: OrdinalType> Pivots<'a, O> {
 
 /// Columns that count updates take at once for ordinals `O`, and so pad
 /// the output columns to a multiple of: 64 for byte ordinals where the
-/// target compares them so (see `Arch::WIDE_BYTE_COUNTS`), and 32 for all
+/// target compares them so (see `Arch::MASKED_COUNTS`), and 32 for all
 /// others.
 const fn count_columns<O: OrdinalType>() -> usize {
-    if O::BYTES && Native::WIDE_BYTE_COUNTS {
+    if O::BYTES && Native::MASKED_COUNTS {
         64
     } else {
         COUNT_LANES
@@ -183,8 +183,10 @@ impl<O: OrdinalType> Pivots<'_, O> {
     /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn update_counts(&mut self, ordinal_input: View<O::Stored>, kernel: &CircularKernel) {
-        if O::BYTES && Native::WIDE_BYTE_COUNTS {
+        if O::BYTES && Native::MASKED_COUNTS {
             self.update_counts_by::<ByteLanes, 64>(ordinal_input, kernel);
+        } else if Native::MASKED_COUNTS {
+            self.update_counts_by::<WordLanes, COUNT_LANES>(ordinal_input, kernel);
         } else {
             self.update_counts_by::<u16x32, COUNT_LANES>(ordinal_input, kernel);
         }
@@ -387,6 +389,32 @@ impl<V: CountVector<N>, const N: usize> VectorUpdate<N> for V {
         spans: [SpanLanes<'_, O::Stored, N>; K],
     ) {
         add_span_lanes::<V, O, N, K>(count, value, spans);
+    }
+}
+
+/// 32 columns of 16-bit ordinals, by `Arch::word_count_changes`.
+struct WordLanes;
+
+impl VectorUpdate<COUNT_LANES> for WordLanes {
+    #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
+    #[inline(always)]
+    fn update<O: OrdinalType, const K: usize>(
+        count: &mut [u16; COUNT_LANES],
+        value: &[O; COUNT_LANES],
+        spans: [SpanLanes<'_, O::Stored, COUNT_LANES>; K],
+    ) {
+        // Indexed rather than `map`, as in `add_wide_lanes`.
+        let lanes =
+            |stored: &[O::Stored; COUNT_LANES]| std::array::from_fn(|lane| stored[lane].into());
+        let value = std::array::from_fn(|lane| value[lane].store().into());
+        // A loop rather than `array::map`, as in `add_spans`.
+        let mut words = [([0; COUNT_LANES], [0; COUNT_LANES]); K];
+        for (slot, (leaving, entering)) in zip(&mut words, spans) {
+            *slot = (lanes(leaving), lanes(entering));
+        }
+        let change: u16x32 =
+            bytemuck::must_cast(Native::default().word_count_changes(value, words));
+        *count = (u16x32::new(*count) + change).to_array();
     }
 }
 

@@ -12,7 +12,7 @@
 //! implementation it may run with: the target's, and on x86-64 with BMI2,
 //! that one with a fast `pdep` too, which takes asking the processor.
 
-use wide::{i8x16, i8x64, i16x8, i16x16, u8x64, u16x32};
+use wide::{i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
@@ -172,14 +172,14 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         // AVX-512. Both fit 15 bits: a squared distance of clamped
         // differences is at most `2 * i8::MAX²`, and the threshold is below
         // `i8::MAX²` (see `MAX_RADIUS`).
-        let above = wide::i16x32::splat(region.kernel.threshold as i16 + 1);
+        let above = i16x32::splat(region.kernel.threshold as i16 + 1);
         // Clamping the difference keeps it a valid signed byte for the
         // multiply, and a clamped difference is outside every window (see
         // `MAX_RADIUS`).
         let limit = u8x64::splat(i8::MAX.cast_unsigned());
         let inside = |coords: u8x64| -> u16x32 {
             let diff = (coords.saturating_sub(center) | center.saturating_sub(coords)).min(limit);
-            let distance: wide::i16x32 = bytemuck::must_cast(self.square_pairs(diff));
+            let distance: i16x32 = bytemuck::must_cast(self.square_pairs(diff));
             bytemuck::must_cast(above.simd_gt(distance))
         };
         // Two calls rather than `array::map`, which AArch64 builds leave out
@@ -230,12 +230,12 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         items.map(|item| item.coord)
     }
 
-    /// Whether count updates take byte ordinals 64 columns at a time, through
-    /// `byte_count_changes`, rather than 32 at a time in half-width vectors.
+    /// Whether count updates go through `byte_count_changes`, 64 columns at a
+    /// time rather than 32 in half-width vectors, and `word_count_changes`.
     /// AVX-512 compares into mask registers, which only its masked adds take
     /// without an extra instruction per comparison; elsewhere the plain
     /// comparisons of the narrower vectors cost less per column.
-    const WIDE_BYTE_COUNTS: bool = false;
+    const MASKED_COUNTS: bool = false;
 
     /// For each of 64 columns, how many of `spans`' entering pixels are below
     /// its value, less how many of their leaving pixels are. `spans` must be
@@ -252,6 +252,24 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
         spans
             .iter()
             .fold(i8x64::ZERO, |change, (leaving, entering)| {
+                change - lower(entering) + lower(leaving)
+            })
+    }
+
+    /// For each of 32 columns, how many of `spans`' entering pixels are below
+    /// its value, less how many of their leaving pixels are.
+    #[inline]
+    fn word_count_changes<const K: usize>(
+        self,
+        value: [i16; 32],
+        spans: [([i16; 32], [i16; 32]); K],
+    ) -> i16x32 {
+        let value = i16x32::new(value);
+        let lower = |pixels: [i16; 32]| i16x32::new(pixels).simd_lt(value);
+        // A true comparison is all ones, or -1.
+        spans
+            .iter()
+            .fold(i16x32::ZERO, |change, &(leaving, entering)| {
                 change - lower(entering) + lower(leaving)
             })
     }
@@ -413,6 +431,33 @@ mod tests {
             for (lane, change) in changes.into_iter().enumerate() {
                 let below = |pixels: &[i8; 64]| i8::from(pixels[lane] < value[lane]);
                 let expected: i8 = spans
+                    .iter()
+                    .map(|(leaving, entering)| below(entering) - below(leaving))
+                    .sum();
+                assert_eq!(change, expected, "lane {lane}");
+            }
+        }
+        check(Portable);
+        check(Native::default());
+    }
+
+    #[test]
+    fn word_count_changes() {
+        fn check(arch: impl Arch) {
+            #[expect(clippy::cast_possible_truncation, reason = "pseudo-random words")]
+            let words = |seed: u32| -> [i16; 32] {
+                std::array::from_fn(|i| {
+                    ((i as u32).wrapping_mul(2_654_435_761) ^ seed).rotate_left(13) as i16
+                })
+            };
+            let value = words(0);
+            let pixels: [[i16; 32]; 8] =
+                std::array::from_fn(|i| words(u32::try_from(i).unwrap() + 1));
+            let spans: [_; 4] = std::array::from_fn(|i| (pixels[2 * i], pixels[2 * i + 1]));
+            let changes = arch.word_count_changes(value, spans).to_array();
+            for (lane, change) in changes.into_iter().enumerate() {
+                let below = |pixels: &[i16; 32]| i16::from(pixels[lane] < value[lane]);
+                let expected: i16 = spans
                     .iter()
                     .map(|(leaving, entering)| below(entering) - below(leaving))
                     .sum();

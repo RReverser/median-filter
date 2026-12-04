@@ -1,6 +1,6 @@
 //! x86-64 with AVX-512 VBMI, for permutes of bytes across two vectors.
 
-use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, u8x64, u16x32};
+use wide::{ShuffleExt, i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
 use super::Arch;
 use super::avx512::{Avx512, permute_indices};
@@ -12,7 +12,7 @@ use crate::tile::SortPosition;
 pub struct Avx512Vbmi;
 
 impl Arch for Avx512Vbmi {
-    const WIDE_BYTE_COUNTS: bool = Avx512::WIDE_BYTE_COUNTS;
+    const MASKED_COUNTS: bool = Avx512::MASKED_COUNTS;
 
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
@@ -26,6 +26,15 @@ impl Arch for Avx512Vbmi {
         spans: [(&[i8; 64], &[i8; 64]); K],
     ) -> i8x64 {
         Avx512.byte_count_changes(value, spans)
+    }
+
+    #[inline]
+    fn word_count_changes<const K: usize>(
+        self,
+        value: [i16; 32],
+        spans: [([i16; 32], [i16; 32]); K],
+    ) -> i16x32 {
+        Avx512.word_count_changes(value, spans)
     }
 
     #[inline]
