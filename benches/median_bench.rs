@@ -1,4 +1,6 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+#[cfg(feature = "itk")]
+use image::{ImageBuffer, Luma};
 use median_filter::{ffi, median_filter};
 use mimalloc::MiMalloc;
 use std::hint::black_box;
@@ -14,32 +16,189 @@ fn bench_median(c: &mut Criterion) {
     let img_u8 = &img.to_luma8();
     let img_u16 = &img.into_luma16();
 
-    let radii = [1u32, 2, 4, 8, 16, 25, 50, 100];
+    let radii = [3u32, 5, 10, 25, 50, 100];
+
+    // Each filter runs on all threads and on one: this crate on the Rayon pool
+    // it is called from, and the C++ code and ITK on as many threads as that
+    // pool has.
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let pools = [("", pool(0)), ("_1t", pool(1))];
 
     let mut group = c.benchmark_group("median_filter");
-    group.sample_size(40);
-    for r in &radii {
-        group.bench_with_input(BenchmarkId::new("imageproc", r), r, move |b, &r| {
-            b.iter(move || imageproc::filter::median_filter(img_u8, r, r));
-        });
+    group.sample_size(20);
+    for r in radii {
+        // ITK's rank filter has the same circular window as this crate, so
+        // `check` compares them, once per radius and depth, and only if ITK is
+        // timed there.
+        #[cfg(feature = "itk")]
+        let (check_u8, check_u16) = (std::sync::Once::new(), std::sync::Once::new());
 
-        group.bench_with_input(BenchmarkId::new("cpp_u16", r), r, move |b, &r| {
-            b.iter(move || ffi::percentile_filter_u16(img_u16, r, 0.5));
-        });
-
-        group.bench_with_input(BenchmarkId::new("cpp", r), r, move |b, &r| {
-            b.iter(move || ffi::percentile_filter_u8(img_u8, r, 0.5));
-        });
-
-        group.bench_with_input(BenchmarkId::new("rust_u16", r), r, move |b, &r| {
-            b.iter(move || median_filter(img_u16, r).unwrap());
-        });
-
-        group.bench_with_input(BenchmarkId::new("rust", r), r, move |b, &r| {
-            b.iter(move || median_filter(img_u8, r).unwrap());
-        });
+        for (suffix, pool) in &pools {
+            let mut bench = |name: &str, check: Option<&dyn Fn()>, f: &(dyn Fn() + Sync)| {
+                group.bench_with_input(
+                    BenchmarkId::new(format!("{name}{suffix}"), r),
+                    &r,
+                    |b, _| {
+                        if let Some(check) = check {
+                            check();
+                        }
+                        b.iter(|| pool.install(f));
+                    },
+                );
+            };
+            bench("cpp", None, &|| {
+                drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5)))
+            });
+            bench("cpp_u16", None, &|| {
+                drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5)))
+            });
+            bench("rust", None, &|| {
+                drop(black_box(median_filter(img_u8, r).unwrap()))
+            });
+            bench("rust_u16", None, &|| {
+                drop(black_box(median_filter(img_u16, r).unwrap()))
+            });
+            #[cfg(feature = "itk")]
+            bench(
+                "itk",
+                Some(&|| {
+                    check_u8.call_once(|| check(img_u8, &median_filter(img_u8, r).unwrap(), r))
+                }),
+                &|| drop(black_box(itk_median(img_u8, r))),
+            );
+            #[cfg(feature = "itk")]
+            bench(
+                "itk_u16",
+                Some(&|| {
+                    check_u16.call_once(|| check(img_u16, &median_filter(img_u16, r).unwrap(), r))
+                }),
+                &|| drop(black_box(itk_median(img_u16, r))),
+            );
+        }
     }
     group.finish();
+}
+
+/// The pixels of a `width` by `height` image at least `margin` from its edges.
+#[cfg(feature = "itk")]
+fn interior<T: Copy>(image: &[T], width: u32, height: u32, margin: u32) -> Vec<T> {
+    let (width, height, margin) = (width as usize, height as usize, margin as usize);
+    let rows = image.chunks(width).skip(margin).take(height - 2 * margin);
+    rows.flat_map(|row| &row[margin..width - margin])
+        .copied()
+        .collect()
+}
+
+#[cfg(feature = "itk")]
+unsafe extern "C" {
+    fn itk_median_u8(
+        src: *const u8,
+        dst: *mut u8,
+        width: u32,
+        height: u32,
+        radius: u32,
+        threshold: u32,
+        threads: u32,
+    );
+    fn itk_median_u16(
+        src: *const u16,
+        dst: *mut u16,
+        width: u32,
+        height: u32,
+        radius: u32,
+        threshold: u32,
+        threads: u32,
+    );
+}
+
+/// Checks that ITK's rank filter agrees with this crate's output `ours` away
+/// from the edges, where each handles them its own way.
+#[cfg(feature = "itk")]
+fn check<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, ours: &[P], r: u32) {
+    let (width, height) = image.dimensions();
+    assert!(
+        interior(&itk_median(image, r), width, height, r) == interior(ours, width, height, r),
+        "ITK, {} bits, r={r}",
+        size_of::<P>() * 8
+    );
+}
+
+/// Pixels ITK's rank filter takes.
+#[cfg(feature = "itk")]
+trait ItkPixel: image::Primitive {
+    /// The ITK filter of `width` by `height` pixels `src` into `dst`.
+    unsafe fn filter(
+        src: *const Self,
+        dst: *mut Self,
+        width: u32,
+        height: u32,
+        radius: u32,
+        threshold: u32,
+        threads: u32,
+    );
+}
+
+#[cfg(feature = "itk")]
+impl ItkPixel for u8 {
+    unsafe fn filter(
+        src: *const u8,
+        dst: *mut u8,
+        width: u32,
+        height: u32,
+        radius: u32,
+        threshold: u32,
+        threads: u32,
+    ) {
+        unsafe { itk_median_u8(src, dst, width, height, radius, threshold, threads) }
+    }
+}
+
+#[cfg(feature = "itk")]
+impl ItkPixel for u16 {
+    unsafe fn filter(
+        src: *const u16,
+        dst: *mut u16,
+        width: u32,
+        height: u32,
+        radius: u32,
+        threshold: u32,
+        threads: u32,
+    ) {
+        unsafe { itk_median_u16(src, dst, width, height, radius, threshold, threads) }
+    }
+}
+
+/// ITK's rank filter at the median, with this crate's circular window: the
+/// offsets whose squared distance is at most `(radius + 0.5)²`, rounded down.
+#[cfg(feature = "itk")]
+fn itk_median<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, radius: u32) -> Vec<P> {
+    let (width, height) = image.dimensions();
+    let mut out = vec![P::zero(); image.len()];
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a small radius"
+    )]
+    let threshold = (radius as f32 + 0.5).powi(2) as u32;
+    let threads = u32::try_from(rayon::current_num_threads()).unwrap();
+    // SAFETY: both buffers hold `width * height` pixels.
+    unsafe {
+        P::filter(
+            image.as_ptr(),
+            out.as_mut_ptr(),
+            width,
+            height,
+            radius,
+            threshold,
+            threads,
+        );
+    }
+    out
 }
 
 criterion_group!(benches, bench_median);

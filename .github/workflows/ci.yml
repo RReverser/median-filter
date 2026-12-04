@@ -8,7 +8,6 @@ on:
     inputs:
       bench:
         description: Criterion filter for the benchmarks to run
-        # Leaves out imageproc, whose large radii take minutes per radius.
         default: rust|cpp
       rustflags:
         description: Extra Rust flags for the benchmarks, such as target features to turn off

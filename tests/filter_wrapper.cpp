@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 
@@ -12,24 +13,14 @@
 #include "image.h"
 #include "thread_pool.h"
 
-// Installs the library's global ThreadPool exactly once and returns the mutex
-// that serializes calls into the library.
+// The mutex that serializes calls into the library, and its thread pools,
+// one per thread count asked for, which the library holds in a global.
 //
-// This must not live inside the `median_filter<T>` template: a function-local
+// These must not live inside the `median_filter<T>` template: a function-local
 // static there exists once per instantiation, so the u8 and u16 entry points
-// would each install their own pool. A caller that enqueued its tiles on the
-// first pool would then wait on the second one, return while its tiles were
-// still being processed, and free the buffers under them.
-static std::mutex& EnsureThreadPool() {
-  using namespace fast_isotropic_median_filter;
-  static std::mutex mutex;
-  static const bool installed = [] {
-    SetThreadPool(new ThreadPool(ThreadPool::DefaultNumThreads()));
-    return true;
-  }();
-  (void)installed;
-  return mutex;
-}
+// would each have their own, and could run at once on the same global.
+static std::mutex mutex;
+static std::map<uint32_t, std::unique_ptr<fast_isotropic_median_filter::ThreadPool>> pools;
 
 // Apply the C++ median filter implementation.
 // src: pointer to source pixels (row-major), src_step: stride (pixels) per row
@@ -37,10 +28,11 @@ static std::mutex& EnsureThreadPool() {
 // W, H: width and height of the (unpadded) image
 // radius: radius of the circular window
 // percentile: which of each window's values to select, from 0 to 1
+// threads: how many threads to run the filter on
 template <typename T>
 void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
                    uint32_t src_step, uint32_t dst_step, uint32_t radius,
-                   float percentile) {
+                   float percentile, uint32_t threads) {
   using namespace fast_isotropic_median_filter;
 
   const int w = static_cast<int>(W);
@@ -74,8 +66,11 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
 
   // The C++ library keeps its thread pool in a single global and waits on the
   // whole pool rather than on the caller's own tasks, so it is not safe to
-  // call concurrently. Serialize all calls; the pool still uses every core.
-  std::lock_guard<std::mutex> lock(EnsureThreadPool());
+  // call concurrently. Serialize all calls; the pool still uses its threads.
+  std::lock_guard<std::mutex> lock(mutex);
+  std::unique_ptr<ThreadPool>& pool = pools[threads];
+  if (!pool) pool = std::make_unique<ThreadPool>(static_cast<int>(threads));
+  SetThreadPool(pool.get());
 
   // Run the filter at the requested percentile.
   FastIsotropicMedianFilterOptions options;
@@ -96,15 +91,17 @@ void median_filter(const T* src, T* dst, uint32_t W, uint32_t H,
 extern "C" {
 void median_filter_cpp_u8(const uint8_t* src, uint8_t* dst, uint32_t W,
                           uint32_t H, uint32_t src_step, uint32_t dst_step,
-                          uint32_t radius, float percentile) {
+                          uint32_t radius, float percentile,
+                          uint32_t threads) {
   median_filter<uint8_t>(src, dst, W, H, src_step, dst_step, radius,
-                          percentile);
+                          percentile, threads);
 }
 
 void median_filter_cpp_u16(const uint16_t* src, uint16_t* dst, uint32_t W,
                            uint32_t H, uint32_t src_step, uint32_t dst_step,
-                           uint32_t radius, float percentile) {
+                           uint32_t radius, float percentile,
+                           uint32_t threads) {
   median_filter<uint16_t>(src, dst, W, H, src_step, dst_step, radius,
-                          percentile);
+                          percentile, threads);
 }
 }  // extern "C"

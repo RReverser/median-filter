@@ -1,4 +1,15 @@
 fn main() {
+    #[cfg(feature = "itk")]
+    {
+        let dst = cmake::Config::new("benches/itk").build();
+        let lib_dir = dst.join("lib");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=dylib=itk_median");
+        // Found at run time where it was built.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+        println!("cargo:rerun-if-changed=benches/itk");
+    }
+
     #[cfg(feature = "test")]
     {
         // Checkouts that don't populate submodules (e.g. `git worktree add`) lack the C++ sources.

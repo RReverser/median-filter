@@ -11,6 +11,7 @@ unsafe extern "C" {
         dst_step: u32,
         radius: u32,
         percentile: f32,
+        threads: u32,
     );
 
     fn median_filter_cpp_u16(
@@ -22,7 +23,14 @@ unsafe extern "C" {
         dst_step: u32,
         radius: u32,
         percentile: f32,
+        threads: u32,
     );
+}
+
+/// The thread count of the Rayon pool the caller runs on, for the C++ filter
+/// to match, as in a pool built for a single-threaded comparison.
+fn threads() -> u32 {
+    u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX)
 }
 
 #[must_use]
@@ -38,6 +46,7 @@ pub fn percentile_filter_u8(img: &GrayImage, radius: u32, percentile: f32) -> Gr
             out.width(),
             radius,
             percentile,
+            threads(),
         );
     }
     out
@@ -60,6 +69,7 @@ pub fn percentile_filter_u16(
             out.width(),
             radius,
             percentile,
+            threads(),
         );
     }
     out
