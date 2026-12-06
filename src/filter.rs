@@ -14,6 +14,7 @@ use crate::kernel::CircularKernel;
 use crate::omnigram::Omnigram;
 use crate::ordinal::OrdinalType;
 use crate::ordinal_filter::OrdinalFilter;
+use crate::pivot::COUNT_LANES;
 use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_TILE_PIXELS, MAX_TILE_SIDE};
 use crate::view::{PaddedView, View, ViewMut};
 
@@ -52,7 +53,11 @@ impl MedianFilter {
     /// terms. Fitting them to counts of the work gave `x ≈ 7.2·r^(2/3)` for
     /// byte pixels and `8.8·r^(2/3)` for 16-bit pixels, and the cost is flat
     /// around the minimum, so one value serves both: timed against 6, 7 and 9
-    /// on both pixel types, 8 was as good as any.
+    /// on both pixel types, 8 was as good as any. Weighting the work by the
+    /// instructions or cycles each unit of it takes in the compiled loops
+    /// instead put the optimum at 8 for AVX-512, but nearer 6 for AVX2,
+    /// which timings refuted: those weights leave out that the sort's table
+    /// increments wait on each other through memory.
     const TILE_SIDE_SCALE: usize = 8;
 
     /// Most columns an output tile can have: those a radius of one leaves.
@@ -86,7 +91,15 @@ impl MedianFilter {
         // sets it, but not below what a tile's fixed cost needs, nor above
         // what the input tile's ordinals and coordinates can number.
         let balanced = Self::TILE_SIDE_SCALE as f64 * (self.kernel.radius as f64).powf(2.0 / 3.0);
-        let side = max(balanced.round() as usize, C::MIN_TILE_SIDE);
+        // Count updates pad a tile's columns to whole vectors of counts, so
+        // with 16-bit ordinals, whose updates are a large share of the work,
+        // the side is the nearest whole number of them, which pads none.
+        let side = if O::BYTES {
+            balanced.round() as usize
+        } else {
+            (balanced / COUNT_LANES as f64).round() as usize * COUNT_LANES
+        };
+        let side = max(side, C::MIN_TILE_SIDE);
         let side = min(side, O::MAX_INPUT_SIDE - self.kernel.diameter());
         // Some window tests handle coordinate differences only up to
         // `Arch::MAX_COORD_DIFF`. Window centers lie a radius into the input

@@ -294,7 +294,7 @@ type Span<'a, S> = (&'a [S], &'a [S]);
 type SpanLanes<'a, S, const N: usize> = (&'a [S; N], &'a [S; N]);
 
 /// Columns updated together by `add_span_lanes`.
-const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
+pub const COUNT_LANES: usize = size_of::<u16x32>() / size_of::<u16>();
 
 /// Vectors of `N` counts, for `add_span_lanes`.
 trait CountVector<const N: usize>: Copy + Add<Output = Self> + Sub<Output = Self> {
