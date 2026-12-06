@@ -1,8 +1,8 @@
 # median-filter
 
-A fast circular-window median filter for 8- and 16-bit grayscale images, in
-Rust, with SIMD on x86-64, AArch64 and WebAssembly and threads everywhere,
-the web included.
+A fast median filter with a circular window, for 8- and 16-bit images. It's
+written in Rust, uses SIMD on x86-64, AArch64 and WebAssembly, and runs on
+all cores, in the browser too.
 
 A median filter replaces each pixel with the median of the pixels around it.
 That smooths an image but keeps edges sharp, removes specks of noise, and
@@ -29,15 +29,17 @@ answering my questions about the paper and implementation details.
 ```rust
 use median_filter::median_filter;
 
-let image = image::open("photo.png")?.to_luma8(); // or `to_luma16`
+let image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
 let filtered = median_filter(&image, 25)?;
 filtered.save("filtered.png")?;
 ```
 
 `median_filter` takes an [`image`](https://crates.io/crates/image)
-`ImageBuffer` of `Luma<u8>` or `Luma<u16>` pixels and a radius up to
-`MAX_RADIUS` (124), treats the image as surrounded by zeros, and returns an
-image of the same size. It runs on Rayon's thread pool.
+`ImageBuffer` of pixels of 8- or 16-bit channels, such as `Luma<u8>` or
+`Rgba<u16>`, and a radius up to `MAX_RADIUS` (124), treats the image as
+surrounded by zeros, and returns an image of the same size. It filters each
+channel on its own, a tile at a time, without splitting the image into
+channels, and keeps alpha unchanged. It runs on Rayon's thread pool.
 
 `percentile_filter` also takes a percentile and picks that value of each
 window instead of the median: 0.0 for the smallest, 1.0 for the largest.

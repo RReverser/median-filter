@@ -325,6 +325,12 @@ impl<'a, T> ViewMut<'a, T> {
             })
     }
 
+    /// Borrows the view again, for as long as `self` is borrowed.
+    pub fn by_ref(&mut self) -> ViewMut<'_, T> {
+        // SAFETY: the whole view, which `self` can't reach meanwhile.
+        unsafe { self.sub_unchecked(0..self.rows, 0..self.cols) }
+    }
+
     /// Splits the view into bands of `rows` rows from top to bottom, the
     /// last possibly shorter.
     pub fn bands(self, rows: usize) -> impl Iterator<Item = Self> {

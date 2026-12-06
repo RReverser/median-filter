@@ -85,6 +85,22 @@ laid out:
   rows and each band into blocks of tiles, both in parallel with Rayon, each
   thread with scratch memory reused from block to block, where the
   reference allocates its buffers for every block and tile.
+- **Channels a tile at a time.** Each channel of an image of several is
+  filtered on its own, but the channels of a tile are handled together:
+  one pass over the tile's interleaved input pixels splits all of them into
+  tile-sized planes, each plane is solved, with each channel's forwarded
+  row kept apart, and one pass writes all of them back into the output
+  pixels, with alpha taken from the input in the same pass. So the input
+  and output are each read or written once per tile, not once per channel.
+  The planes keep the rows a tile shares with the one above, rather than
+  splitting them again. Reading a channel in place from the interleaved
+  pixels instead, in the sort, was slower at small radii, and writing the
+  solutions in place slower still: the copies cost less than reading and
+  writing the image a channel at a time. The copies are separate functions, so that LLVM
+  knows the pixels apart from the planes and vectorizes them; 4-channel
+  bytes are handled as words, which vectorize without shuffles. The
+  image's channels are never split out whole, and a grayscale image is
+  read in place.
 
 ## Code layout
 
@@ -104,8 +120,10 @@ git submodule update --init
 
 `cargo test --release` builds the reference and checks that both give the
 same output, with property tests on random 8- and 16-bit images at radii up
-to 100 and with regression cases. The reference's NEON code needs clang rather
-than GCC on AArch64:
+to 100, plus regression cases. `tests/channels.rs` checks that multi-channel
+images, both `image`'s pixel types and a custom one with any number of
+channels, filter as if each channel were filtered alone, and keep their
+alpha. On AArch64, the reference's NEON code needs clang rather than GCC:
 
 ```bash
 CC=clang CXX=clang++ cargo test --release

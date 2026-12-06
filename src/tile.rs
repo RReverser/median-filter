@@ -1,5 +1,7 @@
 use bytemuck::Zeroable;
 
+use crate::filter::MedianFilter;
+use crate::geometry::PixelOffset;
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::ordinal::OrdinalType;
 use crate::pivot::{FilterScratch, MAX_COLUMN_PADDING};
@@ -26,6 +28,22 @@ pub struct BlockScratch<O: OrdinalType, C: OrdinalType> {
     pub tile: TileScratch<O, C>,
     /// Buffers for solving the ordinal tile.
     pub filter: FilterScratch<O>,
+}
+
+/// Channels of an image of several that its tiles split into planes and
+/// solve together: all those of `image`'s pixel types.
+pub const CHANNEL_GROUP: usize = 4;
+
+/// Buffers for a tile of an image of several channels, for each of a group
+/// of them: its plane of the input tile, split out of the interleaved
+/// pixels, its plane of the output tile, to write back into them, and the
+/// row it forwards from tile to tile.
+#[derive(Zeroable)]
+#[zeroable(bound = "")]
+pub struct ChannelScratch<C: OrdinalType> {
+    pub input: [[C; MAX_TILE_PIXELS]; CHANNEL_GROUP],
+    pub output: [[C; MAX_TILE_PIXELS]; CHANNEL_GROUP],
+    pub forwarded: [[PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]; CHANNEL_GROUP],
 }
 
 /// Buffers for `Omnigram::transform`.
