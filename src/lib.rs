@@ -21,9 +21,9 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
-//! let filtered = median_filter::median_filter(&image, 25)?;
-//! filtered.save("filtered.png")?;
+//! let mut image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
+//! median_filter::median_filter(&mut image, 25)?;
+//! image.save("filtered.png")?;
 //! # Ok(())
 //! # }
 //! ```
@@ -66,7 +66,7 @@ pub mod wasm;
 use image::{ImageBuffer, Pixel};
 use std::error::Error;
 use std::fmt::{self, Debug};
-use std::ops::Deref;
+use std::ops::DerefMut;
 
 use filter::MedianFilter;
 use ordinal::OrdinalType;
@@ -124,7 +124,8 @@ impl fmt::Display for FilterError {
 
 impl Error for FilterError {}
 
-/// Applies a circular-window median filter with zero padding at image edges.
+/// Applies a circular-window median filter with zero padding at image edges,
+/// in place.
 ///
 /// The same as [`percentile_filter`] at the 0.5 percentile.
 ///
@@ -133,43 +134,44 @@ impl Error for FilterError {}
 /// Returns [`FilterError::RadiusTooLarge`] if `radius` is above
 /// [`MAX_RADIUS`].
 pub fn median_filter<P, Container>(
-    img: &ImageBuffer<P, Container>,
+    img: &mut ImageBuffer<P, Container>,
     radius: u32,
-) -> Result<ImageBuffer<P, Vec<P::Subpixel>>, FilterError>
+) -> Result<(), FilterError>
 where
     P: Pixel<Subpixel: OrdinalType>,
-    Container: Deref<Target = [P::Subpixel]>,
+    Container: DerefMut<Target = [P::Subpixel]>,
 {
     percentile_filter(img, radius, 0.5)
 }
 
-/// Replaces each pixel with the value at `percentile` among those in the
-/// circle of `radius` around it, with zero padding at image edges: 0.0 for
-/// the smallest, 0.5 for the median and 1.0 for the largest.
+/// Replaces each pixel, in place, with the value at `percentile` in the
+/// circle of `radius` around it.
+///
+/// The `percentile` is 0.0 for the smallest, 0.5 for the median and 1.0 for
+/// the largest, with zero padding at image edges.
 ///
 /// Takes pixels of any number of 8- or 16-bit channels, and filters each
 /// channel on its own, but for alpha: a pixel type with
 /// [`HAS_ALPHA`](Pixel::HAS_ALPHA), whose alpha is its last channel, as in
-/// [`image`]'s own, keeps it unchanged. A `radius` of zero returns an
-/// unchanged copy of the input image.
+/// [`image`]'s own, keeps it unchanged. A `radius` of zero leaves the image
+/// unchanged.
+///
+/// Filters the image as it was: each pixel's window holds the original
+/// pixels, never filtered ones. Clone the image first to keep it.
 ///
 /// # Errors
 ///
 /// Returns [`FilterError::RadiusTooLarge`] if `radius` is above
 /// [`MAX_RADIUS`], and [`FilterError::InvalidPercentile`] if `percentile` is
 /// outside `0.0..=1.0` or NaN.
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "an `ImageBuffer`'s container holds all its samples"
-)]
 pub fn percentile_filter<P, Container>(
-    img: &ImageBuffer<P, Container>,
+    img: &mut ImageBuffer<P, Container>,
     radius: u32,
     percentile: f32,
-) -> Result<ImageBuffer<P, Vec<P::Subpixel>>, FilterError>
+) -> Result<(), FilterError>
 where
     P: Pixel<Subpixel: OrdinalType>,
-    Container: Deref<Target = [P::Subpixel]>,
+    Container: DerefMut<Target = [P::Subpixel]>,
 {
     if radius > MAX_RADIUS {
         return Err(FilterError::RadiusTooLarge);
@@ -177,16 +179,8 @@ where
     if !(0.0..=1.0).contains(&percentile) {
         return Err(FilterError::InvalidPercentile);
     }
-    if radius == 0 {
-        let (width, height) = img.dimensions();
-        let len = img
-            .sample_layout()
-            .min_length()
-            .expect("an image in memory");
-        return Ok(
-            ImageBuffer::from_raw(width, height, (**img)[..len].to_vec()).expect("same size"),
-        );
+    if radius > 0 {
+        MedianFilter::new(radius as usize, percentile).apply(img);
     }
-
-    Ok(MedianFilter::new(radius as usize, percentile).apply(img))
+    Ok(())
 }

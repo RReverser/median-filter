@@ -42,10 +42,15 @@ laid out:
   own table, overlaps those waits.
 - **16-bit ordinals for 16-bit pixels at every radius.** The reference
   quantizes them to 8 bits up to radius 32.
-- **No padded copy of the image.** The image is read in place, with the
-  zeros around it described rather than stored, and every tile writes
-  straight into its part of the output, so neither the input nor unaligned
-  blocks are copied.
+- **No padded copy of the image.** The image is read where it is, and the
+  zeros around it are described rather than stored.
+- **Filtered in place.** The image is overwritten, without allocating an
+  output image. A tile reads original pixels up to a radius beyond its
+  output, so its results wait in a ring of a few rows of tiles, per filtered
+  channel, until every tile that reads the pixels they replace is done. Then
+  they're copied over those pixels. Alpha is never written. The ring holds
+  `ceil(r / (side − 1)) + 2` rows of tiles, about `r + 2·side` rows of the
+  image, instead of a whole image.
 - **Count updates in whole vectors.** Only the counts are padded to a
   multiple of the vector width. The pixels past each row are the next row's,
   or spare ones after the last row, so tiles of any width are updated without
@@ -83,26 +88,34 @@ laid out:
   LLVM compiles it poorly: `pmaddubsw` and relaxed SIMD's dot product for
   squaring coordinates, NEON's block bitmasks, NEON's and WebAssembly's byte
   popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
-- **Threads over bands and blocks.** The output is split into bands of
-  rows and each band into blocks of tiles, both in parallel with Rayon, each
-  thread with scratch memory reused from block to block, where the
-  reference allocates its buffers for every block and tile.
-- **Channels a tile at a time.** Each channel of an image of several is
-  filtered on its own, but the channels of a tile are handled together:
-  one pass over the tile's interleaved input pixels splits all of them into
-  tile-sized planes, each plane is solved, with each channel's forwarded
-  row kept apart, and one pass writes all of them back into the output
-  pixels, with alpha taken from the input in the same pass. So the input
-  and output are each read or written once per tile, not once per channel.
-  The planes keep the rows a tile shares with the one above, rather than
-  splitting them again. Reading a channel in place from the interleaved
-  pixels instead, in the sort, was slower at small radii, and writing the
-  solutions in place slower still: the copies cost less than reading and
-  writing the image a channel at a time. The copies are separate functions, so that LLVM
-  knows the pixels apart from the planes and vectorizes them; 4-channel
-  bytes are handled as words, which vectorize without shuffles. The
-  image's channels are never split out whole, and a grayscale image is
-  read in place.
+- **Threads over tiles, without barriers.** Each column of tiles goes down
+  the image one tile at a time, and columns run in parallel on Rayon. A tile
+  waits only for the tile above it, which forwards it a row, and for its
+  slot in the ring. A copy back waits only for the nearby tiles that read the
+  pixels it replaces. Each tile and copy counts its waits, and whichever task
+  ends the last wait starts it, so no thread ever waits for a whole row of
+  tiles. A copy back is too short to be worth its own task, so it runs right
+  away on the same thread; a tile becomes a new task. A thread keeps going
+  down its column while the next tile is ready. Otherwise the column's next
+  tile picks up the buffers that hold its rows, so tiles keep the rows they
+  share with the one above. Scratch memory is pooled and reused between
+  tiles, where the reference allocates buffers for every block and tile.
+  Channels are never split between threads: a tile's channels share one pass
+  over its interleaved pixels, which separate threads would each have to
+  read again, and tiles already give far more parallelism than channels.
+- **Channels a tile at a time.** Each channel is filtered on its own, but a
+  tile handles all its channels together. One pass over the tile's
+  interleaved pixels splits them into tile-sized planes, each plane is
+  solved, with each channel forwarding its own row, and one pass copies them
+  all back over the image, leaving alpha alone. That way the image is read
+  and written once per tile, not once per channel. The planes keep the rows
+  a tile shares with the one above instead of splitting them again. Reading
+  a channel straight from the interleaved pixels during the sort was slower
+  at small radii, and writing results in place was slower still: the copies
+  cost less than going over the image once per channel. The copies are
+  separate functions, so LLVM can tell the pixels and planes apart and
+  vectorize them, and 4-channel bytes are copied as whole words, which
+  vectorize without shuffles. Grayscale images are read in place.
 
 ## Code layout
 

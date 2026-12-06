@@ -38,17 +38,17 @@ pub fn max_radius() -> u32 {
 pub fn median_filter_image_data(image: &ImageData, radius: u32) -> Result<ImageData, JsValue> {
     let (width, height) = (image.width(), image.height());
     let Clamped(rgba) = image.data();
-    let Some(rgba) = RgbaImage::from_raw(width, height, rgba)
+    let Some(mut rgba) = RgbaImage::from_raw(width, height, rgba)
         .filter(|rgba| rgba.len() == 4 * width as usize * height as usize)
     else {
         return Err(
             JsError::new("`ImageData` holds a different number of pixels than its size").into(),
         );
     };
-    let filtered = median_filter(&rgba, radius).map_err(JsError::from)?;
+    median_filter(&mut rgba, radius).map_err(JsError::from)?;
     // Copied out of the module's memory first: `ImageData` keeps the array
     // it is given, and a view into memory that Rust frees on return would
     // be overwritten by the next allocation.
-    let rgba = Uint8ClampedArray::from(filtered.as_raw().as_slice());
+    let rgba = Uint8ClampedArray::from(rgba.as_raw().as_slice());
     ImageData::new_with_js_u8_clamped_array_and_sh(&rgba, width, height)
 }

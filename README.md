@@ -29,17 +29,17 @@ answering my questions about the paper and implementation details.
 ```rust
 use median_filter::median_filter;
 
-let image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
-let filtered = median_filter(&image, 25)?;
-filtered.save("filtered.png")?;
+let mut image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
+median_filter(&mut image, 25)?;
+image.save("filtered.png")?;
 ```
 
-`median_filter` takes an [`image`](https://crates.io/crates/image)
-`ImageBuffer` of pixels of 8- or 16-bit channels, such as `Luma<u8>` or
-`Rgba<u16>`, and a radius up to `MAX_RADIUS` (124), treats the image as
-surrounded by zeros, and returns an image of the same size. It filters each
-channel on its own, a tile at a time, without splitting the image into
-channels, and keeps alpha unchanged. It runs on Rayon's thread pool.
+`median_filter` works on any [`image`](https://crates.io/crates/image)
+`ImageBuffer` with 8- or 16-bit channels, such as `Luma<u8>` or `Rgba<u16>`,
+with a radius of up to `MAX_RADIUS` (124). It overwrites the image, but every
+window still sees the original pixels, so clone the image first if you need
+it. Each channel is filtered separately, alpha is left alone, and pixels
+beyond the edges count as zero. It runs on Rayon's thread pool.
 
 `percentile_filter` also takes a percentile and picks that value of each
 window instead of the median: 0.0 for the smallest, 1.0 for the largest.

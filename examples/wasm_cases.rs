@@ -41,7 +41,11 @@ fn main() {
                 .collect()
         };
         let [red, green, blue, alpha] = &planes;
-        let expected = [red, green, blue].map(|plane| median_filter(plane, radius).unwrap());
+        let expected = [red, green, blue].map(|plane| {
+            let mut plane = plane.clone();
+            median_filter(&mut plane, radius).unwrap();
+            plane
+        });
         let expected = [
             expected[0].clone(),
             expected[1].clone(),

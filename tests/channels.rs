@@ -29,16 +29,16 @@ macro_rules! check {
         for (width, height, radius) in [(1, 1, 3), (37, 23, 4), (300, 211, 9), (64, 700, 40)] {
             let data = samples(channels * width * height + spare, (width * height) as u64);
             let image = ImageBuffer::<P, _>::from_raw(width as u32, height as u32, data).unwrap();
-            let output = median_filter(&image, radius).unwrap();
+            let mut output = image.clone();
+            median_filter(&mut output, radius).unwrap();
             for channel in 0..channels {
                 let plane = ImageBuffer::from_fn(image.width(), image.height(), |x, y| {
                     Luma([image.get_pixel(x, y).channels()[channel]])
                 });
-                let expected = if channel < filtered {
-                    median_filter(&plane, radius).unwrap()
-                } else {
-                    plane
-                };
+                let mut expected = plane;
+                if channel < filtered {
+                    median_filter(&mut expected, radius).unwrap();
+                }
                 for (x, y, pixel) in output.enumerate_pixels() {
                     assert_eq!(
                         pixel.channels()[channel],

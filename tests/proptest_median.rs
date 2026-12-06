@@ -60,7 +60,8 @@ fn regression_aligned_forwarded_pivot_u16() {
         .collect();
     let img = PrintableImg(ImageBuffer::<Luma<u16>, _>::from_vec(width, height, pixels).unwrap());
     let cpp = ffi::percentile_filter_u16(&img.0, 33, 0.5);
-    let rust = median_filter(&img.0, 33).unwrap();
+    let mut rust = img.0.clone();
+    median_filter(&mut rust, 33).unwrap();
     assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -73,7 +74,8 @@ fn regression_forwarded_ties_in_full_tile() {
     let img = image::open("examples/rincon.png").unwrap().to_luma8();
     let img = image::imageops::crop_imm(&img, 700, 700, 160, 160).to_image();
     let cpp = ffi::percentile_filter_u8(&img, 96, 0.5);
-    let rust = median_filter(&img, 96).unwrap();
+    let mut rust = img.clone();
+    median_filter(&mut rust, 96).unwrap();
     assert!(rust == cpp);
 }
 
@@ -87,10 +89,12 @@ fn photo_percentiles() {
     for radius in [3, 20, 60] {
         for percentile in [0.0, 0.1, 0.25, 0.9, 1.0] {
             let cpp = ffi::percentile_filter_u8(&u8_img, radius, percentile);
-            let rust = percentile_filter(&u8_img, radius, percentile).unwrap();
+            let mut rust = u8_img.clone();
+            percentile_filter(&mut rust, radius, percentile).unwrap();
             assert!(rust == cpp, "u8, radius {radius}, percentile {percentile}");
             let cpp = ffi::percentile_filter_u16(&u16_img, radius, percentile);
-            let rust = percentile_filter(&u16_img, radius, percentile).unwrap();
+            let mut rust = u16_img.clone();
+            percentile_filter(&mut rust, radius, percentile).unwrap();
             assert!(rust == cpp, "u16, radius {radius}, percentile {percentile}");
         }
     }
@@ -113,7 +117,8 @@ fn test_u8(
     #[strategy = percentile()] percentile: f32,
 ) {
     let cpp = ffi::percentile_filter_u8(&img.0, radius, percentile);
-    let rust = percentile_filter(&img.0, radius, percentile).unwrap();
+    let mut rust = img.0.clone();
+    percentile_filter(&mut rust, radius, percentile).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -124,16 +129,17 @@ fn test_u16(
     #[strategy = percentile()] percentile: f32,
 ) {
     let cpp = ffi::percentile_filter_u16(&img.0, radius, percentile);
-    let rust = percentile_filter(&img.0, radius, percentile).unwrap();
+    let mut rust = img.0.clone();
+    percentile_filter(&mut rust, radius, percentile).unwrap();
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
 #[test]
 fn rejects_radius_above_maximum() {
     let img = ImageBuffer::<Luma<u8>, _>::new(4, 4);
-    assert!(median_filter(&img, median_filter::MAX_RADIUS).is_ok());
+    assert!(median_filter(&mut img.clone(), median_filter::MAX_RADIUS).is_ok());
     assert_eq!(
-        median_filter(&img, median_filter::MAX_RADIUS + 1).err(),
+        median_filter(&mut img.clone(), median_filter::MAX_RADIUS + 1).err(),
         Some(FilterError::RadiusTooLarge)
     );
 }
@@ -142,11 +148,11 @@ fn rejects_radius_above_maximum() {
 fn rejects_percentile_outside_unit_range() {
     let img = ImageBuffer::<Luma<u8>, _>::new(4, 4);
     for percentile in [0.0, 1.0] {
-        assert!(percentile_filter(&img, 1, percentile).is_ok());
+        assert!(percentile_filter(&mut img.clone(), 1, percentile).is_ok());
     }
     for percentile in [-0.01, 1.01, f32::NAN] {
         assert_eq!(
-            percentile_filter(&img, 1, percentile).err(),
+            percentile_filter(&mut img.clone(), 1, percentile).err(),
             Some(FilterError::InvalidPercentile)
         );
     }

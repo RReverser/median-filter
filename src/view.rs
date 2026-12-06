@@ -3,8 +3,6 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::ptr::NonNull;
 
-use rayon::prelude::*;
-
 /// Borrows a rectangle of a row-major image, each row of which is a slice.
 #[derive(Clone, Copy)]
 pub struct View<'a, T> {
@@ -236,9 +234,6 @@ pub struct PaddedRows<'a, T> {
 }
 
 /// Mutably borrows a rectangle of a row-major image, as `View` does.
-///
-/// Splits into disjoint bands of rows, blocks of columns and single rows,
-/// in parallel where useful, without collecting their slices.
 pub struct ViewMut<'a, T> {
     /// The rectangle's first pixel. Rows start `stride` apart and hold
     /// `cols <= stride` pixels each, all borrowed for `'a`.
@@ -253,95 +248,6 @@ pub struct ViewMut<'a, T> {
 unsafe impl<T: Send> Send for ViewMut<'_, T> {}
 
 impl<'a, T> ViewMut<'a, T> {
-    /// Views all of `data` as rows of `cols` pixels.
-    pub fn new(data: &'a mut [T], cols: usize) -> Self {
-        assert!(cols > 0);
-        let rows = data.len() / cols;
-        Self {
-            first: NonNull::from(data).cast(),
-            stride: cols,
-            rows,
-            cols,
-            data: PhantomData,
-        }
-    }
-
-    /// Narrows the view to the given rows and columns.
-    ///
-    /// # Safety
-    ///
-    /// The ranges must lie within the view's rows and columns, and nothing
-    /// else may access the narrowed part while it is in use.
-    unsafe fn sub_unchecked(&self, rows: Range<usize>, cols: Range<usize>) -> Self {
-        debug_assert!(rows.start <= rows.end);
-        debug_assert!(rows.end <= self.rows);
-        debug_assert!(cols.start <= cols.end);
-        debug_assert!(cols.end <= self.cols);
-        Self {
-            // SAFETY: within the view, as the caller guarantees.
-            first: unsafe { self.first.add(rows.start * self.stride + cols.start) },
-            stride: self.stride,
-            rows: rows.len(),
-            cols: cols.len(),
-            data: PhantomData,
-        }
-    }
-
-    /// Splits the view into bands of `rows` rows from top to bottom, the
-    /// last possibly shorter, to process in parallel.
-    pub fn par_bands(self, rows: usize) -> impl IndexedParallelIterator<Item = Self>
-    where
-        T: Send,
-    {
-        assert!(rows > 0);
-        let (all_rows, all_cols) = (self.rows, self.cols);
-        let whole = Disjoint(self);
-        (0..all_rows.div_ceil(rows))
-            .into_par_iter()
-            .map(move |band| {
-                let top = band * rows;
-                let bottom = min(top + rows, all_rows);
-                // SAFETY: within the view, and each band is taken once.
-                unsafe { whole.sub_unchecked(top..bottom, 0..all_cols) }
-            })
-    }
-
-    /// Splits the view into blocks of `cols` columns from left to right, the
-    /// last possibly narrower, to process in parallel.
-    pub fn par_blocks(self, cols: usize) -> impl IndexedParallelIterator<Item = Self>
-    where
-        T: Send,
-    {
-        assert!(cols > 0);
-        let (all_rows, all_cols) = (self.rows, self.cols);
-        let whole = Disjoint(self);
-        (0..all_cols.div_ceil(cols))
-            .into_par_iter()
-            .map(move |block| {
-                let left = block * cols;
-                let right = min(left + cols, all_cols);
-                // SAFETY: within the view, and each block is taken once.
-                unsafe { whole.sub_unchecked(0..all_rows, left..right) }
-            })
-    }
-
-    /// Borrows the view again, for as long as `self` is borrowed.
-    pub fn by_ref(&mut self) -> ViewMut<'_, T> {
-        // SAFETY: the whole view, which `self` can't reach meanwhile.
-        unsafe { self.sub_unchecked(0..self.rows, 0..self.cols) }
-    }
-
-    /// Splits the view into bands of `rows` rows from top to bottom, the
-    /// last possibly shorter.
-    pub fn bands(self, rows: usize) -> impl Iterator<Item = Self> {
-        assert!(rows > 0);
-        (0..self.rows).step_by(rows).map(move |top| {
-            let bottom = min(top + rows, self.rows);
-            // SAFETY: within the view, and the bands are disjoint.
-            unsafe { self.sub_unchecked(top..bottom, 0..self.cols) }
-        })
-    }
-
     /// Iterates over the rectangle's rows from top to bottom.
     pub fn into_rows(self) -> impl ExactSizeIterator<Item = &'a mut [T]> {
         (0..self.rows).map(move |y| {
@@ -354,21 +260,75 @@ impl<'a, T> ViewMut<'a, T> {
     }
 }
 
-/// A `ViewMut` shared between threads that each take a distinct part of it.
-struct Disjoint<'a, T>(pub ViewMut<'a, T>);
+/// A slice that tasks share, each reaching only parts of it that no other
+/// task reaches meanwhile, as the order of the tasks ensures.
+pub struct Shared<'a, T> {
+    first: NonNull<T>,
+    len: usize,
+    data: PhantomData<&'a mut [T]>,
+}
 
-// SAFETY: the parts are taken only through `sub_unchecked`, whose callers
-// take each part once, so no two threads reach the same pixel.
-unsafe impl<T: Send> Sync for Disjoint<'_, T> {}
+// SAFETY: as a `&mut [T]` split between the tasks, each of which reaches its
+// parts alone.
+unsafe impl<T: Send> Send for Shared<'_, T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for Shared<'_, T> {}
 
-impl<'a, T> Disjoint<'a, T> {
-    /// Takes a part of the view, as `ViewMut::sub_unchecked`.
+impl<'a, T> Shared<'a, T> {
+    pub fn new(data: &'a mut [T]) -> Self {
+        Self {
+            len: data.len(),
+            first: NonNull::from(data).cast(),
+            data: PhantomData,
+        }
+    }
+
+    /// Reads part of the slice.
     ///
     /// # Safety
     ///
-    /// As for `ViewMut::sub_unchecked`.
-    unsafe fn sub_unchecked(&self, rows: Range<usize>, cols: Range<usize>) -> ViewMut<'a, T> {
-        // SAFETY: as the caller guarantees.
-        unsafe { self.0.sub_unchecked(rows, cols) }
+    /// No task may write `range` while the result is in use.
+    pub unsafe fn get(&self, range: Range<usize>) -> &'a [T] {
+        assert!(range.start <= range.end);
+        assert!(range.end <= self.len);
+        // SAFETY: within the slice, and unwritten, as the caller guarantees.
+        unsafe { std::slice::from_raw_parts(self.first.add(range.start).as_ptr(), range.len()) }
+    }
+
+    /// Writes part of the slice.
+    ///
+    /// # Safety
+    ///
+    /// No other task may reach `range` while the result is in use.
+    pub unsafe fn get_mut(&self, range: Range<usize>) -> &'a mut [T] {
+        assert!(range.start <= range.end);
+        assert!(range.end <= self.len);
+        // SAFETY: within the slice, and only the caller's, as it guarantees.
+        unsafe { std::slice::from_raw_parts_mut(self.first.add(range.start).as_ptr(), range.len()) }
+    }
+
+    /// Writes a rectangle of `rows` rows of `cols` from `first`, the rows
+    /// `stride` apart.
+    ///
+    /// # Safety
+    ///
+    /// No other task may reach the rectangle while the result is in use.
+    pub unsafe fn view_mut(
+        &self,
+        first: usize,
+        stride: usize,
+        rows: usize,
+        cols: usize,
+    ) -> ViewMut<'a, T> {
+        assert!(cols > 0 && cols <= stride);
+        assert!(rows == 0 || first + (rows - 1) * stride + cols <= self.len);
+        ViewMut {
+            // SAFETY: within the slice, as checked.
+            first: unsafe { self.first.add(first) },
+            stride,
+            rows,
+            cols,
+            data: PhantomData,
+        }
     }
 }

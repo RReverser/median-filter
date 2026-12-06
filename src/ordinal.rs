@@ -100,7 +100,7 @@ pub trait OrdinalType:
     type SeenValues: SeenValues;
 
     /// The tables `sort_tile` counts pixel values in, zero between sorts.
-    type SortTables: Zeroable;
+    type SortTables: Zeroable + Send;
 
     /// Sorts a tile's pixels by counting, placing each with its coordinate
     /// in `items` and writing its position to `ordinal_image`.

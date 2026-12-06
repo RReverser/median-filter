@@ -19,7 +19,8 @@ fn counts_of_a_whole_tile() {
     for value in [0, 7, u16::MAX] {
         let img = ImageBuffer::<Luma<u16>, _>::from_pixel(SIDE, SIDE, Luma([value]));
         for radius in [72, 100] {
-            let out = median_filter(&img, radius).unwrap();
+            let mut out = img.clone();
+            median_filter(&mut out, radius).unwrap();
             for (x, y, &Luma([pixel])) in out.enumerate_pixels() {
                 // Windows within the image hold only `value`; others also
                 // hold the border's zeros, so their median is one or the

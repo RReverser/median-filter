@@ -1,4 +1,4 @@
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 #[cfg(feature = "itk")]
 use image::{ImageBuffer, Luma};
 use median_filter::{ffi, median_filter};
@@ -13,8 +13,12 @@ fn bench_median(c: &mut Criterion) {
     let img =
         black_box(image::open("examples/rincon.png").expect("failed to open examples/rincon.png"));
 
-    let img_u8 = &img.to_luma8();
-    let img_u16 = &img.into_luma16();
+    // Leaked, for the routines below to own copies of them.
+    let img_u8: &'static _ = Box::leak(Box::new(img.to_luma8()));
+    let img_u16: &'static _ = Box::leak(Box::new(img.into_luma16()));
+    // This crate filters in place, and the C++ code and ITK into images of
+    // their own: each routine gets a copy of the image to filter, made
+    // before it is timed, as a caller that keeps the original makes one.
 
     let radii = [3u32, 5, 10, 25, 50, 100];
 
@@ -39,7 +43,8 @@ fn bench_median(c: &mut Criterion) {
         let (check_u8, check_u16) = (std::sync::Once::new(), std::sync::Once::new());
 
         for (suffix, pool) in &pools {
-            let mut bench = |name: &str, check: Option<&dyn Fn()>, f: &(dyn Fn() + Sync)| {
+            type Routine = Box<dyn FnMut() + Send>;
+            let mut bench = |name: &str, check: Option<&dyn Fn()>, setup: &dyn Fn() -> Routine| {
                 group.bench_with_input(
                     BenchmarkId::new(format!("{name}{suffix}"), r),
                     &r,
@@ -47,37 +52,47 @@ fn bench_median(c: &mut Criterion) {
                         if let Some(check) = check {
                             check();
                         }
-                        b.iter(|| pool.install(f));
+                        b.iter_batched_ref(setup, |f| pool.install(f), BatchSize::LargeInput);
                     },
                 );
             };
             bench("cpp", None, &|| {
-                drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5)))
+                Box::new(move || drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5))))
             });
             bench("cpp_u16", None, &|| {
-                drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5)))
+                Box::new(move || drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5))))
             });
             bench("rust", None, &|| {
-                drop(black_box(median_filter(img_u8, r).unwrap()))
+                let mut image = img_u8.clone();
+                Box::new(move || median_filter(black_box(&mut image), r).unwrap())
             });
             bench("rust_u16", None, &|| {
-                drop(black_box(median_filter(img_u16, r).unwrap()))
+                let mut image = img_u16.clone();
+                Box::new(move || median_filter(black_box(&mut image), r).unwrap())
             });
             #[cfg(feature = "itk")]
             bench(
                 "itk",
                 Some(&|| {
-                    check_u8.call_once(|| check(img_u8, &median_filter(img_u8, r).unwrap(), r))
+                    check_u8.call_once(|| {
+                        let mut ours = img_u8.clone();
+                        median_filter(&mut ours, r).unwrap();
+                        check(img_u8, &ours, r);
+                    })
                 }),
-                &|| drop(black_box(itk_median(img_u8, r))),
+                &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
             );
             #[cfg(feature = "itk")]
             bench(
                 "itk_u16",
                 Some(&|| {
-                    check_u16.call_once(|| check(img_u16, &median_filter(img_u16, r).unwrap(), r))
+                    check_u16.call_once(|| {
+                        let mut ours = img_u16.clone();
+                        median_filter(&mut ours, r).unwrap();
+                        check(img_u16, &ours, r);
+                    })
                 }),
-                &|| drop(black_box(itk_median(img_u16, r))),
+                &|| Box::new(move || drop(black_box(itk_median(img_u16, r)))),
             );
         }
     }

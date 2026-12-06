@@ -12,8 +12,9 @@ fn main() {
     let radius = 50;
 
     // Apply the median filter
-    median_filter(&img, radius)
-        .unwrap()
+    let mut filtered = img.clone();
+    median_filter(&mut filtered, radius).unwrap();
+    filtered
         .save("rincon.out.png")
         .expect("Failed to save rincon.out.png");
 

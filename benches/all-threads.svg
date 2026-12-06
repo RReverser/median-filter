@@ -36,33 +36,33 @@
 <text class="t2" x="314.0" y="378" text-anchor="middle">50</text>
 <text class="t2" x="376.0" y="378" text-anchor="middle">100</text>
 <text class="t2" x="221.0" y="396" text-anchor="middle">Radius</text>
-<polyline class="line c-ours" points="66.0,356.3 128.0,353.8 190.0,349.7 252.0,342.4 314.0,319.2 376.0,265.5"/>
-<g><circle class="c-ours m" cx="66.0" cy="356.3" r="5"/><title>median-filter, radius 3: 21.4 ms</title></g>
-<g><circle class="c-ours m" cx="128.0" cy="353.8" r="5"/><title>median-filter, radius 5: 22.3 ms</title></g>
-<g><circle class="c-ours m" cx="190.0" cy="349.7" r="5"/><title>median-filter, radius 10: 24.0 ms</title></g>
-<g><circle class="c-ours m" cx="252.0" cy="342.4" r="5"/><title>median-filter, radius 25: 27.3 ms</title></g>
-<g><circle class="c-ours m" cx="314.0" cy="319.2" r="5"/><title>median-filter, radius 50: 41.2 ms</title></g>
-<g><circle class="c-ours m" cx="376.0" cy="265.5" r="5"/><title>median-filter, radius 100: 106.6 ms</title></g>
-<polyline class="line c-cpp" points="66.0,323.9 128.0,327.1 190.0,326.7 252.0,315.9 314.0,303.2 376.0,257.7"/>
-<g><rect class="c-cpp m" x="61.5" y="319.4" width="9" height="9" rx="1"/><title>C++ reference, radius 3: 37.9 ms</title></g>
-<g><rect class="c-cpp m" x="123.5" y="322.6" width="9" height="9" rx="1"/><title>C++ reference, radius 5: 35.8 ms</title></g>
-<g><rect class="c-cpp m" x="185.5" y="322.2" width="9" height="9" rx="1"/><title>C++ reference, radius 10: 36.1 ms</title></g>
-<g><rect class="c-cpp m" x="247.5" y="311.4" width="9" height="9" rx="1"/><title>C++ reference, radius 25: 43.7 ms</title></g>
-<g><rect class="c-cpp m" x="309.5" y="298.7" width="9" height="9" rx="1"/><title>C++ reference, radius 50: 54.7 ms</title></g>
-<g><rect class="c-cpp m" x="371.5" y="253.2" width="9" height="9" rx="1"/><title>C++ reference, radius 100: 122.4 ms</title></g>
-<polyline class="line c-itk" points="66.0,264.9 128.0,266.1 190.0,242.1 252.0,201.2 314.0,163.5 376.0,125.9"/>
-<g><path class="c-itk m" d="M66.0,258.9L72.0,264.9L66.0,270.9L60.0,264.9Z"/><title>ITK, radius 3: 107.9 ms</title></g>
-<g><path class="c-itk m" d="M128.0,260.1L134.0,266.1L128.0,272.1L122.0,266.1Z"/><title>ITK, radius 5: 105.6 ms</title></g>
-<g><path class="c-itk m" d="M190.0,236.1L196.0,242.1L190.0,248.1L184.0,242.1Z"/><title>ITK, radius 10: 161.4 ms</title></g>
-<g><path class="c-itk m" d="M252.0,195.2L258.0,201.2L252.0,207.2L246.0,201.2Z"/><title>ITK, radius 25: 333.2 ms</title></g>
-<g><path class="c-itk m" d="M314.0,157.5L320.0,163.5L314.0,169.5L308.0,163.5Z"/><title>ITK, radius 50: 649.1 ms</title></g>
-<g><path class="c-itk m" d="M376.0,119.9L382.0,125.9L376.0,131.9L370.0,125.9Z"/><title>ITK, radius 100: 1263.2 ms</title></g>
-<text class="t1" x="386.0" y="125.9">ITK</text>
-<text class="t2" x="386.0" y="139.9">1.26 s at r=100</text>
-<text class="t1" x="386.0" y="257.7">C++ reference</text>
-<text class="t2" x="386.0" y="271.7">122 ms at r=100</text>
-<text class="t1" x="386.0" y="285.7">median-filter</text>
-<text class="t2" x="386.0" y="299.7">107 ms at r=100</text>
+<polyline class="line c-ours" points="66.0,334.9 128.0,338.9 190.0,328.8 252.0,321.8 314.0,302.6 376.0,249.2"/>
+<g><circle class="c-ours m" cx="66.0" cy="334.9" r="5"/><title>median-filter, radius 3: 31.2 ms</title></g>
+<g><circle class="c-ours m" cx="128.0" cy="338.9" r="5"/><title>median-filter, radius 5: 29.1 ms</title></g>
+<g><circle class="c-ours m" cx="190.0" cy="328.8" r="5"/><title>median-filter, radius 10: 34.7 ms</title></g>
+<g><circle class="c-ours m" cx="252.0" cy="321.8" r="5"/><title>median-filter, radius 25: 39.3 ms</title></g>
+<g><circle class="c-ours m" cx="314.0" cy="302.6" r="5"/><title>median-filter, radius 50: 55.3 ms</title></g>
+<g><circle class="c-ours m" cx="376.0" cy="249.2" r="5"/><title>median-filter, radius 100: 142.3 ms</title></g>
+<polyline class="line c-cpp" points="66.0,307.3 128.0,311.0 190.0,310.9 252.0,297.6 314.0,278.3 376.0,233.7"/>
+<g><rect class="c-cpp m" x="61.5" y="302.8" width="9" height="9" rx="1"/><title>C++ reference, radius 3: 50.9 ms</title></g>
+<g><rect class="c-cpp m" x="123.5" y="306.5" width="9" height="9" rx="1"/><title>C++ reference, radius 5: 47.6 ms</title></g>
+<g><rect class="c-cpp m" x="185.5" y="306.4" width="9" height="9" rx="1"/><title>C++ reference, radius 10: 47.8 ms</title></g>
+<g><rect class="c-cpp m" x="247.5" y="293.1" width="9" height="9" rx="1"/><title>C++ reference, radius 25: 60.4 ms</title></g>
+<g><rect class="c-cpp m" x="309.5" y="273.8" width="9" height="9" rx="1"/><title>C++ reference, radius 50: 85.0 ms</title></g>
+<g><rect class="c-cpp m" x="371.5" y="229.2" width="9" height="9" rx="1"/><title>C++ reference, radius 100: 187.4 ms</title></g>
+<polyline class="line c-itk" points="66.0,237.9 128.0,228.0 190.0,206.6 252.0,171.5 314.0,147.8 376.0,105.3"/>
+<g><path class="c-itk m" d="M66.0,231.9L72.0,237.9L66.0,243.9L60.0,237.9Z"/><title>ITK, radius 3: 173.7 ms</title></g>
+<g><path class="c-itk m" d="M128.0,222.0L134.0,228.0L128.0,234.0L122.0,228.0Z"/><title>ITK, radius 5: 207.4 ms</title></g>
+<g><path class="c-itk m" d="M190.0,200.6L196.0,206.6L190.0,212.6L184.0,206.6Z"/><title>ITK, radius 10: 303.0 ms</title></g>
+<g><path class="c-itk m" d="M252.0,165.5L258.0,171.5L252.0,177.5L246.0,171.5Z"/><title>ITK, radius 25: 563.2 ms</title></g>
+<g><path class="c-itk m" d="M314.0,141.8L320.0,147.8L314.0,153.8L308.0,147.8Z"/><title>ITK, radius 50: 857.9 ms</title></g>
+<g><path class="c-itk m" d="M376.0,99.3L382.0,105.3L376.0,111.3L370.0,105.3Z"/><title>ITK, radius 100: 1819.8 ms</title></g>
+<text class="t1" x="386.0" y="105.3">ITK</text>
+<text class="t2" x="386.0" y="119.3">1.82 s at r=100</text>
+<text class="t1" x="386.0" y="233.7">C++ reference</text>
+<text class="t2" x="386.0" y="247.7">187 ms at r=100</text>
+<text class="t1" x="386.0" y="261.7">median-filter</text>
+<text class="t2" x="386.0" y="275.7">142 ms at r=100</text>
 <text class="t1" x="550.5" y="84" font-weight="600">16-bit</text>
 <line class="grid" x1="550.5" x2="880.5" y1="360.0" y2="360.0"/>
 <text class="t2" x="542.5" y="364.0" text-anchor="end">20 ms</text>
@@ -96,31 +96,31 @@
 <text class="t2" x="808.5" y="378" text-anchor="middle">50</text>
 <text class="t2" x="870.5" y="378" text-anchor="middle">100</text>
 <text class="t2" x="715.5" y="396" text-anchor="middle">Radius</text>
-<polyline class="line c-ours" points="560.5,350.2 622.5,354.2 684.5,354.7 746.5,348.3 808.5,339.2 870.5,308.6"/>
-<g><circle class="c-ours m" cx="560.5" cy="350.2" r="5"/><title>median-filter, radius 3: 27.6 ms</title></g>
-<g><circle class="c-ours m" cx="622.5" cy="354.2" r="5"/><title>median-filter, radius 5: 24.2 ms</title></g>
-<g><circle class="c-ours m" cx="684.5" cy="354.7" r="5"/><title>median-filter, radius 10: 23.8 ms</title></g>
-<g><circle class="c-ours m" cx="746.5" cy="348.3" r="5"/><title>median-filter, radius 25: 29.3 ms</title></g>
-<g><circle class="c-ours m" cx="808.5" cy="339.2" r="5"/><title>median-filter, radius 50: 39.6 ms</title></g>
-<g><circle class="c-ours m" cx="870.5" cy="308.6" r="5"/><title>median-filter, radius 100: 107.8 ms</title></g>
-<polyline class="line c-cpp" points="560.5,334.4 622.5,336.8 684.5,337.6 746.5,336.4 808.5,329.0 870.5,300.1"/>
-<g><rect class="c-cpp m" x="556.0" y="329.9" width="9" height="9" rx="1"/><title>C++ reference, radius 3: 46.3 ms</title></g>
-<g><rect class="c-cpp m" x="618.0" y="332.3" width="9" height="9" rx="1"/><title>C++ reference, radius 5: 42.8 ms</title></g>
-<g><rect class="c-cpp m" x="680.0" y="333.1" width="9" height="9" rx="1"/><title>C++ reference, radius 10: 41.7 ms</title></g>
-<g><rect class="c-cpp m" x="742.0" y="331.9" width="9" height="9" rx="1"/><title>C++ reference, radius 25: 43.3 ms</title></g>
-<g><rect class="c-cpp m" x="804.0" y="324.5" width="9" height="9" rx="1"/><title>C++ reference, radius 50: 55.2 ms</title></g>
-<g><rect class="c-cpp m" x="866.0" y="295.6" width="9" height="9" rx="1"/><title>C++ reference, radius 100: 142.4 ms</title></g>
-<polyline class="line c-itk" points="560.5,226.6 622.5,211.9 684.5,188.4 746.5,160.4 808.5,138.6 870.5,116.4"/>
-<g><path class="c-itk m" d="M560.5,220.6L566.5,226.6L560.5,232.6L554.5,226.6Z"/><title>ITK, radius 3: 1579.1 ms</title></g>
-<g><path class="c-itk m" d="M622.5,205.9L628.5,211.9L622.5,217.9L616.5,211.9Z"/><title>ITK, radius 5: 2558.7 ms</title></g>
-<g><path class="c-itk m" d="M684.5,182.4L690.5,188.4L684.5,194.4L678.5,188.4Z"/><title>ITK, radius 10: 5518.0 ms</title></g>
-<g><path class="c-itk m" d="M746.5,154.4L752.5,160.4L746.5,166.4L740.5,160.4Z"/><title>ITK, radius 25: 13820.3 ms</title></g>
-<g><path class="c-itk m" d="M808.5,132.6L814.5,138.6L808.5,144.6L802.5,138.6Z"/><title>ITK, radius 50: 28214.9 ms</title></g>
-<g><path class="c-itk m" d="M870.5,110.4L876.5,116.4L870.5,122.4L864.5,116.4Z"/><title>ITK, radius 100: 58354.8 ms</title></g>
-<text class="t1" x="880.5" y="116.4">ITK</text>
-<text class="t2" x="880.5" y="130.4">58.35 s at r=100</text>
-<text class="t1" x="880.5" y="300.1">C++ reference</text>
-<text class="t2" x="880.5" y="314.1">142 ms at r=100</text>
-<text class="t1" x="880.5" y="328.1">median-filter</text>
-<text class="t2" x="880.5" y="342.1">108 ms at r=100</text>
+<polyline class="line c-ours" points="560.5,341.5 622.5,345.5 684.5,344.4 746.5,336.1 808.5,325.1 870.5,298.1"/>
+<g><circle class="c-ours m" cx="560.5" cy="341.5" r="5"/><title>median-filter, radius 3: 36.7 ms</title></g>
+<g><circle class="c-ours m" cx="622.5" cy="345.5" r="5"/><title>median-filter, radius 5: 32.2 ms</title></g>
+<g><circle class="c-ours m" cx="684.5" cy="344.4" r="5"/><title>median-filter, radius 10: 33.4 ms</title></g>
+<g><circle class="c-ours m" cx="746.5" cy="336.1" r="5"/><title>median-filter, radius 25: 43.8 ms</title></g>
+<g><circle class="c-ours m" cx="808.5" cy="325.1" r="5"/><title>median-filter, radius 50: 62.8 ms</title></g>
+<g><circle class="c-ours m" cx="870.5" cy="298.1" r="5"/><title>median-filter, radius 100: 152.1 ms</title></g>
+<polyline class="line c-cpp" points="560.5,325.4 622.5,329.8 684.5,328.2 746.5,323.0 808.5,312.5 870.5,286.0"/>
+<g><rect class="c-cpp m" x="556.0" y="320.9" width="9" height="9" rx="1"/><title>C++ reference, radius 3: 62.2 ms</title></g>
+<g><rect class="c-cpp m" x="618.0" y="325.3" width="9" height="9" rx="1"/><title>C++ reference, radius 5: 53.8 ms</title></g>
+<g><rect class="c-cpp m" x="680.0" y="323.7" width="9" height="9" rx="1"/><title>C++ reference, radius 10: 56.7 ms</title></g>
+<g><rect class="c-cpp m" x="742.0" y="318.5" width="9" height="9" rx="1"/><title>C++ reference, radius 25: 67.1 ms</title></g>
+<g><rect class="c-cpp m" x="804.0" y="308.0" width="9" height="9" rx="1"/><title>C++ reference, radius 50: 94.9 ms</title></g>
+<g><rect class="c-cpp m" x="866.0" y="281.5" width="9" height="9" rx="1"/><title>C++ reference, radius 100: 226.0 ms</title></g>
+<polyline class="line c-itk" points="560.5,210.0 622.5,199.6 684.5,178.6 746.5,149.0 808.5,128.0 870.5,107.7"/>
+<g><path class="c-itk m" d="M560.5,204.0L566.5,210.0L560.5,216.0L554.5,210.0Z"/><title>ITK, radius 3: 2722.7 ms</title></g>
+<g><path class="c-itk m" d="M622.5,193.6L628.5,199.6L622.5,205.6L616.5,199.6Z"/><title>ITK, radius 5: 3824.5 ms</title></g>
+<g><path class="c-itk m" d="M684.5,172.6L690.5,178.6L684.5,184.6L678.5,178.6Z"/><title>ITK, radius 10: 7609.3 ms</title></g>
+<g><path class="c-itk m" d="M746.5,143.0L752.5,149.0L746.5,155.0L740.5,149.0Z"/><title>ITK, radius 25: 20084.4 ms</title></g>
+<g><path class="c-itk m" d="M808.5,122.0L814.5,128.0L808.5,134.0L802.5,128.0Z"/><title>ITK, radius 50: 39993.6 ms</title></g>
+<g><path class="c-itk m" d="M870.5,101.7L876.5,107.7L870.5,113.7L864.5,107.7Z"/><title>ITK, radius 100: 77759.5 ms</title></g>
+<text class="t1" x="880.5" y="107.7">ITK</text>
+<text class="t2" x="880.5" y="121.7">77.76 s at r=100</text>
+<text class="t1" x="880.5" y="286.0">C++ reference</text>
+<text class="t2" x="880.5" y="300.0">226 ms at r=100</text>
+<text class="t1" x="880.5" y="314.0">median-filter</text>
+<text class="t2" x="880.5" y="328.0">152 ms at r=100</text>
 </svg>
