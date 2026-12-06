@@ -148,6 +148,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
             leaving,
             entering,
             first_window,
+            ..
         } = scratch;
 
         let (first_output, rest_output) = cardinal_output

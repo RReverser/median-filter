@@ -1,4 +1,5 @@
 use bytemuck::Zeroable;
+use wide::u16x32;
 
 use crate::filter::MedianFilter;
 use crate::geometry::PixelOffset;
@@ -38,9 +39,14 @@ pub const CHANNEL_GROUP: usize = 4;
 /// of them: its plane of the input tile, split out of the interleaved
 /// pixels, its plane of the output tile, to write back into them, and the
 /// row it forwards from tile to tile.
+///
+/// Laid out in order from the alignment of the widest vectors, so that each
+/// plane starts aligned to them.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
+#[repr(C)]
 pub struct ChannelScratch<C: OrdinalType> {
+    _vector_alignment: [u16x32; 0],
     pub input: [[C; MAX_TILE_PIXELS]; CHANNEL_GROUP],
     pub output: [[C; MAX_TILE_PIXELS]; CHANNEL_GROUP],
     pub forwarded: [[PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]; CHANNEL_GROUP],

@@ -49,9 +49,15 @@ pub struct PivotMut<'a, O> {
 }
 
 /// Buffers for `OrdinalFilter::apply`.
+///
+/// Laid out in order, starting at the alignment of the count updates'
+/// vectors, so that each vector they load or store from the pivots is
+/// aligned too: both arrays' lengths are whole numbers of vectors.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
+#[repr(C)]
 pub struct FilterScratch<O: OrdinalType> {
+    _vector_alignment: [u16x32; 0],
     /// Pivot value of each output column, and of the columns that pad them
     /// (see `Pivots::new`).
     pub pivot_values: [O; MAX_PADDED_COLS],
@@ -64,10 +70,14 @@ pub struct FilterScratch<O: OrdinalType> {
     pub first_row: FirstRowScratch<O>,
 }
 
-/// Buffers for `OrdinalFilter::solve_first_row`.
+/// Buffers for `OrdinalFilter::solve_first_row`, laid out in order from the
+/// alignment of the widest vectors, so that the transposes' blocks are
+/// aligned too.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
+#[repr(C)]
 pub struct FirstRowScratch<O: OrdinalType> {
+    _vector_alignment: [u16x32; 0],
     /// For each step right along the first output row, the pixels that
     /// leave the window on its left edge, one kernel row after another, as
     /// the ordinal image holds them.
