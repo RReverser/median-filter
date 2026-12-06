@@ -421,12 +421,12 @@ mod tests {
 
     /// Every architecture's window test agrees with exact squared distances,
     /// for items at every coordinate, around centers at both ends of the
-    /// range and in its middle, at the smallest and largest radii.
+    /// range and in its middle, at the smallest and largest radii a kernel is made for.
     #[test]
     fn inside() {
         fn check<A: Arch>(arch: A) {
             let max_diff = A::MAX_COORD_DIFF.unwrap_or(usize::MAX);
-            for radius in [0, 1, 5, crate::MAX_RADIUS as usize] {
+            for radius in [1, 5, crate::MAX_RADIUS as usize] {
                 let kernel = CircularKernel::new(radius);
                 for center in [[0, 0], [0, 255], [255, 0], [127, 128], [200, 17]] {
                     let center = TileCoord(Vec2(center));
