@@ -219,10 +219,6 @@ runs anything slower than five seconds only once:
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features median-filter-dev/itk -- --quick itk
 ```
 
-`pnpm bench` builds the JavaScript bindings, times them in Chromium on the
-same image, as RGBA `ImageData`, with and without relaxed SIMD, and writes
-the results to `target/wasm-bench.json`.
-
 The benchmarks run under Node as well, with the C++ reference built by
 Emscripten, as for the tests:
 

@@ -9,7 +9,6 @@
     "build:simd128": "cargo +nightly build --release -p median-filter --lib --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/median_filter.wasm",
     "build:relaxed-simd": "cargo +nightly build --release -p median-filter --lib --target wasm32-unknown-unknown --target-dir target/pkg-relaxed --config \"target.wasm32-unknown-unknown.rustflags=['-C', 'target-feature=+relaxed-simd']\" && wasm-bindgen --target web --out-dir pkg-relaxed target/pkg-relaxed/wasm32-unknown-unknown/release/median_filter.wasm",
     "demo": "wrangler dev -c demo/wrangler.jsonc",
-    "bench": "pnpm build && node dev/benches/wasm/run.cjs target/wasm-bench.json",
     "test": "node dev/tests/wasm/run.cjs && node dev/tests/wasm/run.cjs --no-relaxed-simd"
   },
   "dependencies": {
