@@ -35,8 +35,6 @@
   h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 0.75rem; }
   p { margin: 0 0 0.75rem; }
   a { color: var(--accent); }
-  h1 a { color: inherit; text-decoration: none; }
-  h1 a:hover { text-decoration: underline; }
   .lede { font-size: 1.1rem; }
   /* A row per slider: its name, the slider and its value. */
   .controls {
@@ -87,7 +85,7 @@
   #status { min-height: 2lh; }
 </style>
 <main>
-  <h1><a href="https://github.com/RReverser/median-filter">Fast isotropic median filter</a></h1>
+  <h1>Fast isotropic median filter</h1>
   <p class="lede">
     A median filter replaces each pixel with the median of the pixels around it. It smooths an
     image while keeping its edges sharp, and ignores outliers such as specks of noise.
@@ -97,7 +95,8 @@
     at large radii. It implements Ben Weiss's
     <a href="https://doi.org/10.1145/3721238.3730763">Fast Isotropic Median Filtering</a>
     (SIGGRAPH 2025) in Rust, compiled to WebAssembly and run here on all your processor's cores.
-    The red, green and blue channels are filtered separately.
+    Check out the code at
+    <a href="https://github.com/RReverser/median-filter">RReverser/median-filter</a>.
   </p>
 
   <div class="controls">
