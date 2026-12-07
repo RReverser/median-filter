@@ -84,9 +84,10 @@
 pub mod wasm;
 
 use image::{ImageBuffer, Pixel};
+use std::cmp::min;
 use std::error::Error;
 use std::fmt::{self, Debug};
-use std::ops::DerefMut;
+use std::ops::{Deref, DerefMut, Range};
 
 use filter::MedianFilter;
 use ordinal::OrdinalType;
@@ -238,4 +239,179 @@ where
         MedianFilter::new(radius as usize, percentile, edges).apply(img);
     }
     Ok(())
+}
+
+/// A [`percentile_filter`] of an image that arrives a strip of rows at a time.
+///
+/// Rows come from a decoder, say, and leave the same way, into an encoder:
+/// the filter holds only the rows it still needs, about twice the radius and
+/// a few strips, rather than the whole image.
+///
+/// ```no_run
+/// # use median_filter::{Edges, StripFilter};
+/// # fn decode(_: &mut [u8]) {}
+/// # fn encode(_: &[u8]) {}
+/// let mut filter = StripFilter::<image::Rgb<u8>>::new(640, 480, 25, 0.5, Edges::Zero, 16)?;
+/// while let Some(mut strip) = filter.next_strip() {
+///     decode(&mut strip);
+///     for row in strip.commit().rows() {
+///         encode(row);
+///     }
+/// }
+/// # Ok::<_, median_filter::FilterError>(())
+/// ```
+pub struct StripFilter<P: Pixel> {
+    driver: Box<dyn filter::StripDriver<P::Subpixel>>,
+    row_len: usize,
+    height: usize,
+    strip_rows: usize,
+    /// Rows of the image given, and those returned final.
+    given: usize,
+    finished: usize,
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
+    /// A filter of an image of `width` by `height` pixels that arrives
+    /// `strip_rows` rows at a time, the last strip maybe fewer, whose windows
+    /// near the image's edges hold what `edges` says, as for
+    /// [`percentile_filter_with_edges`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`percentile_filter`].
+    ///
+    /// # Panics
+    ///
+    /// If `strip_rows` is zero.
+    pub fn new(
+        width: u32,
+        height: u32,
+        radius: u32,
+        percentile: f32,
+        edges: Edges,
+        strip_rows: u32,
+    ) -> Result<Self, FilterError> {
+        if radius > MAX_RADIUS {
+            return Err(FilterError::RadiusTooLarge);
+        }
+        if !(0.0..=1.0).contains(&percentile) {
+            return Err(FilterError::InvalidPercentile);
+        }
+        assert!(strip_rows > 0, "strips must have rows");
+        let (width, height, strip_rows) = (width as usize, height as usize, strip_rows as usize);
+        let row_len = width * usize::from(P::CHANNEL_COUNT);
+        let driver: Box<dyn filter::StripDriver<P::Subpixel>> =
+            if radius == 0 || width == 0 || height == 0 {
+                Box::new(filter::Unfiltered::new(row_len, strip_rows))
+            } else {
+                MedianFilter::new(radius as usize, percentile, edges)
+                    .strips::<P>(width, height, strip_rows)
+            };
+        Ok(Self {
+            driver,
+            row_len,
+            height,
+            strip_rows,
+            given: 0,
+            finished: 0,
+        })
+    }
+
+    /// The next strip of the image to fill, of whole rows of pixels, or
+    /// `None` once all have been given. Rows returned by the previous
+    /// [`StripMut::commit`] may be overwritten.
+    pub fn next_strip(&mut self) -> Option<StripMut<'_, P>> {
+        let rows = min(self.strip_rows, self.height - self.given);
+        if rows == 0 {
+            return None;
+        }
+        let capacity = self.driver.buffer_rows();
+        debug_assert!(
+            self.given + rows <= self.finished + capacity,
+            "the strip fits beside rows the filter still needs"
+        );
+        Some(StripMut { filter: self, rows })
+    }
+
+    fn slot(&self, y: usize) -> usize {
+        y % self.driver.buffer_rows() * self.row_len
+    }
+}
+
+/// A strip of the image's rows, returned by [`StripFilter::next_strip`].
+///
+/// It dereferences to the rows' subpixels: fill them, then
+/// [`commit`](Self::commit) it.
+pub struct StripMut<'a, P: Pixel> {
+    filter: &'a mut StripFilter<P>,
+    rows: usize,
+}
+
+impl<'a, P: Pixel<Subpixel: OrdinalType> + 'static> StripMut<'a, P> {
+    /// Filters what the rows given so far allow, and returns the rows of the
+    /// image that are now final, which may be none.
+    #[must_use = "the rows it returns are overwritten by the next strip"]
+    pub fn commit(self) -> Finished<'a, P> {
+        let filter = self.filter;
+        filter.given += self.rows;
+        let first = filter.finished;
+        filter.finished = filter.driver.commit(self.rows);
+        Finished {
+            rows: first..filter.finished,
+            filter,
+        }
+    }
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static> Deref for StripMut<'_, P> {
+    type Target = [P::Subpixel];
+
+    fn deref(&self) -> &Self::Target {
+        let start = self.filter.slot(self.filter.given);
+        &self.filter.driver.buffer()[start..start + self.rows * self.filter.row_len]
+    }
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static> DerefMut for StripMut<'_, P> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let start = self.filter.slot(self.filter.given);
+        let len = self.rows * self.filter.row_len;
+        &mut self.filter.driver.buffer_mut()[start..start + len]
+    }
+}
+
+/// The rows a [`StripMut::commit`] made final, which its [`Commit`]
+/// resolves to.
+pub struct Finished<'a, P: Pixel> {
+    filter: &'a StripFilter<P>,
+    rows: Range<usize>,
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static> Finished<'_, P> {
+    /// The image's row of the first of them.
+    #[must_use]
+    pub const fn first_row(&self) -> usize {
+        self.rows.start
+    }
+
+    /// How many rows are final.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether no rows are final.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Each row's subpixels, top to bottom.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[P::Subpixel]> {
+        let filter = self.filter;
+        self.rows.clone().map(move |y| {
+            let start = filter.slot(y);
+            &filter.driver.buffer()[start..start + filter.row_len]
+        })
+    }
 }

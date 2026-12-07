@@ -1,7 +1,6 @@
 use std::any::type_name;
 use std::cmp::{max, min};
 use std::iter::zip;
-use std::marker::PhantomData;
 use std::ops::{DerefMut, Range};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -149,61 +148,95 @@ impl MedianFilter {
         image: &mut [P::Subpixel],
         (width, height): (usize, usize),
     ) {
+        let layout = self.layout::<P, O, A>(width, height);
+        let mut buffers = Buffers::<P, O>::new(&layout);
+        let (tiles_waiting, write_backs_waiting) = layout.counters(false);
+        let state = InPlace::<P, O, A> {
+            filter: self,
+            arch,
+            layout,
+            image: Shared::new(image),
+            ring: Shared::new(&mut buffers.ring),
+            forwarded: Shared::new(&mut buffers.forwarded),
+            pool: &buffers.pool,
+            tiles_waiting: &tiles_waiting,
+            write_backs_waiting: &write_backs_waiting,
+        };
+        rayon::scope(|scope| {
+            for column in 0..layout.columns {
+                let state = &state;
+                scope.spawn(move |scope| state.tile(scope, 0, column));
+            }
+        });
+    }
+
+    /// How an image of `width` by `height` pixels `P` splits into tiles for
+    /// ordinal type `O`, with all its rows in one buffer.
+    fn layout<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch>(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Layout {
         let radius = self.kernel.radius;
-        let filtered = usize::from(P::CHANNEL_COUNT) - usize::from(P::HAS_ALPHA);
         let tile_side = self.tile_side::<O, P::Subpixel, A>();
         // Each tile leaves its last row to the next, which starts from it.
         let written_rows = tile_side - 1;
-        let bands = height.div_ceil(written_rows);
-        let columns = width.div_ceil(tile_side);
-        // How many columns of tiles to either side, and rows of tiles below,
-        // read a tile's output pixels.
-        let reach = radius.div_ceil(tile_side);
         let below = radius.div_ceil(written_rows);
         // A tile's slot of the ring frees once the tiles below have read the
         // pixels its solutions replace, so the ring has room for that many
         // rows of tiles and one more, and another so that a column needn't
         // wait for its neighbours at every tile.
         let ring_bands = below + 2;
-        let ring_rows = ring_bands * written_rows;
-        let mut ring = bytemuck::zeroed_vec::<P::Subpixel>(filtered * ring_rows * width);
-        let mut forwarded =
-            bytemuck::zeroed_vec::<[PixelOffset; Self::MAX_OUTPUT_TILE_COLS]>(columns * filtered);
-        let counters = |count: &dyn Fn(usize, usize) -> usize| {
-            (0..bands * columns)
-                .map(|i| AtomicUsize::new(count(i / columns, i % columns)))
-                .collect::<Vec<_>>()
-        };
-        let state = InPlace::<P, O, A> {
-            filter: self,
-            arch,
-            image: Shared::new(image),
-            ring: Shared::new(&mut ring),
-            forwarded: Shared::new(&mut forwarded),
-            pool: Mutex::new(Vec::new()),
+        Layout {
             width,
             height,
+            channels: usize::from(P::CHANNEL_COUNT),
+            filtered: usize::from(P::CHANNEL_COUNT) - usize::from(P::HAS_ALPHA),
+            radius,
             tile_side,
-            bands,
-            columns,
-            reach,
+            bands: height.div_ceil(written_rows),
+            columns: width.div_ceil(tile_side),
+            // How many columns of tiles to either side, and rows of tiles
+            // below, read a tile's output pixels.
+            reach: radius.div_ceil(tile_side),
             below,
             ring_bands,
-            ring_rows,
-            tiles_waiting: counters(&|band, _| {
-                usize::from(band > 0) + usize::from(band >= ring_bands)
-            }),
-            write_backs_waiting: counters(&|_, column| {
-                min(column + reach + 1, columns) - column.saturating_sub(reach)
-            }),
-            ordinals: PhantomData,
-        };
-        rayon::scope(|scope| {
-            for column in 0..columns {
-                let state = &state;
-                scope.spawn(move |scope| state.tile(scope, 0, column));
-            }
-        });
+            ring_rows: ring_bands * written_rows,
+            image_rows: height,
+        }
+    }
+
+    /// A filter of an image of `width` by `height` pixels `P` that arrives,
+    /// and is filtered in place, a strip of at most `strip_rows` rows at a
+    /// time; see `StripDriver`.
+    pub fn strips<P: Pixel<Subpixel: OrdinalType> + 'static>(
+        self,
+        width: usize,
+        height: usize,
+        strip_rows: usize,
+    ) -> Box<dyn StripDriver<P::Subpixel>> {
+        match arch::fast_pdep() {
+            Some(arch) => self.strips_with::<P, _>(arch, width, height, strip_rows),
+            None => self.strips_with::<P, _>(Native::default(), width, height, strip_rows),
+        }
+    }
+
+    fn strips_with<P: Pixel<Subpixel: OrdinalType> + 'static, A: Arch + 'static>(
+        self,
+        arch: A,
+        width: usize,
+        height: usize,
+        strip_rows: usize,
+    ) -> Box<dyn StripDriver<P::Subpixel>> {
+        if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
+            Box::new(Streaming::<P, u8, A>::new(
+                self, arch, width, height, strip_rows,
+            ))
+        } else {
+            Box::new(Streaming::<P, u16, A>::new(
+                self, arch, width, height, strip_rows,
+            ))
+        }
     }
 
     /// Solves `tile` of `image`, of pixels `P`, into its planes of the ring.
@@ -212,20 +245,26 @@ impl MedianFilter {
         &self,
         arch: impl Arch,
         image: &Shared<P::Subpixel>,
-        (width, height): (usize, usize),
+        (width, height, image_rows): (usize, usize, usize),
         mut tile: Tile<P::Subpixel>,
         scratch: &mut WorkerScratch<O, P::Subpixel>,
     ) {
         // A constant, so that rustc instantiates only the code for `P`'s
         // number of channels.
         if const { P::CHANNEL_COUNT == 1 } {
-            self.process_gray::<P, O>(arch, image, (width, height), &mut tile, &mut scratch.block);
+            self.process_gray::<P, O>(
+                arch,
+                image,
+                (width, height, image_rows),
+                &mut tile,
+                &mut scratch.block,
+            );
             return;
         }
         let (buffers, held) = scratch.planes.as_mut().expect("several channels");
         let filtered = usize::from(P::CHANNEL_COUNT) - usize::from(P::HAS_ALPHA);
         for first in (0..filtered).step_by(CHANNEL_GROUP) {
-            let size = (image, (width, height), &mut tile, first);
+            let size = (image, (width, height, image_rows), &mut tile, first);
             let buffers = (&mut *scratch.block, &mut **buffers, &mut *held);
             // The group's size as a constant, for the copies' loops.
             match min(filtered - first, CHANNEL_GROUP) {
@@ -238,12 +277,14 @@ impl MedianFilter {
     }
 
     /// Solves `tile` of `image`, a grayscale image, whose samples are its
-    /// rows one after another, so the tile reads them where they are.
+    /// rows one after another, so the tile reads them where they are: those
+    /// past the end of a buffer of fewer rows than the image follow it in
+    /// copies of its first rows; see `Streaming`.
     fn process_gray<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType>(
         &self,
         arch: impl Arch,
         image: &Shared<P::Subpixel>,
-        (width, height): (usize, usize),
+        (width, height, buffer_rows): (usize, usize, usize),
         tile: &mut Tile<P::Subpixel>,
         scratch: &mut BlockScratch<O, P::Subpixel>,
     ) {
@@ -253,9 +294,10 @@ impl MedianFilter {
         // The tile's rows of the image, as the image's own positions.
         let image_rows =
             max(tile_rows.start, radius) - radius..min(tile_rows.end, radius + height) - radius;
+        let start = image_rows.start % buffer_rows;
         // SAFETY: no write-back reaches these rows until this tile is done;
         // see `InPlace`.
-        let rows = unsafe { image.get(image_rows.start * width..image_rows.end * width) };
+        let rows = unsafe { image.get(start * width..(start + image_rows.len()) * width) };
         let above = image_rows.start + radius - tile_rows.start;
         let input_tile = PaddedView::new(View::new(rows, width), radius).sub(
             radius - above..radius - above + tile_rows.len(),
@@ -286,9 +328,9 @@ impl MedianFilter {
     fn process_group<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, const N: usize>(
         &self,
         arch: impl Arch,
-        (image, (width, height), tile, first): (
+        (image, (width, height, buffer_rows), tile, first): (
             &Shared<P::Subpixel>,
-            (usize, usize),
+            (usize, usize, usize),
             &mut Tile<P::Subpixel>,
             usize,
         ),
@@ -314,9 +356,14 @@ impl MedianFilter {
         let tile_rows = tile.top..tile.top + solved_rows + diameter;
         let image_rows = inside(&tile_rows, height);
         let plane_len = image_rows.len() * image_cols.len();
-        // The rows the planes hold already, the original pixels of the tile
+        // The rows the planes hold already, the original pixels of a tile
         // above, moved to where this tile has them, and the rest copied out.
-        let kept = if held.first == first && held.cols == image_cols {
+        // Filtered a strip at a time, columns that read the same columns of
+        // the image may leave planes of a tile below, which hold no prefix.
+        let kept = if held.first == first
+            && held.cols == image_cols
+            && held.rows.start <= image_rows.start
+        {
             max(image_rows.start, held.rows.start)..min(image_rows.end, held.rows.end)
         } else {
             0..0
@@ -341,7 +388,7 @@ impl MedianFilter {
                 let values = planes
                     .each_mut()
                     .map(|plane| plane.next().expect("a row per row"));
-                let start = y * row_len + image_cols.start * channels;
+                let start = y % buffer_rows * row_len + image_cols.start * channels;
                 // SAFETY: no write-back reaches these pixels until this tile
                 // is done; see `InPlace`.
                 let pixels = unsafe { image.get(start..start + image_cols.len() * channels) };
@@ -420,7 +467,7 @@ impl MedianFilter {
     }
 }
 
-/// A worker's buffers: those every tile needs, and, for an image of several
+/// A worker's buffers: those every tile needs, for an image of several
 /// channels, the planes it copies a tile's channels into, with the part of
 /// the image they hold.
 struct WorkerScratch<O: OrdinalType, C: OrdinalType> {
@@ -437,59 +484,33 @@ struct Held {
     rows: Range<usize>,
 }
 
-/// The state of an in-place filter of an image of pixels `P` with ordinal
-/// type `O`, shared by the tasks that solve its tiles and write them back.
-///
-/// The image is split into rows ("bands") and columns of tiles. Tile
-/// `(band, column)` reads the image's original pixels within a radius of
-/// its output and solves into slot `band % ring_bands` of its column of the
-/// ring; the write-back of `(band, column)` then copies that slot over the
-/// tile's output pixels. So:
-///
-/// - A tile waits for the tile above it, which forwards it a row of
-///   solutions, and for the write-back of the tile `ring_bands` above it,
-///   which frees its slot: `tiles_waiting` counts those.
-/// - A write-back waits for every tile that reads the pixels it replaces:
-///   those up to `below` rows of tiles down, in the columns within `reach`.
-///   Each column goes down in order, so it waits for the tile `below` rows
-///   down in each of those columns (or the last), which `write_backs_waiting`
-///   counts.
-///
-/// Whichever task takes a count to zero starts the work that waited on it:
-/// a tile as a task of its own, unless it is the next of the column the task
-/// solves, and a write-back, a short copy, right away. The tasks reach the image, ring and forwarded rows through `Shared`, each
-/// only the parts these waits give it alone.
-struct InPlace<'a, P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
-    filter: &'a MedianFilter,
-    arch: A,
-    image: Shared<'a, P::Subpixel>,
-    /// Each filtered channel's plane of `ring_rows` rows of the image's
-    /// width, one after another.
-    ring: Shared<'a, P::Subpixel>,
-    /// Each column's row forwarded from tile to tile, for each filtered
-    /// channel.
-    forwarded: Shared<'a, [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]>,
-    pool: Mutex<Vec<WorkerScratch<O, P::Subpixel>>>,
+/// How an image splits into rows ("bands") and columns of tiles, and the
+/// ring its tiles solve into; see `InPlace`.
+#[derive(Clone, Copy)]
+struct Layout {
     width: usize,
     height: usize,
+    channels: usize,
+    /// Channels filtered: all but alpha.
+    filtered: usize,
+    radius: usize,
     tile_side: usize,
     bands: usize,
     columns: usize,
+    /// How many columns of tiles to either side, and rows of tiles below,
+    /// read a tile's output pixels.
     reach: usize,
     below: usize,
+    /// Rows of tiles, and rows of the image, the ring holds.
     ring_bands: usize,
     ring_rows: usize,
-    tiles_waiting: Vec<AtomicUsize>,
-    write_backs_waiting: Vec<AtomicUsize>,
-    ordinals: PhantomData<O>,
+    /// Rows of the image its buffer holds: row `y` is its row
+    /// `y % image_rows`, so that a buffer of fewer rows than the image can
+    /// hold the part of it being filtered.
+    image_rows: usize,
 }
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O, A> {
-    /// Whether a count of waits reaches zero with this one's end.
-    fn done(count: &AtomicUsize) -> bool {
-        count.fetch_sub(1, Ordering::AcqRel) == 1
-    }
-
+impl Layout {
     /// A band's output rows of the image.
     fn band_rows(&self, band: usize) -> Range<usize> {
         let top = band * (self.tile_side - 1);
@@ -507,10 +528,105 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
         band % self.ring_bands * (self.tile_side - 1)
     }
 
+    /// How many of the image's rows a band's tiles read: those of their
+    /// windows, which reach a radius below the row each forwards to the next,
+    /// and one more, which a tile of several channels copies too.
+    fn rows_read(&self, band: usize) -> usize {
+        let rows = self.band_rows(band);
+        let solved = rows.len() + usize::from(band + 1 < self.bands);
+        min(rows.start + solved + self.radius + 1, self.height)
+    }
+
+    /// The counts of what each tile and write-back waits for (see
+    /// `InPlace`), with each tile also waiting for its rows of the image to
+    /// arrive if `input`.
+    fn counters(&self, input: bool) -> (Vec<AtomicUsize>, Vec<AtomicUsize>) {
+        let (columns, reach, ring_bands) = (self.columns, self.reach, self.ring_bands);
+        let counters = |count: &dyn Fn(usize, usize) -> usize| {
+            (0..self.bands * columns)
+                .map(|i| AtomicUsize::new(count(i / columns, i % columns)))
+                .collect::<Vec<_>>()
+        };
+        (
+            counters(&|band, _| {
+                usize::from(band > 0) + usize::from(band >= ring_bands) + usize::from(input)
+            }),
+            counters(&|_, column| min(column + reach + 1, columns) - column.saturating_sub(reach)),
+        )
+    }
+}
+
+/// The buffers an in-place filter of an image of pixels `P` with ordinal
+/// type `O` needs besides the image: its ring, forwarded rows and workers'
+/// scratch.
+struct Buffers<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
+    ring: Vec<P::Subpixel>,
+    forwarded: Vec<[PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]>,
+    pool: Mutex<Vec<WorkerScratch<O, P::Subpixel>>>,
+}
+
+impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> Buffers<P, O> {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            ring: bytemuck::zeroed_vec(layout.filtered * layout.ring_rows * layout.width),
+            forwarded: bytemuck::zeroed_vec(layout.columns * layout.filtered),
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// The state of an in-place filter of an image of pixels `P` with ordinal
+/// type `O`, shared by the tasks that solve its tiles and write them back.
+///
+/// The image is split into rows ("bands") and columns of tiles. Tile
+/// `(band, column)` reads the image's original pixels within a radius of
+/// its output and solves into slot `band % ring_bands` of its column of the
+/// ring; the write-back of `(band, column)` then copies that slot over the
+/// tile's output pixels. So:
+///
+/// - A tile waits for the tile above it, which forwards it a row of
+///   solutions, and for the write-back of the tile `ring_bands` above it,
+///   which frees its slot: `tiles_waiting` counts those. Filtered a strip
+///   at a time, it also waits for its rows of the image to arrive.
+/// - A write-back waits for every tile that reads the pixels it replaces:
+///   those up to `below` rows of tiles down, in the columns within `reach`.
+///   Each column goes down in order, so it waits for the tile `below` rows
+///   down in each of those columns (or the last), which `write_backs_waiting`
+///   counts.
+///
+/// Whichever task takes a count to zero starts the work that waited on it:
+/// a tile as a task of its own, unless it is the next of the column the task
+/// solves, and a write-back, a short copy, right away. The tasks reach the
+/// image, ring and forwarded rows through `Shared`, each only the parts these
+/// waits give it alone.
+struct InPlace<'a, P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+    filter: &'a MedianFilter,
+    arch: A,
+    layout: Layout,
+    /// The image's rows, as `Layout::image_rows` places them.
+    image: Shared<'a, P::Subpixel>,
+    /// Each filtered channel's plane of `ring_rows` rows of the image's
+    /// width, one after another.
+    ring: Shared<'a, P::Subpixel>,
+    /// Each column's row forwarded from tile to tile, for each filtered
+    /// channel.
+    forwarded: Shared<'a, [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]>,
+    pool: &'a Mutex<Vec<WorkerScratch<O, P::Subpixel>>>,
+    tiles_waiting: &'a [AtomicUsize],
+    write_backs_waiting: &'a [AtomicUsize],
+}
+
+impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O, A> {
+    /// Whether a count of waits reaches zero with this one's end.
+    fn done(count: &AtomicUsize) -> bool {
+        count.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
     /// Takes a worker's buffers from the pool: those that hold the rows of
     /// `column`'s tile above, if any, so that its next tile keeps them.
     fn scratch(&self, column: usize) -> WorkerScratch<O, P::Subpixel> {
         let left = self
+            .layout
             .column_cols(column)
             .start
             .saturating_sub(self.filter.kernel.radius);
@@ -534,21 +650,22 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
     /// Solves a column's tiles from `band` down, as long as each next one is
     /// ready, with the same buffers, and starts what waited for them.
     fn tile<'s>(&'s self, scope: &rayon::Scope<'s>, mut band: usize, column: usize) {
-        let filtered = usize::from(P::CHANNEL_COUNT) - usize::from(P::HAS_ALPHA);
+        let layout = &self.layout;
+        let filtered = layout.filtered;
         let mut scratch = self.scratch(column);
         loop {
-            let rows = self.band_rows(band);
-            let cols = self.column_cols(column);
+            let rows = layout.band_rows(band);
+            let cols = layout.column_cols(column);
             let tile = Tile {
                 top: rows.start,
                 left: cols.start,
                 rows: rows.len(),
                 cols: cols.len(),
-                has_next: band + 1 < self.bands,
+                has_next: band + 1 < layout.bands,
                 ring: &self.ring,
-                width: self.width,
-                ring_rows: self.ring_rows,
-                ring_top: self.ring_top(band),
+                width: layout.width,
+                ring_rows: layout.ring_rows,
+                ring_top: layout.ring_top(band),
                 // SAFETY: only this column's tiles, one after another, reach
                 // its forwarded rows.
                 forwarded: unsafe {
@@ -559,30 +676,30 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
             self.filter.process_tile::<P, O>(
                 self.arch,
                 &self.image,
-                (self.width, self.height),
+                (layout.width, layout.height, layout.image_rows),
                 tile,
                 &mut scratch,
             );
 
             // The write-backs that waited for this tile: that `below` bands
             // up, or after a column's last tile, all those that waited for it.
-            let bands = if band + 1 < self.bands {
-                band.checked_sub(self.below).map_or(0..0, |up| up..up + 1)
+            let bands = if band + 1 < layout.bands {
+                band.checked_sub(layout.below).map_or(0..0, |up| up..up + 1)
             } else {
-                band.saturating_sub(self.below)..self.bands
+                band.saturating_sub(layout.below)..layout.bands
             };
             let columns =
-                column.saturating_sub(self.reach)..min(column + self.reach + 1, self.columns);
+                column.saturating_sub(layout.reach)..min(column + layout.reach + 1, layout.columns);
             for up in bands {
                 for left in columns.clone() {
-                    if Self::done(&self.write_backs_waiting[up * self.columns + left]) {
+                    if Self::done(&self.write_backs_waiting[up * layout.columns + left]) {
                         // A copy, too short to be worth a task of its own.
                         self.write_back(scope, up, left);
                     }
                 }
             }
-            let next = (band + 1) * self.columns + column;
-            if band + 1 < self.bands && Self::done(&self.tiles_waiting[next]) {
+            let next = (band + 1) * layout.columns + column;
+            if band + 1 < layout.bands && Self::done(&self.tiles_waiting[next]) {
                 band += 1;
             } else {
                 break;
@@ -594,25 +711,210 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
     /// Writes a tile's solutions back over its output pixels, and starts
     /// the tile that waited for its slot of the ring.
     fn write_back<'s>(&'s self, scope: &rayon::Scope<'s>, band: usize, column: usize) {
-        let channels = usize::from(P::CHANNEL_COUNT);
-        let cols = self.column_cols(column);
-        for (y, ring_row) in zip(self.band_rows(band), self.ring_top(band)..) {
-            let start = (y * self.width + cols.start) * channels;
+        let layout = &self.layout;
+        let channels = layout.channels;
+        let cols = layout.column_cols(column);
+        for (y, ring_row) in zip(layout.band_rows(band), layout.ring_top(band)..) {
+            let start = (y % layout.image_rows * layout.width + cols.start) * channels;
             // SAFETY: every tile that reads these pixels is done, and no
             // other write-back reaches them.
             let pixels = unsafe { self.image.get_mut(start..start + cols.len() * channels) };
             let plane = |k: usize| {
-                let start = (k * self.ring_rows + ring_row) * self.width + cols.start;
+                let start = (k * layout.ring_rows + ring_row) * layout.width + cols.start;
                 // SAFETY: the tile that solved this slot is done, and the
                 // next to use it waits for this write-back.
                 unsafe { self.ring.get(start..start + cols.len()) }
             };
             write_back::<P>(pixels, plane);
         }
-        let next = band + self.ring_bands;
-        if next < self.bands && Self::done(&self.tiles_waiting[next * self.columns + column]) {
+        let next = band + layout.ring_bands;
+        if next < layout.bands && Self::done(&self.tiles_waiting[next * layout.columns + column]) {
             scope.spawn(move |scope| self.tile(scope, next, column));
         }
+    }
+}
+
+/// A filter of an image that arrives, and is filtered in place, a strip of
+/// rows at a time, into a buffer of rows it lends out: row `y` of the image
+/// is row `y % buffer_rows()` of `buffer()`.
+pub trait StripDriver<C>: Send {
+    /// Rows of the image the buffer holds.
+    fn buffer_rows(&self) -> usize;
+    fn buffer(&self) -> &[C];
+    fn buffer_mut(&mut self) -> &mut [C];
+    /// Filters what it can once `rows` more rows of the image are in the
+    /// buffer, and returns how many rows from the top of the image are now
+    /// final.
+    fn commit(&mut self, rows: usize) -> usize;
+}
+
+/// The state of a filter of an image of pixels `P` with ordinal type `O`
+/// that arrives a strip at a time: an `InPlace` filter of a buffer of rows
+/// whose tiles also wait for their rows to arrive, run as far as the rows
+/// that have.
+struct Streaming<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+    filter: MedianFilter,
+    arch: A,
+    layout: Layout,
+    image: Vec<P::Subpixel>,
+    buffers: Buffers<P, O>,
+    tiles_waiting: Vec<AtomicUsize>,
+    write_backs_waiting: Vec<AtomicUsize>,
+    /// Rows of the image that have arrived.
+    arrived: usize,
+    /// How many of the buffer's first rows it repeats after its end, so
+    /// that the rows a grayscale tile reads, which it takes as one slice,
+    /// never wrap around; see `MedianFilter::process_gray`.
+    mirrored: usize,
+    /// The first band whose rows haven't all arrived.
+    next_band: usize,
+    /// Bands written back, all of them final.
+    finished_bands: usize,
+}
+
+impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Streaming<P, O, A> {
+    fn new(filter: MedianFilter, arch: A, width: usize, height: usize, strip_rows: usize) -> Self {
+        let mut layout = filter.layout::<P, O, A>(width, height);
+        // The rows a band's tiles read, from the first band not yet written
+        // back, which waits for the tiles `below` bands down, and a strip
+        // more, which arrives before the bands it completes are filtered:
+        // a whole number of strips, so that none wraps.
+        let written_rows = layout.tile_side - 1;
+        let rows = (layout.below + 2) * written_rows + layout.radius + 1 + strip_rows;
+        layout.image_rows = min(
+            rows.next_multiple_of(strip_rows),
+            height.next_multiple_of(strip_rows),
+        );
+        let (tiles_waiting, write_backs_waiting) = layout.counters(true);
+        let mirrored = if P::CHANNEL_COUNT == 1 && layout.image_rows < height {
+            layout.tile_side + 2 * layout.radius + 1
+        } else {
+            0
+        };
+        Self {
+            image: bytemuck::zeroed_vec((layout.image_rows + mirrored) * width * layout.channels),
+            mirrored,
+            buffers: Buffers::new(&layout),
+            filter,
+            arch,
+            layout,
+            tiles_waiting,
+            write_backs_waiting,
+            arrived: 0,
+            next_band: 0,
+            finished_bands: 0,
+        }
+    }
+}
+
+impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> StripDriver<P::Subpixel>
+    for Streaming<P, O, A>
+{
+    fn buffer_rows(&self) -> usize {
+        self.layout.image_rows
+    }
+
+    fn buffer(&self) -> &[P::Subpixel] {
+        let layout = &self.layout;
+        &self.image[..layout.image_rows * layout.width * layout.channels]
+    }
+
+    fn buffer_mut(&mut self) -> &mut [P::Subpixel] {
+        let layout = &self.layout;
+        &mut self.image[..layout.image_rows * layout.width * layout.channels]
+    }
+
+    fn commit(&mut self, rows: usize) -> usize {
+        let layout = self.layout;
+        let row_len = layout.width * layout.channels;
+        // Rows that arrived in the buffer's first rows, repeated after its end.
+        for y in self.arrived..self.arrived + rows {
+            let slot = y % layout.image_rows;
+            if slot < self.mirrored {
+                let start = slot * row_len;
+                self.image
+                    .copy_within(start..start + row_len, (layout.image_rows + slot) * row_len);
+            }
+        }
+        self.arrived += rows;
+        // The tiles of the bands whose rows have all arrived stop waiting
+        // for them, and those with nothing else to wait for start.
+        let mut ready = Vec::new();
+        while self.next_band < layout.bands && layout.rows_read(self.next_band) <= self.arrived {
+            for column in 0..layout.columns {
+                let i = self.next_band * layout.columns + column;
+                if InPlace::<P, O, A>::done(&self.tiles_waiting[i]) {
+                    ready.push((self.next_band, column));
+                }
+            }
+            self.next_band += 1;
+        }
+        if !ready.is_empty() {
+            let state = InPlace::<P, O, A> {
+                filter: &self.filter,
+                arch: self.arch,
+                layout,
+                image: Shared::new(&mut self.image),
+                ring: Shared::new(&mut self.buffers.ring),
+                forwarded: Shared::new(&mut self.buffers.forwarded),
+                pool: &self.buffers.pool,
+                tiles_waiting: &self.tiles_waiting,
+                write_backs_waiting: &self.write_backs_waiting,
+            };
+            rayon::scope(|scope| {
+                for (band, column) in ready {
+                    let state = &state;
+                    scope.spawn(move |scope| state.tile(scope, band, column));
+                }
+            });
+        }
+        // A band is final once all its columns are written back, which takes
+        // each of their counts to zero.
+        while self.finished_bands < layout.bands
+            && self.write_backs_waiting[self.finished_bands * layout.columns..][..layout.columns]
+                .iter()
+                .all(|count| count.load(Ordering::Acquire) == 0)
+        {
+            self.finished_bands += 1;
+        }
+        min(self.finished_bands * (layout.tile_side - 1), layout.height)
+    }
+}
+
+/// A `StripDriver` that leaves the image as it is, for a radius of zero or
+/// an empty image.
+pub struct Unfiltered<C> {
+    rows: usize,
+    buffer: Vec<C>,
+    arrived: usize,
+}
+
+impl<C: OrdinalType> Unfiltered<C> {
+    pub fn new(row_len: usize, strip_rows: usize) -> Self {
+        Self {
+            rows: strip_rows,
+            buffer: bytemuck::zeroed_vec(row_len * strip_rows),
+            arrived: 0,
+        }
+    }
+}
+
+impl<C: OrdinalType> StripDriver<C> for Unfiltered<C> {
+    fn buffer_rows(&self) -> usize {
+        self.rows
+    }
+
+    fn buffer(&self) -> &[C] {
+        &self.buffer
+    }
+
+    fn buffer_mut(&mut self) -> &mut [C] {
+        &mut self.buffer
+    }
+
+    fn commit(&mut self, rows: usize) -> usize {
+        self.arrived += rows;
+        self.arrived
     }
 }
 
