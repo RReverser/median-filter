@@ -12,7 +12,9 @@ window doesn't, but it used to be much slower.
 
 Compare [an example input](examples/rincon.png) filtered with a radius of 50
 by `examples/rincon.rs`, [with `imageproc`'s square window](examples/rincon.ref.png)
-and [with this crate's circular one](examples/rincon.out.png).
+and [with this crate's circular one](examples/rincon.out.png) or the paper examples:
+
+<img width="2038" height="738" alt="image" src="https://github.com/user-attachments/assets/0d76d602-c9a0-4e59-ac6f-5a7a925f6f72" />
 
 This crate implements Ben Weiss's
 [Fast Isotropic Median Filtering](https://doi.org/10.1145/3721238.3730763)
