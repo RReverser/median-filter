@@ -28,7 +28,7 @@ unsafe extern "C" {
 }
 
 /// The thread count of the Rayon pool the caller runs on, for the C++ filter
-/// to match, as in a pool built for a single-threaded comparison.
+/// to match.
 fn threads() -> u32 {
     u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX)
 }

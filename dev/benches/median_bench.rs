@@ -23,17 +23,6 @@ fn bench_median(c: &mut Criterion) {
 
     let radii = [3u32, 5, 10, 25, 50, 100];
 
-    // Each filter runs on all threads and on one: this crate on the Rayon pool
-    // it is called from, and the C++ code and ITK on as many threads as that
-    // pool has.
-    let pool = |threads| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-    };
-    let pools = [("", pool(0)), ("_1t", pool(1))];
-
     let mut group = c.benchmark_group("median_filter");
     group.sample_size(20);
     for r in radii {
@@ -43,59 +32,53 @@ fn bench_median(c: &mut Criterion) {
         #[cfg(feature = "itk")]
         let (check_u8, check_u16) = (std::sync::Once::new(), std::sync::Once::new());
 
-        for (suffix, pool) in &pools {
-            type Routine = Box<dyn FnMut() + Send>;
-            let mut bench = |name: &str, check: Option<&dyn Fn()>, setup: &dyn Fn() -> Routine| {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("{name}{suffix}"), r),
-                    &r,
-                    |b, _| {
-                        if let Some(check) = check {
-                            check();
-                        }
-                        b.iter_batched_ref(setup, |f| pool.install(f), BatchSize::LargeInput);
-                    },
-                );
-            };
-            bench("cpp", None, &|| {
-                Box::new(move || drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5))))
+        type Routine = Box<dyn FnMut() + Send>;
+        let mut bench = |name: &str, check: Option<&dyn Fn()>, setup: &dyn Fn() -> Routine| {
+            group.bench_with_input(BenchmarkId::new(name, r), &r, |b, _| {
+                if let Some(check) = check {
+                    check();
+                }
+                b.iter_batched_ref(setup, |f| f(), BatchSize::LargeInput);
             });
-            bench("cpp_u16", None, &|| {
-                Box::new(move || drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5))))
-            });
-            bench("rust", None, &|| {
-                let mut image = img_u8.clone();
-                Box::new(move || median_filter(black_box(&mut image), r).unwrap())
-            });
-            bench("rust_u16", None, &|| {
-                let mut image = img_u16.clone();
-                Box::new(move || median_filter(black_box(&mut image), r).unwrap())
-            });
-            #[cfg(feature = "itk")]
-            bench(
-                "itk",
-                Some(&|| {
-                    check_u8.call_once(|| {
-                        let mut ours = img_u8.clone();
-                        median_filter(&mut ours, r).unwrap();
-                        check(img_u8, &ours, r);
-                    })
-                }),
-                &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
-            );
-            #[cfg(feature = "itk")]
-            bench(
-                "itk_u16",
-                Some(&|| {
-                    check_u16.call_once(|| {
-                        let mut ours = img_u16.clone();
-                        median_filter(&mut ours, r).unwrap();
-                        check(img_u16, &ours, r);
-                    })
-                }),
-                &|| Box::new(move || drop(black_box(itk_median(img_u16, r)))),
-            );
-        }
+        };
+        bench("cpp", None, &|| {
+            Box::new(move || drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5))))
+        });
+        bench("cpp_u16", None, &|| {
+            Box::new(move || drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5))))
+        });
+        bench("rust", None, &|| {
+            let mut image = img_u8.clone();
+            Box::new(move || median_filter(black_box(&mut image), r).unwrap())
+        });
+        bench("rust_u16", None, &|| {
+            let mut image = img_u16.clone();
+            Box::new(move || median_filter(black_box(&mut image), r).unwrap())
+        });
+        #[cfg(feature = "itk")]
+        bench(
+            "itk",
+            Some(&|| {
+                check_u8.call_once(|| {
+                    let mut ours = img_u8.clone();
+                    median_filter(&mut ours, r).unwrap();
+                    check(img_u8, &ours, r);
+                })
+            }),
+            &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
+        );
+        #[cfg(feature = "itk")]
+        bench(
+            "itk_u16",
+            Some(&|| {
+                check_u16.call_once(|| {
+                    let mut ours = img_u16.clone();
+                    median_filter(&mut ours, r).unwrap();
+                    check(img_u16, &ours, r);
+                })
+            }),
+            &|| Box::new(move || drop(black_box(itk_median(img_u16, r)))),
+        );
     }
     group.finish();
 }

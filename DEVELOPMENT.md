@@ -197,10 +197,10 @@ sure a benchmark image is realistic, too: sorting costs depend on how many
 distinct values it has, and a badly converted image still filters correctly.
 
 `cargo bench` times this crate and the C++ reference, built with clang for
-the same target CPU, on `dev/examples/rincon.png` (2240×2240), on all threads
-and on one (the `_1t` benchmarks). The C++ code uses as many threads as the
-Rayon pool it's called from. Benchmark for the host CPU, as the crate's users
-would build it. To compare just this crate and the reference:
+the same target CPU, on `dev/examples/rincon.png` (2240×2240). The C++ code
+uses as many threads as the Rayon pool it's called from. Benchmark for the
+host CPU, as the crate's users would build it. To compare just this crate and
+the reference:
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench -- "rust|cpp"
