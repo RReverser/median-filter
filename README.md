@@ -51,7 +51,9 @@ SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 another target CPU to use its instructions. The only check at run time is for
 processors with slow `pdep`.
 
-### JavaScript
+### JavaScript / Wasm
+
+Try it in the [demo](https://median.rreverser.com), on your own images too.
 
 `js/index.js` exports `percentileFilter(imageData, radius, percentile = 0.5)`
 as its default. It filters the red, green and blue of an `ImageData` on a Web
