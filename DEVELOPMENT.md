@@ -170,6 +170,16 @@ pnpm build
 pnpm test
 ```
 
+The tests also run as WebAssembly under Node, against the C++ reference
+built with [Emscripten](https://emscripten.org), which translates its AVX2
+code to Wasm SIMD. That needs nightly Rust with `rust-src` and the
+`wasm32-unknown-emscripten` target, Emscripten 6.0.10 or newer, and the
+`wasm-bindgen` CLI as above, which Emscripten runs on the output:
+
+```bash
+cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
+```
+
 `pnpm demo` serves the demo locally, the same way CI deploys it from
 `main`; see `demo/wrangler.jsonc`. Deploying needs a Cloudflare API token
 with Workers Scripts Edit, stored as the repository secret
@@ -210,3 +220,10 @@ RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features med
 `pnpm bench` builds the JavaScript bindings, times them in Chromium on the
 same image, as RGBA `ImageData`, with and without relaxed SIMD, and writes
 the results to `target/wasm-bench.json`.
+
+The benchmarks run under Node as well, with the C++ reference built by
+Emscripten, as for the tests:
+
+```bash
+cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --bench median_bench -- "rust|cpp"
+```

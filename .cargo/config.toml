@@ -16,6 +16,31 @@ rustflags = [
     "-C", "link-arg=--export=__tls_base",
 ]
 
-# The Wasm module needs the standard library rebuilt with atomics.
+# Both Wasm targets need the standard library rebuilt with atomics.
 [unstable]
 build-std = ["panic_abort", "std"]
+
+# The tests and benchmarks of `median-filter-dev`, which links the C++
+# reference too, run under Node with `--target wasm32-unknown-emscripten`.
+# Emscripten runs `wasm-bindgen` on the output to bind the JS imports, and
+# runs `main` on a thread of its own so that it can start more on demand.
+[target.wasm32-unknown-emscripten]
+runner = "node"
+rustflags = [
+    "-C", "target-feature=+atomics,+bulk-memory,+simd128",
+    "-C", "link-arg=-sWASM_BINDGEN",
+    "-C", "link-arg=-Wno-experimental",
+    "-C", "link-arg=-sEXPORT_ES6",
+    "-C", "link-arg=-sMODULARIZE=instance",
+    "-C", "link-arg=-pthread",
+    "-C", "link-arg=-sPROXY_TO_PTHREAD",
+    "-C", "link-arg=-sEXIT_RUNTIME",
+    "-C", "link-arg=-sALLOW_MEMORY_GROWTH",
+    "-C", "link-arg=-sMAXIMUM_MEMORY=4GB",
+    "-C", "link-arg=-sNODERAWFS",
+    "-C", "link-arg=-sSTACK_SIZE=8MB",
+]
+
+# C dependencies, such as mimalloc, need atomics for the shared memory too.
+[env]
+CFLAGS_wasm32_unknown_emscripten = "-pthread"

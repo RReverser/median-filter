@@ -86,6 +86,18 @@ fn main() {
                     "tests/cpp/ordinal_transform_neon.cc",
                 ]);
             }
+            "wasm32" => {
+                // Emscripten translates the AVX2 code to Wasm SIMD. `cc`
+                // doesn't link its C++ standard library, as it does elsewhere.
+                println!("cargo:rustc-link-arg=-sDEFAULT_TO_CXX");
+                build.flag("-msimd128").flag("-mavx2").files([
+                    "tests/cpp/fast_isotropic_median_filter_avx2.cc",
+                    "tests/cpp/ordinal_transform_avx2.cc",
+                ]);
+                if has_feature("relaxed-simd") {
+                    build.flag("-mrelaxed-simd");
+                }
+            }
             _ => {}
         }
 
