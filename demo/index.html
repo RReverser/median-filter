@@ -82,6 +82,9 @@
   }
   .drop:hover span, .drop:has(:focus-visible) span, .drop.over span { opacity: 1; }
   figcaption { margin-top: 0.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  /* Two lines, whatever the result's text, so that the page's height, and
+     where it scrolls to, stay put as results change. */
+  #status { min-height: 2lh; }
 </style>
 <main>
   <h1><a href="https://github.com/RReverser/median-filter">Fast isotropic median filter</a></h1>
