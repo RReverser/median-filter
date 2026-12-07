@@ -131,6 +131,14 @@ fn main() {
             }
         }
 
+        // Thin LTO, as the benchmarks build this crate with. Only with clang:
+        // the linkers that link with it, lld and Emscripten's, do the LTO
+        // themselves, while GCC's needs its own linker plugin, and MSVC has
+        // no thin LTO.
+        if build.get_compiler().is_like_clang() {
+            build.flag("-flto=thin");
+        }
+
         build.compile("fast_median_cpp");
 
         // Cargo doesn't rerun build scripts when the target's flags change,
