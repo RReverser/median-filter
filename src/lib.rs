@@ -28,7 +28,7 @@
 //!
 //! The difference between the two types of filters can be seen in the paper example:
 //!
-//! <img width="2038" height="738" alt="image" src="https://github.com/user-attachments/assets/0d76d602-c9a0-4e59-ac6f-5a7a925f6f72" />
+//! ![image](https://github.com/user-attachments/assets/0d76d602-c9a0-4e59-ac6f-5a7a925f6f72)
 //!
 //! This crate implements Ben Weiss's
 //! [Fast Isotropic Median Filtering](https://doi.org/10.1145/3721238.3730763)
