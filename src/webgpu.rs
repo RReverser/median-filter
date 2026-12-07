@@ -24,8 +24,10 @@
 //! 8 bits, which limits the radius to [`GPU_MAX_RADIUS`]. Tiles are filtered
 //! in batches whose scratch memory fits the device's limits.
 //!
-//! The image is padded with zeros to whole tiles, and with the radius on
-//! each side, so the output matches [`crate::percentile_filter`]'s.
+//! As in the crate, the image is read where it is, with zeros beyond its
+//! edges, rather than from a padded copy, and a tile's channels are filtered
+//! in the same dispatch, so the output matches
+//! [`crate::percentile_filter`]'s.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -130,20 +132,20 @@ impl Variant {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Dims {
+    image_size: [u32; 2],
+    channels: u32,
     in_tile: u32,
     elements: u32,
     stride: u32,
-    tiles_x: u32,
+    tile_columns: u32,
     tile_base: u32,
-    in_width: u32,
-    out_width: u32,
     threshold: i32,
     percentile: i32,
     num_offsets: u32,
     omnigram_offset: i32,
     num_buckets: u32,
     scratch_stride: u32,
-    _pad: [u32; 3],
+    _pad: [u32; 2],
 }
 
 /// A percentile filter on a GPU device.
@@ -288,9 +290,9 @@ impl GpuFilter {
     ///
     /// Returns [`GpuError::RadiusTooLarge`] if `radius` is above
     /// [`GPU_MAX_RADIUS`], [`GpuError::InvalidPercentile`] if `percentile`
-    /// is outside `0.0..=1.0` or NaN, [`GpuError::ImageTooLarge`] if a
-    /// padded plane doesn't fit a storage buffer, and
-    /// [`GpuError::Readback`] if the result can't be read.
+    /// is outside `0.0..=1.0` or NaN, [`GpuError::ImageTooLarge`] if the
+    /// image doesn't fit a storage buffer, and [`GpuError::Readback`] or
+    /// [`GpuError::MappedRange`] if the result can't be read.
     pub async fn percentile_filter<P, Container>(
         &self,
         img: &mut ImageBuffer<P, Container>,
@@ -312,35 +314,29 @@ impl GpuFilter {
             return Ok(());
         }
         let bits = if size_of::<P::Subpixel>() == 1 { 8 } else { 16 };
+        let channels = u32::from(P::CHANNEL_COUNT);
+        let filtered = channels - u32::from(P::HAS_ALPHA);
         let plan = Plan::new(
             Variant::new(bits, radius),
             radius,
             percentile,
-            width,
-            height,
+            [width, height],
+            channels,
         );
-        if plan.plane_bytes() > self.binding_limit() {
+        let len = width as usize * height as usize * channels as usize;
+        // The output takes a word per sample, the most of any buffer.
+        if len as u64 * 4 > self.binding_limit() {
             return Err(GpuError::ImageTooLarge);
         }
 
-        let channels = usize::from(P::CHANNEL_COUNT);
-        let filtered = channels - usize::from(P::HAS_ALPHA);
-        let samples = &mut **img;
-        let samples = &mut samples[..width as usize * height as usize * channels];
-        for channel in 0..filtered {
-            let plane: Vec<u16> = samples
-                .iter()
-                .skip(channel)
-                .step_by(channels)
-                .map(|&v| v.into())
-                .collect();
-            let result = self.filter_plane(&plan, &plane).await?;
-            for (sample, &value) in samples
-                .iter_mut()
-                .skip(channel)
-                .step_by(channels)
-                .zip(&result)
-            {
+        // The image is read where it is, as the crate does, without a padded
+        // copy, and all its channels in one dispatch.
+        let samples = &mut (**img)[..len];
+        let result = self.filter_samples(&plan, &pack(samples), filtered).await?;
+        let channels = channels as usize;
+        let filtered = filtered as usize;
+        for (i, (sample, &value)) in samples.iter_mut().zip(&result).enumerate() {
+            if i % channels < filtered {
                 *sample = from_u32(value);
             }
         }
@@ -354,8 +350,14 @@ impl GpuFilter {
             .min(limits.max_buffer_size)
     }
 
-    /// Filters one channel, `width × height` values, and returns the result.
-    async fn filter_plane(&self, plan: &Plan, plane: &[u16]) -> Result<Vec<u32>, GpuError> {
+    /// Filters the first `filtered` channels of the image's packed samples,
+    /// and returns a word per sample, with those channels' results.
+    async fn filter_samples(
+        &self,
+        plan: &Plan,
+        packed: &[u32],
+        filtered: u32,
+    ) -> Result<Vec<u32>, GpuError> {
         let device = &self.device;
         let storage = wgpu::BufferUsages::STORAGE;
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -365,10 +367,11 @@ impl GpuFilter {
         });
         let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("median-filter input"),
-            contents: bytemuck::cast_slice(&plan.pad(plane)),
+            contents: bytemuck::cast_slice(packed),
             usage: storage,
         });
-        let output_size = u64::from(plan.dims.out_width) * u64::from(plan.out_height) * 4;
+        let [width, height] = plan.dims.image_size;
+        let output_size = u64::from(width) * u64::from(height) * u64::from(plan.dims.channels) * 4;
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("median-filter output"),
             size: output_size,
@@ -376,8 +379,9 @@ impl GpuFilter {
             mapped_at_creation: false,
         });
 
-        // Scratch for as many tiles at a time as fit.
-        let per_tile = plan.scratch_words_per_tile().into_iter().max().unwrap_or(1) * 4;
+        // Scratch for as many tiles at a time as fit, of each channel.
+        let per_tile =
+            plan.scratch_words_per_tile().into_iter().max().unwrap_or(1) * 4 * u64::from(filtered);
         let budget = self.binding_limit().min(SCRATCH_BUDGET);
         let batch = u32::try_from(budget / per_tile)
             .unwrap_or(u32::MAX)
@@ -386,7 +390,7 @@ impl GpuFilter {
         let scratch = plan.scratch_words_per_tile().map(|words| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("median-filter scratch"),
-                size: words * 4 * u64::from(batch),
+                size: words * 4 * u64::from(batch) * u64::from(filtered),
                 usage: storage,
                 mapped_at_creation: false,
             })
@@ -411,18 +415,10 @@ impl GpuFilter {
                 let [a, b, c, d] = &scratch;
                 let group = self.bind_group(&[&uniform, &params, &input, &output, a, b, c, d]);
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), 1, 1);
+                pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
             }
         }
-        let words = self.read_back(encoder, &output, output_size).await?;
-        let out_width = plan.dims.out_width as usize;
-        let width = plan.width as usize;
-        Ok(words
-            .chunks_exact(out_width)
-            .take(plan.height as usize)
-            .flat_map(|row| &row[..width])
-            .copied()
-            .collect())
+        self.read_back(encoder, &output, output_size).await
     }
 
     fn bind_group(&self, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
@@ -482,33 +478,34 @@ impl GpuFilter {
     }
 }
 
-/// A plane's geometry and the shader's parameters for it.
+/// An image's geometry and the shader's parameters for it.
 struct Plan {
     variant: Variant,
-    radius: u32,
-    width: u32,
-    height: u32,
-    out_height: u32,
-    in_height: u32,
     num_tiles: u32,
     dims: Dims,
     params: Vec<i32>,
 }
 
 impl Plan {
-    /// `ComputeFastIsotropicMedianFilterParams`, for padded planes.
+    /// `ComputeFastIsotropicMedianFilterParams`.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    fn new(variant: Variant, radius: u32, percentile: f32, width: u32, height: u32) -> Self {
+    fn new(
+        variant: Variant,
+        radius: u32,
+        percentile: f32,
+        image_size: [u32; 2],
+        channels: u32,
+    ) -> Self {
         let kernel = CircularKernel::new(radius as usize);
         let r = radius as i32;
         let tile = variant.out_tile;
-        let tiles_x = width.div_ceil(tile);
-        let tiles_y = height.div_ceil(tile);
+        let tile_columns = image_size[0].div_ceil(tile);
+        let tile_rows = image_size[1].div_ceil(tile);
         let in_tile = tile + 2 * radius;
         let it = in_tile as i32;
 
@@ -542,66 +539,29 @@ impl Plan {
         let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
         let rank = i32::from(rank);
         let block = 1 << variant.shift;
-        let stride = elements.next_multiple_of(OMNIGRAM_PAD);
         let num_buckets = elements.div_ceil(block);
         let seeds = 8 * variant.seeds_y;
-        let scratch_stride = (1u32 << variant.bits).max(seeds * num_buckets);
-        let out_width = tiles_x * tile;
-        let out_height = tiles_y * tile;
         Self {
             variant,
-            radius,
-            width,
-            height,
-            out_height,
-            in_height: out_height + 2 * radius,
-            num_tiles: tiles_x * tiles_y,
+            num_tiles: tile_columns * tile_rows,
             dims: Dims {
+                image_size,
+                channels,
                 in_tile,
                 elements,
-                stride,
-                tiles_x,
+                stride: elements.next_multiple_of(OMNIGRAM_PAD),
+                tile_columns,
                 tile_base: 0,
-                in_width: out_width + 2 * radius,
-                out_width,
                 threshold: kernel.threshold as i32,
                 percentile: rank,
                 num_offsets: 2 * radius + 1,
                 omnigram_offset: (rank >> variant.shift) - 1,
                 num_buckets,
-                scratch_stride,
-                _pad: [0; 3],
+                scratch_stride: (1u32 << variant.bits).max(seeds * num_buckets),
+                _pad: [0; 2],
             },
             params,
         }
-    }
-
-    /// The plane, with `radius` pixels of zeros around it and more on the
-    /// right and bottom to whole tiles, packed into words.
-    fn pad(&self, plane: &[u16]) -> Vec<u32> {
-        let (width, radius) = (self.width as usize, self.radius as usize);
-        let in_width = self.dims.in_width as usize;
-        let bits = self.variant.bits as usize;
-        let per_word = 32 / bits;
-        let mut padded = vec![0; usize::try_from(self.input_words()).unwrap_or(usize::MAX)];
-        for (y, row) in plane.chunks_exact(width).enumerate() {
-            for (x, &value) in row.iter().enumerate() {
-                let index = (y + radius) * in_width + x + radius;
-                padded[index / per_word] |= u32::from(value) << (index % per_word * bits);
-            }
-        }
-        padded
-    }
-
-    fn input_words(&self) -> u64 {
-        let pixels = u64::from(self.dims.in_width) * u64::from(self.in_height);
-        pixels.div_ceil(u64::from(32 / self.variant.bits))
-    }
-
-    /// The largest of the input and output planes, in bytes.
-    fn plane_bytes(&self) -> u64 {
-        let output = u64::from(self.dims.out_width) * u64::from(self.out_height);
-        (self.input_words() * 4).max(output * 4)
     }
 
     /// Words per tile of `scratch`, `values`, `omnigram` and `ordinal`.
@@ -614,6 +574,20 @@ impl Plan {
             u64::from(self.dims.in_tile).pow(2),
         ]
     }
+}
+
+/// Samples, packed into words.
+fn pack<S: OrdinalType>(samples: &[S]) -> Vec<u32> {
+    let per_word = 4 / size_of::<S>();
+    let bits = 8 * size_of::<S>();
+    samples
+        .chunks(per_word)
+        .map(|chunk| {
+            chunk.iter().enumerate().fold(0, |word, (i, &sample)| {
+                word | u32::from(sample.into()) << (i * bits)
+            })
+        })
+        .collect()
 }
 
 /// A sample from the shader's word, which holds one of `S`'s width.

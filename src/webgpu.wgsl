@@ -16,7 +16,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// One workgroup filters one output tile of one channel, from the input tile
+// One workgroup filters one channel of one output tile, from the input tile
 // around it, a radius wider on each side. `src/webgpu.rs` describes how this
 // differs from the CUDA code. The host replaces the `{{...}}` placeholders
 // with constants, so that workgroup arrays get fixed sizes and loops fixed
@@ -46,20 +46,22 @@ const WORKGROUP: u32 = 256u;
 const SENTINEL: u32 = 0x40004000u;
 
 struct Dims {
+    // The image's width and height, in pixels.
+    image_size: vec2<u32>,
+    // Samples per pixel, alpha included.
+    channels: u32,
     // Side of an input tile: OUT_TILE + 2 * radius.
     in_tile: u32,
     // Pixels of an input tile that some window covers: the omnigram's length.
     elements: u32,
     // `elements` rounded up to 128, a tile's stride in `values` and `omnigram`.
     stride: u32,
-    // Tiles in a row of the image.
-    tiles_x: u32,
-    // The first tile of this dispatch; workgroup `i` filters tile
-    // `tile_base + i`, with slot `i` of the scratch buffers.
+    // Output tiles in a row of the image.
+    tile_columns: u32,
+    // The first tile of this dispatch: workgroup (i, c) filters channel c of
+    // tile `tile_base + i`, with slot `c * num_workgroups.x + i` of the
+    // scratch buffers.
     tile_base: u32,
-    // Widths of the padded input and output planes, in pixels.
-    in_width: u32,
-    out_width: u32,
     // Squared distance from a window's center to its farthest pixel.
     threshold: i32,
     // One-based rank of the result within a window.
@@ -80,9 +82,9 @@ struct Dims {
 // as offsets from its center in the ordinal image, a 256-entry array each:
 // north, south, west and east.
 @group(0) @binding(1) var<storage, read> params: array<i32>;
-// The padded input plane, values packed into words.
+// The image's samples, packed into words.
 @group(0) @binding(2) var<storage, read> input: array<u32>;
-// The output plane, a value per word.
+// The filtered samples, one per word, where the image's are.
 @group(0) @binding(3) var<storage, read_write> output: array<u32>;
 // Per tile: the counting sort's table, then the seed pixels' histograms.
 @group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
@@ -103,7 +105,14 @@ var<workgroup> row_pivots: array<i32, SEEDS_Y * OUT_TILE>;
 var<workgroup> row_counts: array<i32, SEEDS_Y * OUT_TILE>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 
-fn read_input(index: u32) -> u32 {
+// The sample of input tile pixel `pixel` in channel `channel`, or zero beyond
+// the image's edges, which the image isn't padded with.
+fn read_input(in_origin: vec2<i32>, pixel: vec2<u32>, channel: u32) -> u32 {
+    let at = in_origin + vec2<i32>(pixel);
+    if any(at < vec2<i32>(0)) || any(vec2<u32>(at) >= dims.image_size) {
+        return 0u;
+    }
+    let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + channel;
     if BITS == 8u {
         return (input[index >> 2u] >> ((index & 3u) * 8u)) & 0xFFu;
     } else {
@@ -218,8 +227,11 @@ fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, i32>, count: ptr<fun
     return values[base + u32(solution + (dims.omnigram_offset << SHIFT))];
 }
 
-fn write_output(tile_origin: vec2<u32>, out_x: u32, out_y: u32, value: u32) {
-    output[(tile_origin.y + out_y) * dims.out_width + tile_origin.x + out_x] = value;
+fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32) {
+    let at = tile_origin + out;
+    if all(at < dims.image_size) {
+        output[(at.y * dims.image_size.x + at.x) * dims.channels + channel] = value;
+    }
 }
 
 fn seed_center(seed: u32, radius: u32) -> vec2<i32> {
@@ -228,26 +240,26 @@ fn seed_center(seed: u32, radius: u32) -> vec2<i32> {
     return vec2<i32>(i32(radius + out_x), i32(radius + out_y));
 }
 
-// Whether input tile pixel `index` is in some window, and if so, its
-// coordinates.
-fn tile_pixel(index: u32) -> vec3<u32> {
-    let in_tile = dims.in_tile;
-    let y = index / in_tile;
-    let x = index % in_tile;
-    let inset = u32(params[PARAM_INSETS + y]);
-    let covered = x >= inset && x < in_tile - inset;
-    return vec3<u32>(x, y, u32(covered));
+// Whether input tile pixel `pixel` is in some window.
+fn covered(pixel: vec2<u32>) -> bool {
+    let inset = u32(params[PARAM_INSETS + pixel.y]);
+    return pixel.x >= inset && pixel.x < dims.in_tile - inset;
 }
 
 @compute @workgroup_size(WORKGROUP)
-fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let slot = workgroup.x;
-    let tile = dims.tile_base + slot;
-    // Output tile's top left, in the output plane, and its input tile's, in
-    // the input plane, are the same: the input plane is padded by the radius.
-    let tile_origin = vec2<u32>(tile % dims.tiles_x, tile / dims.tiles_x) * OUT_TILE;
+fn main(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(num_workgroups) workgroups: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let tile = dims.tile_base + workgroup.x;
+    let channel = workgroup.y;
+    let slot = channel * workgroups.x + workgroup.x;
     let in_tile = dims.in_tile;
     let radius = (in_tile - OUT_TILE) / 2u;
+    // The output tile's top left in the image, and its input tile's.
+    let tile_origin = vec2<u32>(tile % dims.tile_columns, tile / dims.tile_columns) * OUT_TILE;
+    let in_origin = vec2<i32>(tile_origin) - i32(radius);
     let pixels = in_tile * in_tile;
     let scratch_base = slot * dims.scratch_stride;
     let base = slot * dims.stride;
@@ -263,9 +275,9 @@ fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
     }
     storageBarrier();
     for (var i = lid; i < pixels; i += WORKGROUP) {
-        let p = tile_pixel(i);
-        if p.z != 0u {
-            let value = read_input((tile_origin.y + p.y) * dims.in_width + tile_origin.x + p.x);
+        let pixel = vec2<u32>(i % in_tile, i / in_tile);
+        if covered(pixel) {
+            let value = read_input(in_origin, pixel, channel);
             atomicAdd(&scratch[scratch_base + value], 1u);
         }
     }
@@ -299,11 +311,11 @@ fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
     storageBarrier();
 
     for (var i = lid; i < pixels; i += WORKGROUP) {
-        let p = tile_pixel(i);
-        if p.z != 0u {
-            let value = read_input((tile_origin.y + p.y) * dims.in_width + tile_origin.x + p.x);
+        let pixel = vec2<u32>(i % in_tile, i / in_tile);
+        if covered(pixel) {
+            let value = read_input(in_origin, pixel, channel);
             let at = base + atomicAdd(&scratch[scratch_base + value], 1u);
-            omnigram[at] = p.y << 16u | p.x;
+            omnigram[at] = pixel.y << 16u | pixel.x;
             values[at] = value;
         }
     }
@@ -357,7 +369,7 @@ fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
         let seed_x = lid % SEEDS_X;
         let seed_y = lid / SEEDS_X;
         let out_x = SEED_OFFSET_X + seed_x * SPACING_X;
-        write_output(tile_origin, out_x, SEED_OFFSET_Y + seed_y * SPACING_Y, values[base + found]);
+        write_output(tile_origin, vec2<u32>(out_x, SEED_OFFSET_Y + seed_y * SPACING_Y), channel, values[base + found]);
         row_pivots[seed_y * OUT_TILE + out_x] = i32(bucket) - dims.omnigram_offset;
         row_counts[seed_y * OUT_TILE + out_x] = count;
     }
@@ -409,7 +421,7 @@ fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
                 count += i32(leading < pivot) - i32(trailing < pivot);
             }
             let center = vec2<i32>(i32(radius + out_x), i32(radius + out_y));
-            write_output(tile_origin, out_x, out_y, solve(base, center, &pivot, &count));
+            write_output(tile_origin, vec2<u32>(out_x, out_y), channel, solve(base, center, &pivot, &count));
             row_pivots[seed_y * OUT_TILE + out_x] = pivot;
             row_counts[seed_y * OUT_TILE + out_x] = count;
         }
@@ -451,7 +463,7 @@ fn main(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocation_i
                 count += i32(leading < pivot) - i32(trailing < pivot);
             }
             let center = vec2<i32>(i32(radius + out_x), i32(radius + out_y));
-            write_output(tile_origin, out_x, out_y, solve(base, center, &pivot, &count));
+            write_output(tile_origin, vec2<u32>(out_x, out_y), channel, solve(base, center, &pivot, &count));
         }
     }
 }
