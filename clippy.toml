@@ -1,0 +1,2 @@
+# Names the docs mention, besides the defaults.
+doc-valid-idents = ["AArch64", ".."]
