@@ -120,8 +120,7 @@
     <figure>
       <label class="drop" id="drop">
         <img id="input" src="../examples/rincon.png" alt="A beach with rocks under a cloudy sky">
-        <input id="file" type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp">
+        <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp">
         <span>Click or drop an image here</span>
       </label>
       <figcaption>Original</figcaption>
@@ -156,11 +155,29 @@
     };
     await load();
 
+    // Whether the browser decodes images of `type`: a `<picture>` only picks
+    // a `<source>` of a type it supports, which shows within a microtask.
+    const canDecode = async (type) => {
+      const picture = document.createElement('picture');
+      const source = document.createElement('source');
+      const img = document.createElement('img');
+      source.srcset = 'data:,x';
+      source.type = type;
+      picture.append(source, img);
+      await 0;
+      return img.currentSrc !== '';
+    };
+    // Every browser decodes the formats already accepted; add the others
+    // this one does.
+    const optional = ['image/avif', 'image/jxl', 'image/heic', 'image/heif', 'image/tiff'];
+    const supported = await Promise.all(optional.map(canDecode));
+    file.accept += optional.filter((_, i) => supported[i]).map((type) => `,${type}`).join('');
+    const types = file.accept.split(',');
+
     // A custom image, chosen or dropped onto the original.
     const open = async (chosen) => {
-      // Only formats every current browser decodes, as the picker offers.
-      if (!file.accept.split(',').includes(chosen?.type)) {
-        if (chosen) status.textContent = `Can't open ${chosen.name}: use PNG, JPEG, GIF, WebP, AVIF or BMP.`;
+      if (!types.includes(chosen?.type)) {
+        if (chosen) status.textContent = `Your browser can't open ${chosen.name}.`;
         return;
       }
       const previous = input.src;
