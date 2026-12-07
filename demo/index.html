@@ -135,74 +135,6 @@
   if (crossOriginIsolated) {
     const { default: percentileFilter, maxRadius, relaxedSimd } = await import('../js/index.js');
 
-    // The shown original's pixels, and an empty output of its size.
-    let image;
-    const load = async () => {
-      await input.decode();
-      const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
-      const context = canvas.getContext('2d');
-      context.drawImage(input, 0, 0);
-      image = context.getImageData(0, 0, canvas.width, canvas.height);
-      output.width = image.width;
-      output.height = image.height;
-    };
-    await load();
-
-    // Whether the browser decodes images of `type`: a `<picture>` only picks
-    // a `<source>` of a type it supports, which shows within a microtask.
-    const canDecode = async (type) => {
-      const picture = document.createElement('picture');
-      const source = document.createElement('source');
-      const img = document.createElement('img');
-      source.srcset = 'data:,x';
-      source.type = type;
-      picture.append(source, img);
-      await 0;
-      return img.currentSrc !== '';
-    };
-    // Every browser decodes the formats already accepted; add the others
-    // this one does.
-    const optional = ['image/avif', 'image/jxl', 'image/heic', 'image/heif', 'image/tiff'];
-    const supported = await Promise.all(optional.map(canDecode));
-    file.accept += optional.filter((_, i) => supported[i]).map((type) => `,${type}`).join('');
-    const types = file.accept.split(',');
-
-    // A custom image, chosen or dropped onto the original.
-    const open = async (chosen) => {
-      if (!types.includes(chosen?.type)) {
-        if (chosen) status.textContent = `Your browser can't open ${chosen.name}.`;
-        return;
-      }
-      const previous = input.src;
-      input.src = URL.createObjectURL(chosen);
-      input.alt = chosen.name;
-      try {
-        await load();
-        if (previous.startsWith('blob:')) URL.revokeObjectURL(previous);
-        status.textContent = 'Filtering…';
-        run();
-      } catch (error) {
-        URL.revokeObjectURL(input.src);
-        input.src = previous;
-        status.textContent = `Couldn't open ${chosen.name}: ${error}`;
-      }
-    };
-    file.onchange = () => {
-      open(file.files[0]);
-      // So that choosing the same file again opens it again.
-      file.value = '';
-    };
-    drop.ondragover = (event) => {
-      event.preventDefault();
-      drop.classList.add('over');
-    };
-    drop.ondragleave = () => drop.classList.remove('over');
-    drop.ondrop = (event) => {
-      event.preventDefault();
-      drop.classList.remove('over');
-      open(event.dataTransfer.files[0]);
-    };
-
     // How the filter runs here, for the timings.
     const setup = `on ${navigator.hardwareConcurrency} threads with ${
       relaxedSimd ? 'relaxed SIMD' : 'SIMD128'}`;
@@ -253,9 +185,79 @@
       percentileValue.value = percentile.value;
       later();
     };
-    radius.disabled = percentile.disabled = false;
-    status.textContent = 'Filtering…';
-    run();
+
+    // The original shown: its address and description, and its pixels.
+    let shown = { src: input.src, alt: input.alt };
+    let image;
+    // Reads the pixels of each original that loads, the first one included,
+    // into an empty output of its size, and filters them.
+    input.onload = () => {
+      // The last original, put back after one that failed to load.
+      if (image && input.src === shown.src) return;
+      if (shown.src.startsWith('blob:') && shown.src !== input.src) URL.revokeObjectURL(shown.src);
+      shown = { src: input.src, alt: input.alt };
+      const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
+      const context = canvas.getContext('2d');
+      context.drawImage(input, 0, 0);
+      image = context.getImageData(0, 0, canvas.width, canvas.height);
+      output.width = image.width;
+      output.height = image.height;
+      radius.disabled = percentile.disabled = false;
+      status.textContent = 'Filtering…';
+      run();
+    };
+    input.onerror = () => {
+      status.textContent = `Couldn't open ${input.alt}.`;
+      URL.revokeObjectURL(input.src);
+      input.src = shown.src;
+      input.alt = shown.alt;
+    };
+    // The first original may have loaded before this script ran.
+    if (input.complete) input.onload();
+
+    // Whether the browser decodes images of `type`: a `<picture>` only picks
+    // a `<source>` of a type it supports, which shows within a microtask.
+    const canDecode = async (type) => {
+      const picture = document.createElement('picture');
+      const source = document.createElement('source');
+      const img = document.createElement('img');
+      source.srcset = 'data:,x';
+      source.type = type;
+      picture.append(source, img);
+      await 0;
+      return img.currentSrc !== '';
+    };
+    // Every browser decodes the formats already accepted; add the others
+    // this one does.
+    const optional = ['image/avif', 'image/jxl', 'image/heic', 'image/heif', 'image/tiff'];
+    const supported = await Promise.all(optional.map(canDecode));
+    file.accept += optional.filter((_, i) => supported[i]).map((type) => `,${type}`).join('');
+    const types = file.accept.split(',');
+
+    // A custom image, chosen or dropped onto the original.
+    const open = (chosen) => {
+      if (!types.includes(chosen?.type)) {
+        if (chosen) status.textContent = `Your browser can't open ${chosen.name}.`;
+        return;
+      }
+      input.src = URL.createObjectURL(chosen);
+      input.alt = chosen.name;
+    };
+    file.onchange = () => {
+      open(file.files[0]);
+      // So that choosing the same file again opens it again.
+      file.value = '';
+    };
+    drop.ondragover = (event) => {
+      event.preventDefault();
+      drop.classList.add('over');
+    };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (event) => {
+      event.preventDefault();
+      drop.classList.remove('over');
+      open(event.dataTransfer.files[0]);
+    };
   } else {
     status.textContent =
       'This page must be served with cross-origin isolation headers to run the filter.';
