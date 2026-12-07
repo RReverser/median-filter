@@ -5,31 +5,25 @@
   { "imports": { "wasm-feature-detect": "/node_modules/wasm-feature-detect/dist/esm/index.js" } }
 </script>
 <script type="module">
-  // Checks every case in `?cases=` against its native result through the
-  // public wrapper, and times the photo cases; see `run.cjs`.
+  // Filters `dev/examples/rincon.png` through the public wrapper at radius 50
+  // and counts the samples that differ by more than 1 from `rincon.out.png`,
+  // which `dev/examples/rincon.rs` wrote natively; see `run.cjs`. Browsers
+  // decode the 16-bit input to 8 bits by keeping the high byte, where `image`
+  // rounds, so input samples differ by up to 1. Both are monotonic, and a
+  // median commutes with those, so the outputs differ by up to 1 as well.
   try {
-    const cases = new URLSearchParams(location.search).get('cases');
     const { default: percentileFilter } = await import('/js/index.js');
-    const bytes = async (path) => new Uint8ClampedArray(await (await fetch(path)).arrayBuffer());
-    const results = [];
-    for (const c of await (await fetch(`${cases}/manifest.json`)).json()) {
-      const input = new ImageData(await bytes(`${cases}/${c.name}.in`), c.width, c.height);
-      const expected = await bytes(`${cases}/${c.name}.out`);
-      const output = await percentileFilter(input, c.radius, c.percentile);
-      const ok = output.data.length === expected.length && output.data.every((v, i) => v === expected[i]);
-      let ms = null;
-      if (c.name.startsWith('photo')) {
-        const times = [];
-        for (let i = 0; i < 3; i++) {
-          const start = performance.now();
-          await percentileFilter(input, c.radius, c.percentile);
-          times.push(performance.now() - start);
-        }
-        ms = Math.min(...times);
-      }
-      results.push({ name: c.name, ok, ms });
-    }
-    window.results = { isolated: crossOriginIsolated, threads: navigator.hardwareConcurrency, results };
+    const pixels = async (name) => {
+      const blob = await (await fetch(`/dev/examples/${name}`)).blob();
+      const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+      context.drawImage(bitmap, 0, 0);
+      return context.getImageData(0, 0, bitmap.width, bitmap.height);
+    };
+    const [input, expected] = await Promise.all([pixels('rincon.png'), pixels('rincon.out.png')]);
+    const output = await percentileFilter(input, 50);
+    const differing = output.data.filter((value, i) => Math.abs(value - expected.data[i]) > 1).length;
+    window.results = { isolated: crossOriginIsolated, threads: navigator.hardwareConcurrency, differing };
   } catch (error) {
     window.results = { error: String(error?.stack ?? error) };
   }

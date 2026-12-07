@@ -13,16 +13,16 @@ publish = false
 itk = []
 
 [dependencies]
-median-filter = { path = ".." }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rayon = "1.12.0"
-rand = { version = "0.10.4", default-features = false }
 
 [build-dependencies]
 cc = "1.12.0"
 cmake = "0.1.58"
 
 [dev-dependencies]
+median-filter = { path = ".." }
+rand = { version = "0.10.4", default-features = false }
 # For `examples/rincon.rs` to show a square window's output beside this crate's.
 imageproc = { version = "0.27.0", default-features = false, features = ["rayon"] }
 proptest = { version = "1.12.0", features = ["attr-macro"] }

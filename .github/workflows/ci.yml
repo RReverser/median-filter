@@ -80,15 +80,12 @@ jobs:
       - run: cargo test --test sort_overflow --test proptest_median
 
   wasm:
-    # The JavaScript bindings in Chromium, threads included, against native
-    # results, with each of the two builds `pnpm build` makes: with relaxed
+    # The JavaScript bindings in Chromium, threads included, against a native
+    # result, with each of the two builds `pnpm build` makes: with relaxed
     # SIMD, which Chromium has, and with fixed-width SIMD alone, for engines
     # without it.
     name: Wasm
     runs-on: ubuntu-latest
-    # The native cases too, so they share the toolchain with the modules.
-    env:
-      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-unknown

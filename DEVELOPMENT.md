@@ -159,8 +159,10 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release
 `pnpm build` builds the WebAssembly module twice, with and without
 relaxed SIMD, and `js/index.js` loads whichever the browser supports. It
 needs nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target,
-plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `pnpm test` runs
-the same cases in Chromium, with both builds:
+plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `pnpm test`
+filters `dev/examples/rincon.png` through `js/index.js` in Chromium, with
+both builds, and compares the result with `rincon.out.png`, which
+`dev/examples/rincon.rs` writes natively:
 
 ```bash
 pnpm build

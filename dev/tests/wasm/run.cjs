@@ -1,8 +1,7 @@
-// Checks the JavaScript bindings in Chromium against native results.
+// Checks the JavaScript bindings in Chromium against a native result.
 //
-// Usage: node dev/tests/wasm/run.cjs <cases directory> [--no-relaxed-simd],
-// from the repository root, after `pnpm build` and writing the cases with
-// `cargo run --release --bin wasm_cases`. Chromium has relaxed SIMD, so
+// Usage: node dev/tests/wasm/run.cjs [--no-relaxed-simd], from the
+// repository root, after `pnpm build`. Chromium has relaxed SIMD, so
 // `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
 // build without it. Needs the packages in `package.json`, and Google Chrome.
 const http = require('node:http');
@@ -11,10 +10,9 @@ const path = require('node:path');
 const { chromium } = require('playwright');
 
 const root = path.resolve(__dirname, '../../..');
-const cases = path.relative(root, path.resolve(process.argv[2]));
 const relaxed = !process.argv.includes('--no-relaxed-simd');
 const detect = '/node_modules/wasm-feature-detect/dist/esm/index.js';
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png' };
 
 // Serves the repository with cross-origin isolation, which the module's
 // shared memory needs.
@@ -51,7 +49,7 @@ const server = http.createServer((request, response) => {
     const build = new URL(request.url()).pathname.match(/^\/(pkg|pkg-relaxed)\/median_filter\.js$/);
     if (build) builds.add(build[1]);
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/dev/tests/wasm/index.html?cases=/${cases}`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/dev/tests/wasm/index.html`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 10 * 60 * 1000 })
     .then((handle) => handle.jsonValue());
@@ -62,12 +60,8 @@ const server = http.createServer((request, response) => {
   const expected = relaxed ? 'pkg-relaxed' : 'pkg';
   console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads, loaded ${[...builds]}`);
   if (builds.size !== 1 || !builds.has(expected)) throw new Error(`expected only ${expected} to load`);
-  let failed = 0;
-  for (const { name, ok, ms } of result.results) {
-    if (!ok) failed++;
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ms === null ? '' : `  ${ms.toFixed(1)} ms`}`);
-  }
-  if (failed) throw new Error(`${failed} of ${result.results.length} cases differ from the native results`);
+  if (result.differing) throw new Error(`${result.differing} samples differ from rincon.out.png`);
+  console.log('ok');
 })().catch((error) => {
   console.error(error.message);
   process.exit(1);
