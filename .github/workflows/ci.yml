@@ -25,6 +25,10 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    env:
+      # Keeps `.cargo/config.toml`'s `target-cpu=native` off build scripts,
+      # which may be restored from a cache built on another processor.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
         with:
