@@ -6,7 +6,7 @@
   "exports": "./js/index.js",
   "scripts": {
     "build": "pnpm build:simd128 && pnpm build:relaxed-simd",
-    "build:simd128": "cargo +nightly build --release --lib --target wasm32-unknown-unknown -Z build-std=panic_abort,std --target-dir target/pkg && wasm-bindgen --target web --out-dir pkg target/pkg/wasm32-unknown-unknown/release/median_filter.wasm",
+    "build:simd128": "cargo +nightly build --release --lib --target wasm32-unknown-unknown -Z build-std=panic_abort,std && wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/median_filter.wasm",
     "build:relaxed-simd": "cargo +nightly build --release --lib --target wasm32-unknown-unknown -Z build-std=panic_abort,std --target-dir target/pkg-relaxed --config \"target.wasm32-unknown-unknown.rustflags=['-C', 'target-feature=+relaxed-simd']\" && wasm-bindgen --target web --out-dir pkg-relaxed target/pkg-relaxed/wasm32-unknown-unknown/release/median_filter.wasm",
     "demo": "wrangler dev",
     "bench": "pnpm build && node benches/wasm/run.cjs target/wasm-bench.json",
