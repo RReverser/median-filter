@@ -125,12 +125,12 @@
     </figure>
     <figure>
       <canvas id="output" width="1" height="1"></canvas>
-      <figcaption id="status">Loading…</figcaption>
+      <figcaption id="caption">Loading…</figcaption>
     </figure>
   </div>
 </main>
 <script type="module">
-  import { default: percentileFilter, maxRadius, relaxedSimd } from '../js/index.js';
+  import percentileFilter, { maxRadius, relaxedSimd } from '../js/index.js';
 
   // How the filter runs here.
   threads.textContent = navigator.hardwareConcurrency;
@@ -158,10 +158,10 @@
         // A result for an image since replaced is dropped.
         if (source === image) {
           output.getContext('2d').putImageData(result, 0, 0);
-          status.textContent = `Filtered in ${ms.toFixed(0)} ms`;
+          caption.textContent = `Filtered in ${ms.toFixed(0)} ms`;
         }
       } catch (error) {
-        status.textContent = `Failed: ${error}`;
+        caption.textContent = `Failed: ${error}`;
       }
     } while (again);
     running = false;
@@ -200,11 +200,11 @@
     output.width = image.width;
     output.height = image.height;
     radius.disabled = percentile.disabled = false;
-    status.textContent = 'Filtering…';
+    caption.textContent = 'Filtering…';
     run();
   };
   input.onerror = () => {
-    status.textContent = `Couldn't open ${input.alt}.`;
+    caption.textContent = `Couldn't open ${input.alt}.`;
     URL.revokeObjectURL(input.src);
     input.src = shown.src;
     input.alt = shown.alt;
