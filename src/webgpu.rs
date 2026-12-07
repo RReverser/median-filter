@@ -99,7 +99,7 @@ struct Variant {
 }
 
 impl Variant {
-    /// The CUDA code's choices: `IdealOutputTileSize`, and the quantization
+    /// The CUDA code's choices: `IdealOutputTileSize`, and the block size
     /// and seed grid `FastIsotropicMedianFilter` picks.
     const fn new(bits: u32, radius: u32) -> Self {
         let out_tile = match (bits, radius) {
@@ -144,10 +144,9 @@ struct Dims {
     tile_base: u32,
     threshold: i32,
     percentile: i32,
-    omnigram_offset: i32,
     num_blocks: u32,
     scratch_stride: u32,
-    _pad: [u32; 3],
+    _pad: [u32; 4],
 }
 
 /// A percentile filter on a GPU device.
@@ -537,10 +536,9 @@ impl Plan {
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
                 percentile: rank,
-                omnigram_offset: (rank >> variant.shift) - 1,
                 num_blocks,
                 scratch_stride: (1u32 << variant.bits).max(seeds * num_blocks),
-                _pad: [0; 3],
+                _pad: [0; 4],
             },
             insets,
         }

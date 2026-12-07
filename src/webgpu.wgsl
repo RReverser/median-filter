@@ -68,8 +68,6 @@ struct Dims {
     threshold: i32,
     // One-based rank of the result within a window.
     percentile: i32,
-    // Omnigram blocks below the lowest that quantized ordinals tell apart.
-    omnigram_offset: i32,
     // Omnigram blocks, rounded up.
     num_blocks: u32,
     // A tile's stride in `scratch`.
@@ -89,7 +87,7 @@ struct Dims {
 @group(0) @binding(5) var<storage, read_write> values: array<u32>;
 // Per tile: the sorted pixels' coordinates.
 @group(0) @binding(6) var<storage, read_write> omnigram: array<u32>;
-// Per tile: the quantized ordinal of each input tile pixel.
+// Per tile: the ordinal block of each input tile pixel.
 @group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
 
 // The seed rows' pivots and counts.
@@ -132,11 +130,10 @@ fn nth_set_bit(mask: u32, n: i32) -> u32 {
     return countTrailingZeros(m);
 }
 
-// Where window `center`'s pixels in quantized block `pivot` are, as a
-// bitmask.
-fn block_bits(base: u32, pivot: i32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
+// Where window `center`'s pixels in omnigram block `block` are, as a bitmask.
+fn block_bits(base: u32, block: i32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
     var bits: array<u32, BLOCK_WORDS>;
-    let start = base + u32((pivot + dims.omnigram_offset) << SHIFT);
+    let start = base + (u32(block) << SHIFT);
     for (var w = 0u; w < BLOCK_WORDS; w++) {
         var mask = 0u;
         for (var b = 0u; b < WORD_BITS; b++) {
@@ -155,8 +152,8 @@ fn popcount_bits(bits: array<u32, BLOCK_WORDS>) -> i32 {
     return i32(total);
 }
 
-// After a window moves and `count` holds how many of its pixels have quantized
-// ordinals below `pivot`, scans the omnigram block by block from the pivot to
+// After a window moves and `count` holds how many of its pixels are in blocks
+// below `pivot`, scans the omnigram block by block from the pivot to
 // the one with the result, finds the result in it, and returns its value. Then
 // moves the pivot and count to the block boundary nearest the result, for the
 // next window.
@@ -193,10 +190,10 @@ fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, i32>, count: ptr<fun
         nth -= n;
         word++;
     }
-    let solution = (u32(*pivot + dims.omnigram_offset) << SHIFT) + word * WORD_BITS + nth_set_bit(bits[word], nth);
+    let solution = (u32(*pivot) << SHIFT) + word * WORD_BITS + nth_set_bit(bits[word], nth);
     // If the result is in the block's second half, the next window starts
-    // from the block's end, unless the quantized pivot would overflow.
-    if word >= BLOCK_WORDS / 2u && (BLOCK_WORDS > 2u || *pivot < 255) {
+    // from the block's end.
+    if word >= BLOCK_WORDS / 2u {
         *count += popcount_bits(bits);
         *pivot += 1;
     }
@@ -383,17 +380,17 @@ fn main(
         }
         write_output(tile_origin, out, channel, values[base + found]);
         let row = lid / SEEDS.x * OUT_TILE + out.x;
-        row_pivots[row] = i32(block) - dims.omnigram_offset;
+        row_pivots[row] = i32(block);
         row_counts[row] = count;
     }
 
-    // The ordinal image: each pixel's block in the omnigram, offset so that
-    // the blocks that can hold results fit in [0, 255]. Pixels outside every
-    // window are left as they are, since nothing reads them.
+    // The ordinal image: each pixel's block in the omnigram, unquantized, as
+    // in the crate: the CUDA code clamps blocks to the 256 around those that
+    // can hold results, to fit bytes, but a word per pixel holds any. Pixels
+    // outside every window are left as they are, since nothing reads them.
     for (var i = lid; i < dims.elements; i += WORKGROUP) {
-        let q = clamp(i32(i >> SHIFT) - dims.omnigram_offset, 0, 255);
         let pixel = unpack_coord(omnigram[base + i]);
-        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = u32(q);
+        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
     }
     // For the ordinal image, and for the seeds' pivots and counts.
     storageBarrier();
