@@ -62,7 +62,7 @@ config:
     xyChart:
       plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
-xychart-beta
+xychart
   x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
   y-axis "Time (ms)" 0 --> 250
   line "median-filter, 8-bit" [31.2, 29.1, 34.7, 39.3, 55.3, 142.3]
@@ -115,7 +115,7 @@ config:
     xyChart:
       plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
-xychart-beta
+xychart
   x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
   y-axis "Time (ms)" 0 --> 300
   line "median-filter, 8-bit" [55.1, 53.1, 65.4, 69.5, 94.6, 167.0]
