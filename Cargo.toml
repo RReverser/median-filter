@@ -65,3 +65,8 @@ lto = "thin"
 
 [profile.test]
 opt-level = 2
+
+[lints.cargo]
+# The published crate leaves out the build script, which only tests use, and
+# with it the only use of its optional build dependencies.
+unused_dependencies = "allow"
