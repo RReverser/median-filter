@@ -36,9 +36,8 @@ pub fn max_radius() -> u32 {
 ///
 /// # Errors
 ///
-/// Throws if `image` holds a different number of pixels than its size says,
-/// if `radius` is above the largest the filter supports, or if `percentile`
-/// is outside `0.0..=1.0` or NaN.
+/// Throws if `radius` is above the largest the filter supports, or if
+/// `percentile` is outside `0.0..=1.0` or NaN.
 #[wasm_bindgen(js_name = percentileFilter)]
 pub fn percentile_filter_image_data(
     image: &ImageData,
