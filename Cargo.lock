@@ -446,7 +446,6 @@ dependencies = [
  "oorandom",
  "page_size",
  "plotters",
- "rayon",
  "regex",
  "serde",
  "serde_json",

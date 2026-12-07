@@ -26,7 +26,8 @@ cmake = "0.1.58"
 # For `examples/rincon.rs` to show a square window's output beside this crate's.
 imageproc = { version = "0.27.0", default-features = false, features = ["rayon"] }
 proptest = { version = "1.12.0", features = ["attr-macro"] }
-criterion = "0.8.2"
+# Without Rayon, which it refuses on Wasm.
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "plotters"] }
 color-backtrace = "0.7.4"
 ctor = "1.0.14"
 tracing-subscriber = "0.3.23"
