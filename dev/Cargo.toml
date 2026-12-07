@@ -11,6 +11,8 @@ publish = false
 # `benches/median_bench.rs` too. Needs ITK and CMake, which finds ITK with
 # `find_package`; see `benches/itk/`.
 itk = []
+# Tests the WebGPU prototype, in `tests/webgpu.rs`, against the CPU filter.
+webgpu = ["median-filter/webgpu"]
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
@@ -42,6 +44,7 @@ bytemuck = "1.25.2"
 # no release can yet.
 zune-jpeg = { git = "https://github.com/etemesi254/zune-image", rev = "5a5162eca0bc7b38727640a6626bace02666d083" }
 zune-core = { git = "https://github.com/etemesi254/zune-image", rev = "5a5162eca0bc7b38727640a6626bace02666d083" }
+pollster = "1.0.3"
 
 [[bench]]
 name = "median_bench"

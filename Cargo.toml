@@ -28,6 +28,12 @@ itertools = "0.15.0"
 tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
 atomic-waker = "1.1.2"
+wgpu = { version = "31.0.1", optional = true }
+
+[features]
+# `webgpu::GpuFilter`, a prototype port of the C++ reference's CUDA filter to
+# WebGPU, through `wgpu`.
+webgpu = ["dep:wgpu", "bytemuck/derive"]
 
 [dev-dependencies]
 rand = { version = "0.10.4", default-features = false }

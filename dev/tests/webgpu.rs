@@ -1,0 +1,96 @@
+//! The WebGPU prototype gives the same output as the CPU filter. Needs a GPU
+//! adapter, such as Mesa's software Vulkan driver, lavapipe:
+//!
+//! ```bash
+//! cargo test --release -p median-filter-dev --features webgpu --test webgpu
+//! ```
+#![cfg(feature = "webgpu")]
+
+use image::{ImageBuffer, Luma, Pixel, Primitive, Rgba};
+use median_filter::percentile_filter;
+use median_filter::webgpu::GpuFilter;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
+use std::sync::LazyLock;
+
+static GPU: LazyLock<GpuFilter> =
+    LazyLock::new(|| pollster::block_on(GpuFilter::new()).expect("a GPU adapter"));
+
+/// Pseudo-random samples, the same on every run.
+fn samples<T: Primitive>(len: usize, seed: u64) -> Vec<T> {
+    let mut random = SmallRng::seed_from_u64(seed);
+    std::iter::repeat_with(move || {
+        let sample: u16 = random.random();
+        T::from(sample).unwrap_or_else(|| T::from(sample >> 8).unwrap())
+    })
+    .take(len)
+    .collect()
+}
+
+/// Filters `image` on both and compares. A macro, as the crate's bound on
+/// samples is not public.
+macro_rules! check {
+    ($image:expr, $radius:expr, $percentile:expr) => {{
+        let image = $image;
+        let (radius, percentile) = ($radius, $percentile);
+        let mut expected = image.clone();
+        percentile_filter(&mut expected, radius, percentile).unwrap();
+        let mut actual = image.clone();
+        pollster::block_on(GPU.percentile_filter(&mut actual, radius, percentile)).unwrap();
+        let wrong = expected
+            .pixels()
+            .zip(actual.pixels())
+            .filter(|(e, a)| e != a)
+            .count();
+        assert_eq!(
+            wrong,
+            0,
+            "{wrong} of {}×{} pixels differ at radius {radius}, percentile {percentile}",
+            image.width(),
+            image.height()
+        );
+    }};
+}
+
+/// Radii at each change of tile side and quantization, and the extremes.
+const RADII: [u32; 10] = [1, 2, 7, 15, 16, 20, 21, 48, 49, 96];
+
+#[test]
+fn random_8_bit() {
+    for (i, &radius) in RADII.iter().enumerate() {
+        let (width, height) = (150 + 7 * i as u32, 97 + 13 * i as u32);
+        let data = samples(width as usize * height as usize, u64::from(radius));
+        let image = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, data).unwrap();
+        for percentile in [0.0, 0.3, 0.5, 1.0] {
+            check!(image.clone(), radius, percentile);
+        }
+    }
+}
+
+#[test]
+fn random_16_bit() {
+    for (i, &radius) in RADII.iter().enumerate() {
+        let (width, height) = (131 + 11 * i as u32, 160 - 5 * i as u32);
+        let data = samples(width as usize * height as usize, 100 + u64::from(radius));
+        let image = ImageBuffer::<Luma<u16>, _>::from_raw(width, height, data).unwrap();
+        for percentile in [0.0, 0.7, 0.5, 1.0] {
+            check!(image.clone(), radius, percentile);
+        }
+    }
+}
+
+/// A photo's smooth areas and edges, rather than noise, with alpha.
+#[test]
+fn photo_rgba() {
+    let photo = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/rincon.png")).unwrap();
+    let crop = photo.crop_imm(900, 1000, 300, 260);
+    for &radius in &RADII {
+        check!(crop.to_rgba8(), radius, 0.5);
+        check!(crop.to_rgba16(), radius, 0.5);
+    }
+    // Alpha is left alone.
+    let mut image: ImageBuffer<Rgba<u8>, _> = crop.to_rgba8();
+    image.pixels_mut().for_each(|p| p.channels_mut()[3] = 77);
+    pollster::block_on(GPU.median_filter(&mut image, 5)).unwrap();
+    assert!(image.pixels().all(|p| p.channels()[3] == 77));
+}

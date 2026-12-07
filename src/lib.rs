@@ -102,6 +102,9 @@
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
+#[cfg(feature = "webgpu")]
+pub mod webgpu;
+
 use image::{ImageBuffer, Pixel};
 use std::cmp::min;
 use std::error::Error;
