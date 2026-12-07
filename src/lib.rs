@@ -55,10 +55,6 @@
     unused_qualifications
 )]
 
-/// FFI to the existing C++ implementation
-#[cfg(feature = "__test")]
-pub mod ffi;
-
 /// JavaScript bindings
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

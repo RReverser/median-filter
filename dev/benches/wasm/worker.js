@@ -4,8 +4,8 @@ const { relaxed } = await new Promise((resolve) => {
   self.addEventListener('message', ({ data }) => resolve(data), { once: true });
 });
 const filter = relaxed
-  ? await import('../../pkg-relaxed/median_filter.js')
-  : await import('../../pkg/median_filter.js');
+  ? await import('../../../pkg-relaxed/median_filter.js')
+  : await import('../../../pkg/median_filter.js');
 
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);

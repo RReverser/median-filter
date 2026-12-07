@@ -1,7 +1,8 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 use image::{ImageBuffer, Luma};
-use median_filter::{ffi, median_filter};
+use median_filter::median_filter;
+use median_filter_dev::ffi;
 use mimalloc::MiMalloc;
 use std::hint::black_box;
 
@@ -39,7 +40,7 @@ fn bench_median(c: &mut Criterion) {
         // ITK's rank filter has the same circular window as this crate, so
         // `check` compares them, once per radius and depth, and only if ITK is
         // timed there.
-        #[cfg(feature = "__itk")]
+        #[cfg(feature = "itk")]
         let (check_u8, check_u16) = (std::sync::Once::new(), std::sync::Once::new());
 
         for (suffix, pool) in &pools {
@@ -70,7 +71,7 @@ fn bench_median(c: &mut Criterion) {
                 let mut image = img_u16.clone();
                 Box::new(move || median_filter(black_box(&mut image), r).unwrap())
             });
-            #[cfg(feature = "__itk")]
+            #[cfg(feature = "itk")]
             bench(
                 "itk",
                 Some(&|| {
@@ -82,7 +83,7 @@ fn bench_median(c: &mut Criterion) {
                 }),
                 &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
             );
-            #[cfg(feature = "__itk")]
+            #[cfg(feature = "itk")]
             bench(
                 "itk_u16",
                 Some(&|| {
@@ -100,7 +101,7 @@ fn bench_median(c: &mut Criterion) {
 }
 
 /// The pixels of a `width` by `height` image at least `margin` from its edges.
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 fn interior<T: Copy>(image: &[T], width: u32, height: u32, margin: u32) -> Vec<T> {
     let (width, height, margin) = (width as usize, height as usize, margin as usize);
     let rows = image.chunks(width).skip(margin).take(height - 2 * margin);
@@ -109,7 +110,7 @@ fn interior<T: Copy>(image: &[T], width: u32, height: u32, margin: u32) -> Vec<T
         .collect()
 }
 
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 unsafe extern "C" {
     fn itk_median_u8(
         src: *const u8,
@@ -133,7 +134,7 @@ unsafe extern "C" {
 
 /// Checks that ITK's rank filter agrees with this crate's output `ours` away
 /// from the edges, where each handles them its own way.
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 fn check<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, ours: &[P], r: u32) {
     let (width, height) = image.dimensions();
     assert!(
@@ -144,7 +145,7 @@ fn check<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, ours: &[P], r: u32) 
 }
 
 /// Pixels ITK's rank filter takes.
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 trait ItkPixel: image::Primitive {
     /// The ITK filter of `width` by `height` pixels `src` into `dst`.
     unsafe fn filter(
@@ -158,7 +159,7 @@ trait ItkPixel: image::Primitive {
     );
 }
 
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 impl ItkPixel for u8 {
     unsafe fn filter(
         src: *const u8,
@@ -173,7 +174,7 @@ impl ItkPixel for u8 {
     }
 }
 
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 impl ItkPixel for u16 {
     unsafe fn filter(
         src: *const u16,
@@ -190,7 +191,7 @@ impl ItkPixel for u16 {
 
 /// ITK's rank filter at the median, with this crate's circular window: the
 /// offsets whose squared distance is at most `(radius + 0.5)²`, rounded down.
-#[cfg(feature = "__itk")]
+#[cfg(feature = "itk")]
 fn itk_median<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, radius: u32) -> Vec<P> {
     let (width, height) = image.dimensions();
     let mut out = vec![P::zero(); image.len()];

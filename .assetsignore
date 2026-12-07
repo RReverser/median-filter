@@ -9,6 +9,8 @@
 !/js/worker.js
 !/pkg/
 !/pkg-relaxed/
-!/examples/
-/examples/*
-!/examples/rincon.png
+!/dev/
+/dev/*
+!/dev/examples/
+/dev/examples/*
+!/dev/examples/rincon.png

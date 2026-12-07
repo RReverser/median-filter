@@ -135,10 +135,10 @@ git submodule update --init
 
 `cargo test --release` builds the reference and checks that both give the
 same output, with property tests on random 8- and 16-bit images at radii up
-to 100, plus regression cases. `tests/channels.rs` checks that multi-channel
-images, both `image`'s pixel types and a custom one with any number of
-channels, filter as if each channel were filtered alone, and keep their
-alpha. On AArch64, the reference's NEON code needs clang rather than GCC:
+to 100, plus regression cases. `dev/tests/channels.rs` checks that
+multi-channel images, both `image`'s pixel types and a custom one with any
+number of channels, filter as if each channel were filtered alone, and keep
+their alpha. On AArch64, the reference's NEON code needs clang rather than GCC:
 
 ```bash
 CC=clang CXX=clang++ cargo test --release
@@ -184,26 +184,26 @@ sure a benchmark image is realistic, too: sorting costs depend on how many
 distinct values it has, and a badly converted image still filters correctly.
 
 `cargo bench` times this crate and the C++ reference, built with clang for
-the same target CPU, on `examples/rincon.png` (2240×2240), on all threads and
-on one (the `_1t` benchmarks). The C++ code uses as many threads as the Rayon
-pool it's called from. Benchmark for the host CPU, as the crate's users would
-build it. To compare just this crate and the reference:
+the same target CPU, on `dev/examples/rincon.png` (2240×2240), on all threads
+and on one (the `_1t` benchmarks). The C++ code uses as many threads as the
+Rayon pool it's called from. Benchmark for the host CPU, as the crate's users
+would build it. To compare just this crate and the reference:
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench -- "rust|cpp"
 ```
 
-The `__itk` feature adds [ITK](https://itk.org)'s `RankImageFilter` at the
-median, given the same circular window. `benches/itk/` builds it into a
-shared library with CMake, and the benchmark first checks that it matches
-this crate's output away from the edges. It needs ITK's development files,
-which CMake finds with `find_package(ITK)`, such as Ubuntu's
-`libinsighttoolkit5-dev`. ITK takes minutes per run at large radii, so time
-it in Criterion's quick mode, which runs anything slower than five seconds
-only once:
+The `itk` feature of `median-filter-dev` adds [ITK](https://itk.org)'s
+`RankImageFilter` at the median, given the same circular window.
+`dev/benches/itk/` builds it into a shared library with CMake, and the
+benchmark first checks that it matches this crate's output away from the
+edges. It needs ITK's development files, which CMake finds with
+`find_package(ITK)`, such as Ubuntu's `libinsighttoolkit5-dev`. ITK takes
+minutes per run at large radii, so time it in Criterion's quick mode, which
+runs anything slower than five seconds only once:
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features __itk -- --quick itk
+RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features median-filter-dev/itk -- --quick itk
 ```
 
 `pnpm bench` builds the JavaScript bindings, times them in Chromium on the

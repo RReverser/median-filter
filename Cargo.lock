@@ -922,6 +922,21 @@ name = "median-filter"
 version = "1.0.0"
 dependencies = [
  "bytemuck",
+ "image",
+ "itertools 0.15.0",
+ "js-sys",
+ "rayon",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-rayon",
+ "web-sys",
+ "wide",
+]
+
+[[package]]
+name = "median-filter-dev"
+version = "0.0.0"
+dependencies = [
  "cc",
  "cmake",
  "color-backtrace",
@@ -929,18 +944,11 @@ dependencies = [
  "ctor",
  "image",
  "imageproc",
- "itertools 0.15.0",
- "js-sys",
  "median-filter",
  "mimalloc",
  "proptest",
  "rayon",
- "tracing",
  "tracing-subscriber",
- "wasm-bindgen",
- "wasm-bindgen-rayon",
- "web-sys",
- "wide",
 ]
 
 [[package]]

@@ -50,8 +50,8 @@ processors with slow `pdep`.
 
 ### Performance
 
-Times for `examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel Xeon
-with AVX-512, on all cores and on one.
+Times for `dev/examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel
+Xeon with AVX-512, on all cores and on one.
 
 They're compared with the paper's C++ code, built with clang for the same CPU,
 and with [ITK](https://itk.org)'s `RankImageFilter` (5.3, as Ubuntu ships it)
@@ -60,9 +60,9 @@ as it's one of few popular libraries that accept the same circular window.
 ITK updates a histogram as the window moves, so it slows down as the radius
 grows, and it keeps 16-bit histograms in a map.
 
-![Median filter times on all threads](benches/all-threads.svg)
+![Median filter times on all threads](dev/benches/all-threads.svg)
 
-![Median filter times on one thread](benches/one-thread.svg)
+![Median filter times on one thread](dev/benches/one-thread.svg)
 
 ### JavaScript / Wasm
 
@@ -84,7 +84,7 @@ Cross-Origin-Embedder-Policy: require-corp
 When executed in Chromium on the same machine as the native benchmarks above,
 filtering an RGBA `ImageData` with and without relaxed SIMD takes:
 
-![Median filter times from JavaScript](benches/wasm.svg)
+![Median filter times from JavaScript](dev/benches/wasm.svg)
 
 ## How it works
 

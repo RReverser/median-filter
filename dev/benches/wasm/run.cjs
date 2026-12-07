@@ -1,9 +1,9 @@
 // Times the JavaScript bindings in Chromium: `percentileFilter` at the
 // median, with relaxed SIMD and without.
 //
-// Usage: node benches/wasm/run.cjs <output.json>, from the repository root,
-// after `pnpm build`. Writes the median milliseconds per run on
-// `examples/rincon.png`, as RGBA `ImageData`, at each radius. Needs the
+// Usage: node dev/benches/wasm/run.cjs <output.json>, from the repository
+// root, after `pnpm build`. Writes the median milliseconds per run on
+// `dev/examples/rincon.png`, as RGBA `ImageData`, at each radius. Needs the
 // packages in `package.json`, and Google Chrome.
 const http = require('node:http');
 const fs = require('node:fs');
@@ -17,7 +17,7 @@ const series = {
   relaxed: 'percentileFilter:relaxed',
   simd128: 'percentileFilter:simd128',
 };
-const root = path.resolve(__dirname, '../..');
+const root = path.resolve(__dirname, '../../..');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png' };
 
 // Serves the repository with cross-origin isolation, which the module's
@@ -42,7 +42,7 @@ const server = http.createServer((request, response) => {
   const page = await browser.newPage();
   page.on('pageerror', (error) => console.log('page error:', error.message));
   const query = `radii=${radii}&runs=${runs}&series=${Object.values(series)}`;
-  await page.goto(`http://127.0.0.1:${server.address().port}/benches/wasm/index.html?${query}`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/dev/benches/wasm/index.html?${query}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 60 * 60 * 1000, polling: 1000 })
     .then((handle) => handle.jsonValue());

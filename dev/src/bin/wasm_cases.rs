@@ -1,9 +1,9 @@
-//! Writes the cases `tests/wasm` checks the JavaScript bindings against: RGBA
+//! Writes the cases `dev/tests/wasm` checks the JavaScript bindings against: RGBA
 //! inputs, and each one's native result, with red, green and blue filtered
 //! on their own and alpha kept, as `percentileFilter` does. Cases without a
 //! percentile check its default, the median.
 //!
-//! Usage: `cargo run --release --example wasm_cases -- <directory>`
+//! Usage: `cargo run --release --bin wasm_cases -- <directory>`
 
 use image::{GrayImage, Luma};
 use median_filter::percentile_filter;
@@ -64,7 +64,9 @@ fn main() {
     };
 
     // A photo in red, mirrored in green, with pseudo-random blue and alpha.
-    let photo = image::open("examples/rincon.png").unwrap().to_luma8();
+    let photo = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/rincon.png"))
+        .unwrap()
+        .to_luma8();
     let (width, height) = photo.dimensions();
     let mirrored = GrayImage::from_fn(width, height, |x, y| *photo.get_pixel(width - 1 - x, y));
     let mut random = Random(0x1234_5678);

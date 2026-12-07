@@ -1,8 +1,8 @@
 // Checks the JavaScript bindings in Chromium against native results.
 //
-// Usage: node tests/wasm/run.cjs <cases directory> [--no-relaxed-simd], from
-// the repository root, after `pnpm build` and writing the cases with
-// `cargo run --release --example wasm_cases`. Chromium has relaxed SIMD, so
+// Usage: node dev/tests/wasm/run.cjs <cases directory> [--no-relaxed-simd],
+// from the repository root, after `pnpm build` and writing the cases with
+// `cargo run --release --bin wasm_cases`. Chromium has relaxed SIMD, so
 // `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
 // build without it. Needs the packages in `package.json`, and Google Chrome.
 const http = require('node:http');
@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
-const root = path.resolve(__dirname, '../..');
+const root = path.resolve(__dirname, '../../..');
 const cases = path.relative(root, path.resolve(process.argv[2]));
 const relaxed = !process.argv.includes('--no-relaxed-simd');
 const detect = '/node_modules/wasm-feature-detect/dist/esm/index.js';
@@ -51,7 +51,7 @@ const server = http.createServer((request, response) => {
     const build = new URL(request.url()).pathname.match(/^\/(pkg|pkg-relaxed)\/median_filter\.js$/);
     if (build) builds.add(build[1]);
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/tests/wasm/index.html?cases=/${cases}`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/dev/tests/wasm/index.html?cases=/${cases}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 10 * 60 * 1000 })
     .then((handle) => handle.jsonValue());

@@ -3,14 +3,14 @@
 <title>Median filter: JavaScript benchmark</title>
 <script type="module">
   // Times each of `?series=` (a filter and a build, such as
-  // `percentileFilter:relaxed`) on `examples/rincon.png`, as RGBA `ImageData`,
+  // `percentileFilter:relaxed`) on `dev/examples/rincon.png`, as RGBA `ImageData`,
   // at each radius in `?radii=`, as the median of `?runs=` runs after one
   // to warm up; see `run.cjs`.
   try {
     const params = new URLSearchParams(location.search);
     const radii = params.get('radii').split(',').map(Number);
     const runs = Number(params.get('runs'));
-    const bitmap = await createImageBitmap(await (await fetch('/examples/rincon.png')).blob());
+    const bitmap = await createImageBitmap(await (await fetch('/dev/examples/rincon.png')).blob());
     const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
     context.drawImage(bitmap, 0, 0);
     const image = context.getImageData(0, 0, bitmap.width, bitmap.height);

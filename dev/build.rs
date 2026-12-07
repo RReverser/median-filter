@@ -1,5 +1,5 @@
 fn main() {
-    #[cfg(feature = "__itk")]
+    #[cfg(feature = "itk")]
     {
         let dst = cmake::Config::new("benches/itk").build();
         let lib_dir = dst.join("lib");
@@ -10,7 +10,6 @@ fn main() {
         println!("cargo:rerun-if-changed=benches/itk");
     }
 
-    #[cfg(feature = "__test")]
     {
         // Checkouts that don't populate submodules (e.g. `git worktree add`) lack the C++ sources.
         if !std::path::Path::new("tests/abseil-cpp/CMakeLists.txt").exists() {
@@ -140,7 +139,6 @@ fn main() {
 
 /// The last `-C target-cpu` among the flags Cargo passes to rustc for the
 /// target, as `cc` reads them for its own flags.
-#[cfg(feature = "__test")]
 fn rustc_target_cpu() -> Option<String> {
     let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
     let mut flags = flags.split('\x1f');

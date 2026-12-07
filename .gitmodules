@@ -1,7 +1,7 @@
 [submodule "tests/cpp"]
-	path = tests/cpp
+	path = dev/tests/cpp
 	url = https://github.com/RReverser/fast-isotropic-median-filter
 	branch = cond-guards
 [submodule "tests/abseil-cpp"]
-	path = tests/abseil-cpp
+	path = dev/tests/abseil-cpp
 	url = https://github.com/abseil/abseil-cpp
