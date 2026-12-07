@@ -28,8 +28,11 @@
     }
   }
   /* Scrolling near the controls stops with them at the top, past the
-     description. */
+     description. The top of the page is a stop too: only the stops given
+     count, so without it, scrolling back up near the controls would snap
+     back to them. */
   html { scroll-snap-type: y proximity; }
+  main { scroll-snap-align: start; }
   body { margin: 0; }
   main { max-width: 68rem; margin: 0 auto; padding: 2.5rem 1.5rem; }
   h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 0.75rem; }
