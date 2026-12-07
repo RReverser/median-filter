@@ -62,11 +62,6 @@ page has to be cross-origin isolated, served with
 `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`.
 
-`npm run build` builds the module twice, with and without relaxed SIMD, and
-`js/index.js` loads whichever the browser supports. It needs nightly Rust with
-`rust-src` and the `wasm32-unknown-unknown` target, plus the `wasm-bindgen`
-CLI at the version in `Cargo.lock`.
-
 ## Performance
 
 Times for `examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel Xeon

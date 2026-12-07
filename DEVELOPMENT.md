@@ -156,10 +156,11 @@ RUSTFLAGS="-C target-cpu=native" cargo test --release
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release
 ```
 
-The WebAssembly build needs nightly Rust with `rust-src` and the
-`wasm32-unknown-unknown` target, plus the `wasm-bindgen` CLI at the version
-in `Cargo.lock`. `npm test` runs the same cases in Chromium, with and without
-relaxed SIMD:
+`npm run build` builds the WebAssembly module twice, with and without
+relaxed SIMD, and `js/index.js` loads whichever the browser supports. It
+needs nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target,
+plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `npm test` runs
+the same cases in Chromium, with both builds:
 
 ```bash
 npm run build
