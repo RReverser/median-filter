@@ -51,12 +51,14 @@ processors with slow `pdep`.
 ### Performance
 
 Times for `examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel Xeon
-with AVX-512, on all cores and on one. They're compared with the paper's C++
-code, built with clang for the same CPU, and with [ITK](https://itk.org)'s
-`RankImageFilter` (5.3, as Ubuntu ships it) given the same circular window,
-which matches this crate's output away from the edges. ITK updates a
-histogram as the window moves, so it slows down as the radius grows, and it
-keeps 16-bit histograms in a map. Its slowest runs were timed once each.
+with AVX-512, on all cores and on one.
+
+They're compared with the paper's C++ code, built with clang for the same CPU,
+and with [ITK](https://itk.org)'s `RankImageFilter` (5.3, as Ubuntu ships it)
+as it's one of few popular libraries that accept the same circular window.
+
+ITK updates a histogram as the window moves, so it slows down as the radius
+grows, and it keeps 16-bit histograms in a map.
 
 ![Median filter times on all threads](benches/all-threads.svg)
 
