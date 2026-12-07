@@ -54,7 +54,7 @@
   #controls label { display: contents; }
   #controls input { accent-color: var(--accent); }
   #controls p { grid-column: 1 / -1; margin: 0; color: var(--muted); }
-  #controls output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  #controls output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1.5rem; }
   figure { margin: 0; }
   img, canvas {
@@ -109,8 +109,8 @@
     </label>
     <label>
       Percentile
-      <input id="percentile" type="range" min="0" max="1" step="0.05" value="0.5">
-      <output id="percentileValue" for="percentile">0.5</output>
+      <input id="percentile" type="range" min="0" max="100" step="5" value="50">
+      <output id="percentileValue" for="percentile">50%</output>
     </label>
   </fieldset>
 
@@ -153,7 +153,7 @@
       const source = image;
       try {
         const start = performance.now();
-        const result = await percentileFilter(source, radius.valueAsNumber, percentile.valueAsNumber);
+        const result = await percentileFilter(source, radius.valueAsNumber, percentile.valueAsNumber / 100);
         const ms = performance.now() - start;
         // A result for an image since replaced is dropped.
         if (source === image) {
@@ -179,7 +179,7 @@
     later();
   };
   percentile.oninput = () => {
-    percentileValue.value = percentile.value;
+    percentileValue.value = `${percentile.value}%`;
     later();
   };
 
