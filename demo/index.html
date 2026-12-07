@@ -71,6 +71,21 @@
     background: var(--surface);
     border-radius: 0.5rem;
   }
+  .drop { position: relative; display: block; cursor: pointer; }
+  .drop input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .drop span {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 0.5rem;
+    background: rgb(0 0 0 / 0.55);
+    color: #fff;
+    font-weight: 600;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  .drop:hover span, .drop:has(:focus-visible) span, .drop.over span { opacity: 1; }
   figcaption { margin-top: 0.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 </style>
 <main>
@@ -104,7 +119,11 @@
 
   <div class="images">
     <figure>
-      <img id="input" src="../examples/rincon.png" alt="A beach with rocks under a cloudy sky">
+      <label class="drop" id="drop">
+        <img id="input" src="../examples/rincon.png" alt="A beach with rocks under a cloudy sky">
+        <input id="file" type="file" accept="image/*">
+        <span>Click or drop an image here</span>
+      </label>
       <figcaption>Original</figcaption>
     </figure>
     <figure>
@@ -114,8 +133,9 @@
   </div>
 </main>
 <script type="module">
-  const [input, output, radius, value, percentile, percentileValue, apply, status] = [
-    'input', 'output', 'radius', 'value', 'percentile', 'percentile-value', 'apply', 'status',
+  const [input, drop, file, output, radius, value, percentile, percentileValue, apply, status] = [
+    'input', 'drop', 'file', 'output', 'radius', 'value', 'percentile', 'percentile-value', 'apply',
+    'status',
   ].map((id) => document.getElementById(id));
 
   // The filter's threads share memory, which needs cross-origin isolation:
@@ -123,13 +143,50 @@
   if (crossOriginIsolated) {
     const { default: percentileFilter, maxRadius, relaxedSimd } = await import('../js/index.js');
 
-    await input.decode();
-    const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
-    const context = canvas.getContext('2d');
-    context.drawImage(input, 0, 0);
-    const image = context.getImageData(0, 0, canvas.width, canvas.height);
-    output.width = image.width;
-    output.height = image.height;
+    // The shown original's pixels, and an empty output of its size.
+    let image;
+    const load = async () => {
+      await input.decode();
+      const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
+      const context = canvas.getContext('2d');
+      context.drawImage(input, 0, 0);
+      image = context.getImageData(0, 0, canvas.width, canvas.height);
+      output.width = image.width;
+      output.height = image.height;
+    };
+    await load();
+
+    // A custom image, chosen or dropped onto the original.
+    const open = async (chosen) => {
+      if (!chosen?.type.startsWith('image/')) return;
+      const previous = input.src;
+      input.src = URL.createObjectURL(chosen);
+      input.alt = chosen.name;
+      try {
+        await load();
+        if (previous.startsWith('blob:')) URL.revokeObjectURL(previous);
+        status.textContent = 'Choose a radius and percentile and press Filter.';
+      } catch (error) {
+        URL.revokeObjectURL(input.src);
+        input.src = previous;
+        status.textContent = `Couldn't open ${chosen.name}: ${error}`;
+      }
+    };
+    file.onchange = () => {
+      open(file.files[0]);
+      // So that choosing the same file again opens it again.
+      file.value = '';
+    };
+    drop.ondragover = (event) => {
+      event.preventDefault();
+      drop.classList.add('over');
+    };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (event) => {
+      event.preventDefault();
+      drop.classList.remove('over');
+      open(event.dataTransfer.files[0]);
+    };
 
     radius.max = maxRadius;
     radius.oninput = () => (value.value = radius.value);
