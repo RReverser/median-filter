@@ -4,7 +4,7 @@
 // the repository root, after `pnpm build` and writing the cases with
 // `cargo run --release --example wasm_cases`. Chromium has relaxed SIMD, so
 // `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
-// build without it. Needs the packages in `package.json`, and Chromium.
+// build without it. Needs the packages in `package.json`, and Google Chrome.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,7 +34,7 @@ const server = http.createServer((request, response) => {
 
 (async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
   page.on('pageerror', (error) => console.log('page error:', error.message));
   if (!relaxed) {

@@ -4,7 +4,7 @@
 // Usage: node benches/wasm/run.cjs <output.json>, from the repository root,
 // after `pnpm build`. Writes the median milliseconds per run on
 // `examples/rincon.png`, as RGBA `ImageData`, at each radius. Needs the
-// packages in `package.json`, and Chromium.
+// packages in `package.json`, and Google Chrome.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,7 +38,7 @@ const server = http.createServer((request, response) => {
 
 (async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
   page.on('pageerror', (error) => console.log('page error:', error.message));
   const query = `radii=${radii}&runs=${runs}&series=${Object.values(series)}`;

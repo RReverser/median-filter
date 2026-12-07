@@ -97,7 +97,6 @@ jobs:
           tool: wasm-bindgen@0.2.130
       - run: npm i -g pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
