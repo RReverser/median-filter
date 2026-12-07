@@ -57,9 +57,10 @@ code, built with clang for the same CPU:
 ```mermaid
 ---
 config:
+  themeCSS: '.line-plot-2 path, .line-plot-3 path, .legend .markers path:nth-child(n+3) { stroke-dasharray: 4 3 }'
   themeVariables:
     xyChart:
-      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+      plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart-beta
   title "All threads"
@@ -74,9 +75,10 @@ xychart-beta
 ```mermaid
 ---
 config:
+  themeCSS: '.line-plot-2 path, .line-plot-3 path, .legend .markers path:nth-child(n+3) { stroke-dasharray: 4 3 }'
   themeVariables:
     xyChart:
-      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+      plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart-beta
   title "One thread"
@@ -127,9 +129,10 @@ to WebAssembly SIMD:
 ```mermaid
 ---
 config:
+  themeCSS: '.line-plot-2 path, .line-plot-3 path, .legend .markers path:nth-child(n+3) { stroke-dasharray: 4 3 }'
   themeVariables:
     xyChart:
-      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+      plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart-beta
   title "All threads"
@@ -144,9 +147,10 @@ xychart-beta
 ```mermaid
 ---
 config:
+  themeCSS: '.line-plot-2 path, .line-plot-3 path, .legend .markers path:nth-child(n+3) { stroke-dasharray: 4 3 }'
   themeVariables:
     xyChart:
-      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+      plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart-beta
   title "One thread"
