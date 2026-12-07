@@ -16,36 +16,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A fast circular-window median filter for 8- and 16-bit images,
-//! implementing Ben Weiss's [Fast Isotropic Median Filtering] (SIGGRAPH 2025).
+//! A fast median filter with a circular window, for 8- and 16-bit images. It's
+//! written in Rust, uses SIMD on x86-64, AArch64 and WebAssembly, and runs on
+//! all cores, in the browser too.
+//!
+//! A median filter replaces each pixel with the median of the pixels around it.
+//! That smooths an image but keeps edges sharp, removes specks of noise, and
+//! doesn't care about monotonic changes like gamma. Most fast median filters use
+//! a square window, which leaves streaky, cross-hatched artifacts. A circular
+//! window doesn't, but it used to be much slower.
+//!
+//! The difference between the two types of filters can be seen in the paper example:
+//!
+//! <img width="2038" height="738" alt="image" src="https://github.com/user-attachments/assets/0d76d602-c9a0-4e59-ac6f-5a7a925f6f72" />
+//!
+//! This crate implements Ben Weiss's
+//! [Fast Isotropic Median Filtering](https://doi.org/10.1145/3721238.3730763)
+//! (SIGGRAPH 2025), which makes circular windows fast at any radius and bit
+//! depth. Its output matches the paper's
+//! [C++ implementation](https://github.com/google/fast-isotropic-median-filter)
+//! pixel for pixel, and it's faster.
+//!
+//! Many thanks to Ben Weiss, the paper's author, for helping me out and
+//! answering my questions about the paper and implementation details.
+//!
+//! # Usage
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use median_filter::median_filter;
+//!
 //! let mut image = image::open("photo.png")?.to_rgb8(); // or `to_luma16`, ...
-//! median_filter::median_filter(&mut image, 25)?;
+//! median_filter(&mut image, 25)?;
 //! image.save("filtered.png")?;
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! # How it works
+//! [`median_filter`] works on any [`image`] `ImageBuffer` with 8- or 16-bit
+//! channels, such as `Luma<u8>` or `Rgba<u16>`, with a radius of up to
+//! [`MAX_RADIUS`] (124). It overwrites the image, but every window still sees
+//! the original pixels, so clone the image first if you need it. Each channel is
+//! filtered separately, alpha is left alone, and pixels beyond the edges count as
+//! zero. It runs on Rayon's thread pool.
 //!
-//! The image is split into tiles, which are filtered in parallel. Each tile's
-//! pixels are sorted, which reversibly transforms the tile to an "ordinal"
-//! space, where every pixel value is unique, and gives the list of the tile's
-//! coordinates in order of value. A window's histogram is then a bitmask over
-//! that list, set where a coordinate falls inside the window, and the median
-//! is where the count of set bits reaches half the window's area.
+//! [`percentile_filter`] also takes a percentile and picks that value of each
+//! window instead of the median: 0.0 for the smallest, 1.0 for the largest.
 //!
-//! Rather than count from the start for every output pixel, the window slides
-//! down a row at a time, and the search starts from the previous median: only
-//! the pixels that leave and enter the window change its rank. For instance,
-//! if it was 50th of the 99 values in one window and is 45th in the next, the
-//! search continues upward through the list for 5 more. Several adjacent
-//! columns are processed together this way. Finally, the ordinals are
-//! transformed back into pixel values.
-//!
-//! [Fast Isotropic Median Filtering]: https://doi.org/10.1145/3721238.3730763
+//! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
+//! another target CPU to use its instructions. The only check at run time is for
+//! processors with slow `pdep`.
 
 #![warn(
     trivial_casts,
