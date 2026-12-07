@@ -156,21 +156,21 @@ RUSTFLAGS="-C target-cpu=native" cargo test --release
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release
 ```
 
-`npm run build` builds the WebAssembly module twice, with and without
+`pnpm build` builds the WebAssembly module twice, with and without
 relaxed SIMD, and `js/index.js` loads whichever the browser supports. It
 needs nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target,
-plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `npm test` runs
+plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `pnpm test` runs
 the same cases in Chromium, with both builds:
 
 ```bash
-npm run build
+pnpm build
 ```
 
 ```bash
-npm test
+pnpm test
 ```
 
-`npm run demo` serves the demo locally, the same way CI deploys it from
+`pnpm demo` serves the demo locally, the same way CI deploys it from
 `main`; see `wrangler.jsonc`. Deploying needs a Cloudflare API token with
 Workers Scripts Edit, stored as the repository secret `CLOUDFLARE_API_TOKEN`.
 
@@ -206,6 +206,6 @@ only once:
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features __itk -- --quick itk
 ```
 
-`npm run bench` builds the JavaScript bindings, times them in Chromium on the
+`pnpm bench` builds the JavaScript bindings, times them in Chromium on the
 same image, as RGBA `ImageData`, with and without relaxed SIMD, and writes
 the results to `target/wasm-bench.json`.
