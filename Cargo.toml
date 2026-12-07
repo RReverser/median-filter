@@ -13,7 +13,7 @@ bytemuck = { version = "1.25.2", features = ["extern_crate_std", "latest_stable_
 image = { version = "0.25.10", default-features = false, features = ["png", "rayon"] }
 rayon = "1.12.0"
 itertools = "0.15.0"
-tracing = { version = "0.1.44", features = ["release_max_level_off"] }
+tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
