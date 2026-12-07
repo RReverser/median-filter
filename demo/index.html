@@ -101,10 +101,7 @@
   </header>
 
   <fieldset id="controls" disabled>
-    <p id="setup" hidden>
-      Running on <a href="https://github.com/RReverser/wasm-bindgen-rayon"><span id="threads"></span>
-      threads</a>, <span id="relaxed">relaxed </span><a href="https://v8.dev/features/simd">SIMD</a>
-    </p>
+    <p id="setup">Loading…</p>
     <label>
       Radius
       <input id="radius" type="range" min="2" value="25">
@@ -136,9 +133,9 @@
   import percentileFilter, { maxRadius, relaxedSimd } from '../js/index.js';
 
   // How the filter runs here.
-  threads.textContent = navigator.hardwareConcurrency;
-  relaxed.hidden = !relaxedSimd;
-  setup.hidden = false;
+  setup.innerHTML = `Running on
+    <a href="https://github.com/RReverser/wasm-bindgen-rayon">${navigator.hardwareConcurrency} threads</a>,
+    ${relaxedSimd ? 'relaxed ' : ''}<a href="https://v8.dev/features/simd">SIMD</a>`;
 
   // Filters the image with the current settings. A run can't be stopped,
   // so changes made during one only start another once it's done, with
