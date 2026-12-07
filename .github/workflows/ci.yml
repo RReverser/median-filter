@@ -111,7 +111,8 @@ jobs:
 
   deploy:
     # Publishes the demo to Cloudflare, once the modules it loads have passed
-    # their tests: the files `.assetsignore` leaves, as `wrangler.jsonc` says.
+    # their tests: the files `.assetsignore` leaves, as `demo/wrangler.jsonc`
+    # says.
     name: Deploy demo
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: wasm
@@ -123,6 +124,6 @@ jobs:
           name: wasm
       - run: npm i -g pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec wrangler deploy
+      - run: pnpm exec wrangler deploy -c demo/wrangler.jsonc
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

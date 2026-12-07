@@ -5,10 +5,10 @@
 // CI deploys it from `main`. The Worker's domain, median.rreverser.com, is
 // attached in Cloudflare rather than here, so deploys only upload versions.
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
+  "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "median-filter",
   "account_id": "d573526584f8ad6304bd78a985ae2311",
   "compatibility_date": "2026-12-07",
-  "assets": { "directory": "." },
+  "assets": { "directory": ".." },
   "workers_dev": false
 }

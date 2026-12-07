@@ -171,8 +171,9 @@ pnpm test
 ```
 
 `pnpm demo` serves the demo locally, the same way CI deploys it from
-`main`; see `wrangler.jsonc`. Deploying needs a Cloudflare API token with
-Workers Scripts Edit, stored as the repository secret `CLOUDFLARE_API_TOKEN`.
+`main`; see `demo/wrangler.jsonc`. Deploying needs a Cloudflare API token
+with Workers Scripts Edit, stored as the repository secret
+`CLOUDFLARE_API_TOKEN`.
 
 ## Benchmarks
 
