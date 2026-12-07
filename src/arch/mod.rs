@@ -375,6 +375,8 @@ fn broadword_select(mask: u64, bytes: u64, n: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
     use std::iter::zip;
 
     use super::{Arch, Native, Portable, SortPosition, fast_pdep};
@@ -472,15 +474,9 @@ mod tests {
     #[test]
     fn byte_count_changes() {
         fn check(arch: impl Arch) {
-            #[expect(clippy::cast_possible_truncation, reason = "pseudo-random bytes")]
-            let bytes = |seed: u32| -> [i8; 64] {
-                std::array::from_fn(|i| {
-                    ((i as u32).wrapping_mul(2_654_435_761) ^ seed).rotate_left(13) as i8
-                })
-            };
-            let value = bytes(0);
-            let pixels: [[i8; 64]; 8] =
-                std::array::from_fn(|i| bytes(u32::try_from(i).unwrap() + 1));
+            let mut random = SmallRng::seed_from_u64(1);
+            let value: [i8; 64] = random.random();
+            let pixels: [[i8; 64]; 8] = random.random();
             let spans: [_; 4] = std::array::from_fn(|i| (&pixels[2 * i], &pixels[2 * i + 1]));
             let changes = arch.byte_count_changes(&value, spans).to_array();
             for (lane, change) in changes.into_iter().enumerate() {
@@ -499,15 +495,9 @@ mod tests {
     #[test]
     fn word_count_changes() {
         fn check(arch: impl Arch) {
-            #[expect(clippy::cast_possible_truncation, reason = "pseudo-random words")]
-            let words = |seed: u32| -> [i16; 32] {
-                std::array::from_fn(|i| {
-                    ((i as u32).wrapping_mul(2_654_435_761) ^ seed).rotate_left(13) as i16
-                })
-            };
-            let value = words(0);
-            let pixels: [[i16; 32]; 8] =
-                std::array::from_fn(|i| words(u32::try_from(i).unwrap() + 1));
+            let mut random = SmallRng::seed_from_u64(1);
+            let value: [i16; 32] = random.random();
+            let pixels: [[i16; 32]; 8] = random.random();
             let spans: [_; 4] = std::array::from_fn(|i| (pixels[2 * i], pixels[2 * i + 1]));
             let changes = arch.word_count_changes(value, spans).to_array();
             for (lane, change) in changes.into_iter().enumerate() {
@@ -526,9 +516,8 @@ mod tests {
     #[test]
     fn counts_to_positions() {
         fn check(arch: impl Arch) {
-            let counts: Vec<SortPosition> = (0..200_u16)
-                .map(|i| i.wrapping_mul(40_503).rotate_left(5))
-                .collect();
+            let mut random = SmallRng::seed_from_u64(1);
+            let counts: Vec<SortPosition> = (0..200).map(|_| random.random()).collect();
             let mut positions = counts.clone();
             arch.counts_to_positions(&mut positions);
             let mut position: SortPosition = 0;

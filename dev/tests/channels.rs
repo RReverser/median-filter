@@ -2,15 +2,15 @@
 //! and keep their alpha.
 use image::{ImageBuffer, Luma, LumaA, Pixel, Primitive, Rgb, Rgba};
 use median_filter::median_filter;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 
 /// Pseudo-random samples, the same on every run.
 fn samples<T: Primitive>(len: usize, seed: u64) -> Vec<T> {
-    let mut state = seed | 1;
+    let mut random = SmallRng::seed_from_u64(seed);
     std::iter::repeat_with(move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        T::from(state >> 48).unwrap_or_else(|| T::from(state >> 56).unwrap())
+        let sample: u16 = random.random();
+        T::from(sample).unwrap_or_else(|| T::from(sample >> 8).unwrap())
     })
     .take(len)
     .collect()

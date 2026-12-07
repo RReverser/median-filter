@@ -7,25 +7,13 @@
 
 use image::{GrayImage, Luma};
 use median_filter::percentile_filter;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 use std::fmt::Write;
 
-/// A fixed pseudo-random sequence.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A plane of pseudo-random bytes, kept to the bits of `mask`.
-    fn plane(&mut self, width: u32, height: u32, mask: u8) -> GrayImage {
-        GrayImage::from_fn(width, height, |_, _| {
-            Luma([(self.next() >> 56) as u8 & mask])
-        })
-    }
+/// A plane of pseudo-random bytes, kept to the bits of `mask`.
+fn plane(random: &mut SmallRng, width: u32, height: u32, mask: u8) -> GrayImage {
+    GrayImage::from_fn(width, height, |_, _| Luma([random.random::<u8>() & mask]))
 }
 
 fn main() {
@@ -69,10 +57,10 @@ fn main() {
         .to_luma8();
     let (width, height) = photo.dimensions();
     let mirrored = GrayImage::from_fn(width, height, |x, y| *photo.get_pixel(width - 1 - x, y));
-    let mut random = Random(0x1234_5678);
+    let mut random = SmallRng::seed_from_u64(0x1234_5678);
     let (blue, alpha) = (
-        random.plane(width, height, 0xF0),
-        random.plane(width, height, 0xFF),
+        plane(&mut random, width, height, 0xF0),
+        plane(&mut random, width, height, 0xFF),
     );
     for radius in [1, 8, 25, 50, 100] {
         let planes = [photo.clone(), mirrored.clone(), blue.clone(), alpha.clone()];
@@ -90,7 +78,7 @@ fn main() {
     }
 
     // Pseudo-random images of awkward sizes, so that tiles end in every way.
-    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let mut random = SmallRng::seed_from_u64(0x9E37_79B9_7F4A_7C15);
     for (width, height, radius) in [
         (1, 1, 1),
         (3, 7, 2),
@@ -99,7 +87,7 @@ fn main() {
         (257, 255, 20),
         (511, 300, 63),
     ] {
-        let planes = [0xFF, 0xF0, 0x80, 0xFF].map(|mask| random.plane(width, height, mask));
+        let planes = [0xFF, 0xF0, 0x80, 0xFF].map(|mask| plane(&mut random, width, height, mask));
         case(
             &format!("random-{width}x{height}-r{radius}"),
             planes,

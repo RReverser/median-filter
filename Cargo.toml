@@ -28,6 +28,9 @@ itertools = "0.15.0"
 tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
 
+[dev-dependencies]
+rand = { version = "0.10.4", default-features = false }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
