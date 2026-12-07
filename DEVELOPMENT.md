@@ -167,7 +167,9 @@ npm run build
 npm test
 ```
 
-`npm run demo` serves the demo locally.
+`npm run demo` serves the demo locally, as CI deploys it from `main`; see
+`wrangler.jsonc`. The deploy needs a Cloudflare API token that can edit
+Workers, as the repository secret `CLOUDFLARE_API_TOKEN`.
 
 ## Benchmarks
 

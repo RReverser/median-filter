@@ -1,0 +1,63 @@
+name: Benchmarks
+
+# Started by hand: the benchmarks take too long for every push.
+on:
+  workflow_dispatch:
+    inputs:
+      bench:
+        description: Criterion filter for the benchmarks to run
+        default: rust|cpp
+      rustflags:
+        description: Extra Rust flags for the benchmarks, such as target features to turn off
+        default: ''
+
+env:
+  CARGO_TERM_COLOR: always
+  # The C++ reference's NEON code passes vectors between intrinsics of other
+  # element types without casts, which clang allows and GCC rejects. Only
+  # C++: Criterion's `alloca` builds its C with `-flto` under clang, which
+  # GNU ld can't link.
+  CXX: clang++
+  # GNU ld needs static libraries in the order they depend on each other,
+  # which Abseil's, for the C++ reference, aren't in; lld doesn't. Rust
+  # already links with lld on x86-64 Linux.
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+
+jobs:
+  bench:
+    # Real timings on each architecture: Rust against the C++ reference,
+    # which has its own AVX2, AVX-512 and NEON paths. Shared runners are
+    # noisy, so compare runs on the same runner rather than across them.
+    name: Benchmark (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64 Linux
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: AArch64 Linux
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            linkflags: -C link-arg=-fuse-ld=lld
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: command -v ld.lld || sudo apt-get install -y lld
+      - run: lscpu
+      - run: cargo bench --bench median_bench -- "$BENCH"
+        env:
+          BENCH: ${{ inputs.bench }}
+          # Replaces `.cargo/config.toml`'s flags, so repeats them.
+          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
+          # Keeps `RUSTFLAGS` off build scripts, as in CI's `test`.
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ matrix.os }}
+          path: target/criterion

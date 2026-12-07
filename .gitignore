@@ -2,4 +2,4 @@
 /pkg
 /node_modules
 /pkg-relaxed
-/_site
+/.wrangler

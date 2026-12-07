@@ -3,18 +3,8 @@ name: CI
 on:
   push:
   pull_request:
-  # Runs the benchmarks, which take too long for every push.
-  workflow_dispatch:
-    inputs:
-      bench:
-        description: Criterion filter for the benchmarks to run
-        default: rust|cpp
-      rustflags:
-        description: Extra Rust flags for the benchmarks, such as target features to turn off
-        default: ''
 
-# A newer run for the same ref and event cancels the older one. Keyed on the
-# event too, so pushes don't cancel benchmarks started by hand.
+# A newer run for the same ref and event cancels the older one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -123,68 +113,19 @@ jobs:
             pkg
             pkg-relaxed
 
-  site:
-    # Publishes the demo, once the modules it loads have passed their tests,
-    # as the only commit on the `site` branch, which Cloudflare Pages serves
-    # as it is. Replacing that commit keeps the built modules from piling
-    # up in the repository's history.
-    name: Site
+  deploy:
+    # Publishes the demo to Cloudflare, once the modules it loads have passed
+    # their tests: the files `.assetsignore` leaves, as `wrangler.jsonc` says.
+    name: Deploy demo
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: wasm
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: wasm
-      - run: demo/site.sh
-      - name: Push to the site branch
-        working-directory: _site
-        run: |
-          git init -q -b site
-          git add -A
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -q -m "Demo built from ${GITHUB_SHA}"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" site
-
-  bench:
-    # Real timings on each architecture: Rust against the C++ reference,
-    # which has its own AVX2, AVX-512 and NEON paths. Shared runners are
-    # noisy, so compare runs on the same runner rather than across them.
-    name: Benchmark (${{ matrix.name }})
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86-64 Linux
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - name: AArch64 Linux
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            linkflags: -C link-arg=-fuse-ld=lld
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - if: runner.os == 'Linux' && runner.arch == 'ARM64'
-        run: command -v ld.lld || sudo apt-get install -y lld
-      - run: lscpu
-      - run: cargo bench --bench median_bench -- "$BENCH"
+      - run: npm ci
+      - run: npx wrangler deploy
         env:
-          BENCH: ${{ inputs.bench }}
-          # Replaces `.cargo/config.toml`'s flags, so repeats them.
-          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
-          # Keeps `RUSTFLAGS` off build scripts, as in `test`.
-          CARGO_BUILD_TARGET: ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: criterion-${{ matrix.os }}
-          path: target/criterion
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

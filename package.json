@@ -6,8 +6,7 @@
   "exports": "./js/index.js",
   "scripts": {
     "build": "js/build.sh",
-    "demo": "serve --config demo/serve.json",
-    "site": "demo/site.sh",
+    "demo": "wrangler dev",
     "bench": "js/build.sh && node benches/wasm/run.cjs target/wasm-bench.json",
     "test": "cargo run --release --example wasm_cases -- target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases && node tests/wasm/run.cjs target/wasm-cases --no-relaxed-simd"
   },
@@ -16,6 +15,6 @@
   },
   "devDependencies": {
     "playwright": "1.63.0",
-    "serve": "^14.2.8"
+    "wrangler": "^4.171.1"
   }
 }

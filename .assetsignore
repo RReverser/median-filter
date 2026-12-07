@@ -1,0 +1,14 @@
+# Everything but the files the demo loads.
+/*
+!/_headers
+!/_redirects
+!/demo/
+!/js/
+/js/*
+!/js/index.js
+!/js/worker.js
+!/pkg/
+!/pkg-relaxed/
+!/examples/
+/examples/*
+!/examples/rincon.png

@@ -1,0 +1,14 @@
+// Serves the demo as static assets: the repository's files that
+// `.assetsignore` leaves, at their own paths, once `js/build.sh` has built
+// `pkg/` and `pkg-relaxed/`. `_headers` adds cross-origin isolation and
+// `_redirects` sends the root to the page. `npm run demo` serves it locally;
+// CI deploys it from `main` to median.rreverser.com.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "median-filter",
+  "account_id": "d573526584f8ad6304bd78a985ae2311",
+  "compatibility_date": "2026-12-07",
+  "assets": { "directory": "." },
+  "routes": [{ "pattern": "median.rreverser.com", "custom_domain": true }],
+  "workers_dev": false
+}
