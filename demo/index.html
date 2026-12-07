@@ -120,7 +120,8 @@
     <figure>
       <label class="drop" id="drop">
         <img id="input" src="../examples/rincon.png" alt="A beach with rocks under a cloudy sky">
-        <input id="file" type="file" accept="image/*">
+        <input id="file" type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp">
         <span>Click or drop an image here</span>
       </label>
       <figcaption>Original</figcaption>
@@ -157,7 +158,11 @@
 
     // A custom image, chosen or dropped onto the original.
     const open = async (chosen) => {
-      if (!chosen?.type.startsWith('image/')) return;
+      // Only formats every current browser decodes, as the picker offers.
+      if (!file.accept.split(',').includes(chosen?.type)) {
+        if (chosen) status.textContent = `Can't open ${chosen.name}: use PNG, JPEG, GIF, WebP, AVIF or BMP.`;
+        return;
+      }
       const previous = input.src;
       input.src = URL.createObjectURL(chosen);
       input.alt = chosen.name;
