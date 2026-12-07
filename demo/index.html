@@ -38,11 +38,10 @@
   h1 a { color: inherit; text-decoration: none; }
   h1 a:hover { text-decoration: underline; }
   .lede { font-size: 1.1rem; }
-  /* A row per slider: its name, the slider and its value, with the button
-     beside both, or below them on narrow screens. */
+  /* A row per slider: its name, the slider and its value. */
   .controls {
     display: grid;
-    grid-template-columns: max-content 1fr max-content max-content;
+    grid-template-columns: max-content 1fr max-content;
     align-items: center;
     gap: 0.75rem 1rem;
     margin: 2rem 0 1.5rem;
@@ -55,23 +54,7 @@
   }
   .controls label { display: contents; }
   .controls input { accent-color: var(--accent); }
-  .controls button { grid-column: 4; grid-row: 1 / span 2; margin-left: 0.5rem; }
-  @media (max-width: 32rem) {
-    .controls { grid-template-columns: max-content 1fr max-content; }
-    .controls button { grid-column: 1 / -1; grid-row: auto; margin-left: 0; }
-  }
   .controls output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
-  button {
-    font: inherit;
-    font-weight: 600;
-    padding: 0.5rem 1.5rem;
-    border: 0;
-    border-radius: 0.5rem;
-    background: var(--accent);
-    color: #fff;
-    cursor: pointer;
-  }
-  button:disabled { opacity: 0.5; cursor: default; }
   .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1.5rem; }
   figure { margin: 0; }
   img, canvas {
@@ -114,7 +97,7 @@
     The red, green and blue channels are filtered separately.
   </p>
 
-  <form class="controls" id="controls">
+  <div class="controls">
     <label>
       Radius
       <input id="radius" type="range" min="1" value="25" disabled>
@@ -125,8 +108,7 @@
       <input id="percentile" type="range" min="0" max="1" step="0.1" value="0.5" disabled>
       <output id="percentile-value" for="percentile">0.5</output>
     </label>
-    <button id="apply" disabled>Filter</button>
-  </form>
+  </div>
 
   <div class="images">
     <figure>
@@ -144,9 +126,8 @@
   </div>
 </main>
 <script type="module">
-  const [input, drop, file, output, radius, value, percentile, percentileValue, apply, status] = [
-    'input', 'drop', 'file', 'output', 'radius', 'value', 'percentile', 'percentile-value', 'apply',
-    'status',
+  const [input, drop, file, output, radius, value, percentile, percentileValue, status] = [
+    'input', 'drop', 'file', 'output', 'radius', 'value', 'percentile', 'percentile-value', 'status',
   ].map((id) => document.getElementById(id));
 
   // The filter's threads share memory, which needs cross-origin isolation:
@@ -198,7 +179,8 @@
       try {
         await load();
         if (previous.startsWith('blob:')) URL.revokeObjectURL(previous);
-        status.textContent = 'Choose a radius and percentile and press Filter.';
+        status.textContent = 'Filtering…';
+        run();
       } catch (error) {
         URL.revokeObjectURL(input.src);
         input.src = previous;
@@ -221,32 +203,59 @@
       open(event.dataTransfer.files[0]);
     };
 
-    radius.max = maxRadius;
-    radius.oninput = () => (value.value = radius.value);
-    percentile.oninput = () => (percentileValue.value = percentile.value);
-    radius.disabled = percentile.disabled = apply.disabled = false;
-    status.textContent = 'Choose a radius and percentile and press Filter.';
     // How the filter runs here, for the timings.
     const setup = `on ${navigator.hardwareConcurrency} threads with ${
       relaxedSimd ? 'relaxed SIMD' : 'SIMD128'}`;
 
-    document.getElementById('controls').onsubmit = async (event) => {
-      event.preventDefault();
-      apply.disabled = true;
-      status.textContent = 'Filtering…';
-      try {
-        const start = performance.now();
-        const result = await percentileFilter(image, Number(radius.value), Number(percentile.value));
-        const ms = performance.now() - start;
-        output.getContext('2d').putImageData(result, 0, 0);
-        status.textContent =
-          `Radius ${radius.value}, percentile ${percentile.value}, filtered in ${ms.toFixed(0)} ms ${setup}`;
-      } catch (error) {
-        status.textContent = `Failed: ${error}`;
-      } finally {
-        apply.disabled = false;
+    // Filters the image with the current settings. A run can't be stopped,
+    // so changes made during one only start another once it's done, with
+    // the latest settings.
+    let running = false;
+    let again = false;
+    const run = async () => {
+      if (running) {
+        again = true;
+        return;
       }
+      running = true;
+      do {
+        again = false;
+        const source = image;
+        const [r, p] = [radius.value, percentile.value];
+        try {
+          const start = performance.now();
+          const result = await percentileFilter(source, Number(r), Number(p));
+          const ms = performance.now() - start;
+          // A result for an image since replaced is dropped.
+          if (source === image) {
+            output.getContext('2d').putImageData(result, 0, 0);
+            status.textContent = `Radius ${r}, percentile ${p}, filtered in ${ms.toFixed(0)} ms ${setup}`;
+          }
+        } catch (error) {
+          status.textContent = `Failed: ${error}`;
+        }
+      } while (again);
+      running = false;
     };
+    // Waits for a pause in a slider's changes.
+    let timer;
+    const later = () => {
+      clearTimeout(timer);
+      timer = setTimeout(run, 100);
+    };
+
+    radius.max = maxRadius;
+    radius.oninput = () => {
+      value.value = radius.value;
+      later();
+    };
+    percentile.oninput = () => {
+      percentileValue.value = percentile.value;
+      later();
+    };
+    radius.disabled = percentile.disabled = false;
+    status.textContent = 'Filtering…';
+    run();
   } else {
     status.textContent =
       'This page must be served with cross-origin isolation headers to run the filter.';
