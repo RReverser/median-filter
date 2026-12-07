@@ -22,28 +22,29 @@
 // with constants, so that workgroup arrays get fixed sizes and loops fixed
 // counts.
 
-// Bits per pixel value: 8 or 16.
+// Threads per workgroup: the most WebGPU promises.
+const WORKGROUP: u32 = {{WORKGROUP}}u;
+// Bits per sample: 8 or 16.
 const BITS: u32 = {{BITS}}u;
-// Distinct pixel values, the size of the counting sort's table.
+const WORD_BITS: u32 = 32u;
+const SAMPLES_PER_WORD: u32 = WORD_BITS / BITS;
+// Distinct sample values, the size of the counting sort's table.
 const NUM_BINS: u32 = 1u << BITS;
-// Side of an output tile: 32 or 64.
+// Side of an output tile.
 const OUT_TILE: u32 = {{OUT_TILE}}u;
-// log2 of the omnigram block a pivot steps over: 6 or 7.
+// log2 of the pixels in an omnigram block, the unit a pivot steps by.
 const SHIFT: u32 = {{SHIFT}}u;
 const BLOCK: u32 = 1u << SHIFT;
-// 32-bit words of a block's window bitmask.
-const BLOCK_WORDS: u32 = BLOCK / 32u;
-// Seed pixels, solved from scratch, on a grid of SEEDS_X by SEEDS_Y.
-const SEEDS_X: u32 = 8u;
-const SEEDS_Y: u32 = {{SEEDS_Y}}u;
-const NUM_SEEDS: u32 = SEEDS_X * SEEDS_Y;
-const SPACING_X: u32 = OUT_TILE / SEEDS_X;
-const SPACING_Y: u32 = OUT_TILE / SEEDS_Y;
-const SEED_OFFSET_X: u32 = SPACING_X / 2u;
-const SEED_OFFSET_Y: u32 = SPACING_Y / 2u;
-const WORKGROUP: u32 = 256u;
-// An omnigram coordinate past the tile's end, outside every window.
-const SENTINEL: u32 = 0x40004000u;
+// Words of a block's window bitmask.
+const BLOCK_WORDS: u32 = BLOCK / WORD_BITS;
+// Bits of each of an omnigram coordinate's halves, `y` above `x`.
+const COORD_BITS: u32 = 16u;
+// Seed pixels, solved from scratch, on a grid of SEEDS.x by SEEDS.y, from which
+// windows move left and right to fill in the seed rows, then up and down.
+const SEEDS: vec2<u32> = vec2<u32>(8u, {{SEEDS_Y}}u);
+const NUM_SEEDS: u32 = SEEDS.x * SEEDS.y;
+const SPACING: vec2<u32> = OUT_TILE / SEEDS;
+const SEED_OFFSET: vec2<u32> = SPACING / 2u;
 
 struct Dims {
     // The image's width and height, in pixels.
@@ -54,7 +55,8 @@ struct Dims {
     in_tile: u32,
     // Pixels of an input tile that some window covers: the omnigram's length.
     elements: u32,
-    // `elements` rounded up to 128, a tile's stride in `values` and `omnigram`.
+    // `elements` rounded up to whole blocks, a tile's stride in `values` and
+    // `omnigram`.
     stride: u32,
     // Output tiles in a row of the image.
     tile_columns: u32,
@@ -66,22 +68,17 @@ struct Dims {
     threshold: i32,
     // One-based rank of the result within a window.
     percentile: i32,
-    // Rows of a window, 2 * radius + 1.
-    num_offsets: u32,
     // Omnigram blocks below the lowest that quantized ordinals tell apart.
     omnigram_offset: i32,
     // Omnigram blocks, rounded up.
-    num_buckets: u32,
+    num_blocks: u32,
     // A tile's stride in `scratch`.
     scratch_stride: u32,
 }
 
 @group(0) @binding(0) var<uniform> dims: Dims;
-// [0, 256): each input tile row's inset from the tile's sides, which leaves out
-// the corners no window covers. Then the window's leading and trailing edges,
-// as offsets from its center in the ordinal image, a 256-entry array each:
-// north, south, west and east.
-@group(0) @binding(1) var<storage, read> params: array<i32>;
+// Each window row's inset from the window's bounding square, top to bottom.
+@group(0) @binding(1) var<storage, read> insets: array<i32>;
 // The image's samples, packed into words.
 @group(0) @binding(2) var<storage, read> input: array<u32>;
 // The filtered samples, one per word, where the image's are.
@@ -90,19 +87,14 @@ struct Dims {
 @group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
 // Per tile: the sorted values, the reverse map from ordinals to values.
 @group(0) @binding(5) var<storage, read_write> values: array<u32>;
-// Per tile: the sorted pixels' coordinates, `y << 16 | x`.
+// Per tile: the sorted pixels' coordinates.
 @group(0) @binding(6) var<storage, read_write> omnigram: array<u32>;
 // Per tile: the quantized ordinal of each input tile pixel.
 @group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
 
-const PARAM_INSETS: u32 = 0u;
-const PARAM_OFFSETS_N: u32 = 256u;
-const PARAM_OFFSETS_S: u32 = 512u;
-const PARAM_OFFSETS_W: u32 = 768u;
-const PARAM_OFFSETS_E: u32 = 1024u;
-
-var<workgroup> row_pivots: array<i32, SEEDS_Y * OUT_TILE>;
-var<workgroup> row_counts: array<i32, SEEDS_Y * OUT_TILE>;
+// The seed rows' pivots and counts.
+var<workgroup> row_pivots: array<i32, SEEDS.y * OUT_TILE>;
+var<workgroup> row_counts: array<i32, SEEDS.y * OUT_TILE>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 
 // The sample of input tile pixel `pixel` in channel `channel`, or zero beyond
@@ -113,17 +105,21 @@ fn read_input(in_origin: vec2<i32>, pixel: vec2<u32>, channel: u32) -> u32 {
         return 0u;
     }
     let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + channel;
-    if BITS == 8u {
-        return (input[index >> 2u] >> ((index & 3u) * 8u)) & 0xFFu;
-    } else {
-        return (input[index >> 1u] >> ((index & 1u) * 16u)) & 0xFFFFu;
-    }
+    return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * BITS, BITS);
+}
+
+fn pack_coord(pixel: vec2<u32>) -> u32 {
+    return insertBits(pixel.x, pixel.y, COORD_BITS, COORD_BITS);
+}
+
+fn unpack_coord(coord: u32) -> vec2<u32> {
+    return vec2<u32>(extractBits(coord, 0u, COORD_BITS), extractBits(coord, COORD_BITS, COORD_BITS));
 }
 
 // Whether the omnigram coordinate `coord` is in the window centered on
 // `center`.
 fn in_circle(coord: u32, center: vec2<i32>) -> bool {
-    let d = vec2<i32>(i32(coord & 0xFFFFu), i32(coord >> 16u)) - center;
+    let d = vec2<i32>(unpack_coord(coord)) - center;
     return dot(d, d) <= dims.threshold;
 }
 
@@ -138,27 +134,25 @@ fn nth_set_bit(mask: u32, n: i32) -> u32 {
 
 // Where window `center`'s pixels in quantized block `pivot` are, as a
 // bitmask.
-fn block_bits(base: u32, pivot: i32, center: vec2<i32>) -> array<u32, 4> {
-    var bits: array<u32, 4>;
+fn block_bits(base: u32, pivot: i32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
+    var bits: array<u32, BLOCK_WORDS>;
     let start = base + u32((pivot + dims.omnigram_offset) << SHIFT);
     for (var w = 0u; w < BLOCK_WORDS; w++) {
         var mask = 0u;
-        for (var b = 0u; b < 32u; b++) {
-            if in_circle(omnigram[start + w * 32u + b], center) {
-                mask |= 1u << b;
-            }
+        for (var b = 0u; b < WORD_BITS; b++) {
+            mask |= u32(in_circle(omnigram[start + w * WORD_BITS + b], center)) << b;
         }
         bits[w] = mask;
     }
     return bits;
 }
 
-fn popcount_bits(bits: array<u32, 4>) -> i32 {
-    var total = 0;
+fn popcount_bits(bits: array<u32, BLOCK_WORDS>) -> i32 {
+    var total = 0u;
     for (var w = 0u; w < BLOCK_WORDS; w++) {
-        total += i32(countOneBits(bits[w]));
+        total += countOneBits(bits[w]);
     }
-    return total;
+    return i32(total);
 }
 
 // After a window moves and `count` holds how many of its pixels have quantized
@@ -168,63 +162,45 @@ fn popcount_bits(bits: array<u32, 4>) -> i32 {
 // next window.
 fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, i32>, count: ptr<function, i32>) -> u32 {
     let percentile = dims.percentile;
-    var bits: array<u32, 4>;
+    var bits: array<u32, BLOCK_WORDS>;
     loop {
-        let down = *count >= percentile;
-        var block = *pivot;
-        if down {
-            block -= 1;
-        }
-        bits = block_bits(base, block, center);
-        let popct = popcount_bits(bits);
-        if down {
-            *count -= popct;
+        if *count >= percentile {
             *pivot -= 1;
+            bits = block_bits(base, *pivot, center);
+            *count -= popcount_bits(bits);
             if *count < percentile {
                 break;
             }
         } else {
-            if *count + popct >= percentile {
+            bits = block_bits(base, *pivot, center);
+            let n = popcount_bits(bits);
+            if *count + n >= percentile {
                 break;
             }
-            *count += popct;
+            *count += n;
             *pivot += 1;
         }
     }
 
     // `SolveLastBits`: the result is in block `pivot`.
-    var solution = *pivot << SHIFT;
-    var pivot_adj = *pivot;
-    var count_adj = *count;
-    var c = *count;
-    var lo = bits[0];
-    var hi = bits[1];
-    if BLOCK_WORDS == 4u {
-        let first = i32(countOneBits(bits[0]) + countOneBits(bits[1]));
-        if c + first < percentile {
-            pivot_adj += 1;
-            count_adj += first + i32(countOneBits(bits[2]) + countOneBits(bits[3]));
-            c += first;
-            lo = bits[2];
-            hi = bits[3];
-            solution += 64;
+    var nth = percentile - *count;
+    var word = 0u;
+    loop {
+        let n = i32(countOneBits(bits[word]));
+        if nth <= n {
+            break;
         }
+        nth -= n;
+        word++;
     }
-    if c + i32(countOneBits(lo)) < percentile {
-        // The result is nearer the block's upper end, so the next window
-        // starts from there, unless the quantized pivot would overflow.
-        if BLOCK_WORDS == 2u && pivot_adj < 255 {
-            pivot_adj += 1;
-            count_adj += i32(countOneBits(lo) + countOneBits(hi));
-        }
-        c += i32(countOneBits(lo));
-        solution += 32 + i32(nth_set_bit(hi, percentile - c));
-    } else {
-        solution += i32(nth_set_bit(lo, percentile - c));
+    let solution = (u32(*pivot + dims.omnigram_offset) << SHIFT) + word * WORD_BITS + nth_set_bit(bits[word], nth);
+    // If the result is in the block's second half, the next window starts
+    // from the block's end, unless the quantized pivot would overflow.
+    if word >= BLOCK_WORDS / 2u && (BLOCK_WORDS > 2u || *pivot < 255) {
+        *count += popcount_bits(bits);
+        *pivot += 1;
     }
-    *pivot = pivot_adj;
-    *count = count_adj;
-    return values[base + u32(solution + (dims.omnigram_offset << SHIFT))];
+    return values[base + solution];
 }
 
 fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32) {
@@ -234,16 +210,55 @@ fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32
     }
 }
 
-fn seed_center(seed: u32, radius: u32) -> vec2<i32> {
-    let out_x = SEED_OFFSET_X + (seed % SEEDS_X) * SPACING_X;
-    let out_y = SEED_OFFSET_Y + (seed / SEEDS_X) * SPACING_Y;
-    return vec2<i32>(i32(radius + out_x), i32(radius + out_y));
+fn seed_output(seed: u32) -> vec2<u32> {
+    return SEED_OFFSET + vec2<u32>(seed % SEEDS.x, seed / SEEDS.x) * SPACING;
 }
 
-// Whether input tile pixel `pixel` is in some window.
-fn covered(pixel: vec2<u32>) -> bool {
-    let inset = u32(params[PARAM_INSETS + pixel.y]);
-    return pixel.x >= inset && pixel.x < dims.in_tile - inset;
+// Whether input tile pixel `pixel` is in some window: the tile's rows nearer
+// its edges than the radius are inset as the window's are.
+fn covered(pixel: vec2<u32>, radius: u32) -> bool {
+    let edge = min(pixel, dims.in_tile - 1u - pixel);
+    return edge.y >= radius || edge.x >= u32(insets[edge.y]);
+}
+
+// Moves a window one pixel, by `step`, from center `origin`, keeping `count` the
+// number of its pixels with ordinals below `pivot`: adds those of the pixels
+// it gains, past its leading edge, and subtracts those it loses.
+fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i32, pivot: i32, count: ptr<function, i32>) {
+    let across = abs(step.yx);
+    let in_tile = i32(dims.in_tile);
+    for (var k = 0; k <= 2 * radius; k++) {
+        let half_chord = radius - insets[k];
+        let line = origin + across * (k - radius);
+        let leading = line + step * (half_chord + 1);
+        let trailing = line - step * half_chord;
+        let lead = i32(ordinal[ordinal_base + u32(leading.y * in_tile + leading.x)]);
+        let trail = i32(ordinal[ordinal_base + u32(trailing.y * in_tile + trailing.x)]);
+        *count += i32(lead < pivot) - i32(trail < pivot);
+    }
+}
+
+// Moves the window of output pixel `out`, with `pivot` and `count`, `steps`
+// times by `step`, filtering each pixel it reaches. If `seed_row` isn't
+// negative, records each pixel's pivot and count in that seed row.
+fn sweep(
+    base: u32, ordinal_base: u32, tile_origin: vec2<u32>, channel: u32, radius: u32,
+    start: vec2<u32>, step: vec2<i32>, steps: u32, start_pivot: i32, start_count: i32,
+    seed_row: i32,
+) {
+    var pivot = start_pivot;
+    var count = start_count;
+    var center = vec2<i32>(start + radius);
+    for (var i = 0u; i < steps; i++) {
+        update_count(ordinal_base, center, step, i32(radius), pivot, &count);
+        center += step;
+        let out = vec2<u32>(center) - radius;
+        write_output(tile_origin, out, channel, solve(base, center, &pivot, &count));
+        if seed_row >= 0 {
+            row_pivots[u32(seed_row) * OUT_TILE + out.x] = pivot;
+            row_counts[u32(seed_row) * OUT_TILE + out.x] = count;
+        }
+    }
 }
 
 @compute @workgroup_size(WORKGROUP)
@@ -276,9 +291,8 @@ fn main(
     storageBarrier();
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel) {
-            let value = read_input(in_origin, pixel, channel);
-            atomicAdd(&scratch[scratch_base + value], 1u);
+        if covered(pixel, radius) {
+            atomicAdd(&scratch[scratch_base + read_input(in_origin, pixel, channel)], 1u);
         }
     }
     storageBarrier();
@@ -312,66 +326,65 @@ fn main(
 
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel) {
+        if covered(pixel, radius) {
             let value = read_input(in_origin, pixel, channel);
             let at = base + atomicAdd(&scratch[scratch_base + value], 1u);
-            omnigram[at] = pixel.y << 16u | pixel.x;
+            omnigram[at] = pack_coord(pixel);
             values[at] = value;
         }
     }
-    // Blocks past the end read coordinates outside every window.
+    // As in the crate, the last block is padded with the tile's corner, which
+    // no window covers.
     for (var i = dims.elements + lid; i < dims.stride; i += WORKGROUP) {
-        omnigram[base + i] = SENTINEL;
-        values[base + i] = 0u;
+        omnigram[base + i] = pack_coord(vec2<u32>(0u));
     }
     storageBarrier();
 
     // `SolveSeedPixels`: histograms of each seed pixel's window over the
     // omnigram's blocks, in the sort's table, which is no longer needed.
-    let num_buckets = dims.num_buckets;
-    for (var item = lid; item < NUM_SEEDS * num_buckets; item += WORKGROUP) {
+    let num_blocks = dims.num_blocks;
+    for (var item = lid; item < NUM_SEEDS * num_blocks; item += WORKGROUP) {
         let seed = item % NUM_SEEDS;
-        let bucket = item / NUM_SEEDS;
-        let center = seed_center(seed, radius);
+        let block = item / NUM_SEEDS;
+        let center = vec2<i32>(seed_output(seed) + radius);
         var sum = 0u;
         for (var i = 0u; i < BLOCK; i++) {
-            sum += u32(in_circle(omnigram[base + bucket * BLOCK + i], center));
+            sum += u32(in_circle(omnigram[base + block * BLOCK + i], center));
         }
-        atomicStore(&scratch[scratch_base + seed * num_buckets + bucket], sum);
+        atomicStore(&scratch[scratch_base + seed * num_blocks + block], sum);
     }
     storageBarrier();
 
     // Finds the block with each seed's result, then the result in it.
     if lid < NUM_SEEDS {
-        let hist = scratch_base + lid * num_buckets;
-        var bucket = 0u;
+        let histogram = scratch_base + lid * num_blocks;
+        var block = 0u;
         var count = 0;
         loop {
-            let n = i32(atomicLoad(&scratch[hist + bucket]));
-            if count + n >= percentile || bucket + 1u >= num_buckets {
+            let n = i32(atomicLoad(&scratch[histogram + block]));
+            if count + n >= percentile || block + 1u >= num_blocks {
                 break;
             }
             count += n;
-            bucket++;
+            block++;
         }
-        let center = seed_center(lid, radius);
+        let out = seed_output(lid);
+        let center = vec2<i32>(out + radius);
         var nth = percentile - count;
-        var found = bucket * BLOCK;
+        var found = block * BLOCK;
         for (var i = 0u; i < BLOCK; i++) {
-            if in_circle(omnigram[base + bucket * BLOCK + i], center) {
+            if in_circle(omnigram[base + block * BLOCK + i], center) {
                 nth -= 1;
                 if nth == 0 {
-                    found = bucket * BLOCK + i;
+                    found = block * BLOCK + i;
                     break;
                 }
             }
         }
-        let seed_x = lid % SEEDS_X;
-        let seed_y = lid / SEEDS_X;
-        let out_x = SEED_OFFSET_X + seed_x * SPACING_X;
-        write_output(tile_origin, vec2<u32>(out_x, SEED_OFFSET_Y + seed_y * SPACING_Y), channel, values[base + found]);
-        row_pivots[seed_y * OUT_TILE + out_x] = i32(bucket) - dims.omnigram_offset;
-        row_counts[seed_y * OUT_TILE + out_x] = count;
+        write_output(tile_origin, out, channel, values[base + found]);
+        let row = lid / SEEDS.x * OUT_TILE + out.x;
+        row_pivots[row] = i32(block) - dims.omnigram_offset;
+        row_counts[row] = count;
     }
 
     // The ordinal image: each pixel's block in the omnigram, offset so that
@@ -379,8 +392,8 @@ fn main(
     // window are left as they are, since nothing reads them.
     for (var i = lid; i < dims.elements; i += WORKGROUP) {
         let q = clamp(i32(i >> SHIFT) - dims.omnigram_offset, 0, 255);
-        let coord = omnigram[base + i];
-        ordinal[ordinal_base + (coord >> 16u) * in_tile + (coord & 0xFFFFu)] = u32(q);
+        let pixel = unpack_coord(omnigram[base + i]);
+        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = u32(q);
     }
     // For the ordinal image, and for the seeds' pivots and counts.
     storageBarrier();
@@ -390,80 +403,25 @@ fn main(
     // fill in the seed rows.
     if lid < 2u * NUM_SEEDS {
         let seed = lid % NUM_SEEDS;
-        let seed_y = seed / SEEDS_X;
+        let out = seed_output(seed);
+        let seed_row = seed / SEEDS.x;
+        let at = seed_row * OUT_TILE + out.x;
         let right = lid >= NUM_SEEDS;
-        var out_x = SEED_OFFSET_X + (seed % SEEDS_X) * SPACING_X;
-        let out_y = SEED_OFFSET_Y + seed_y * SPACING_Y;
-        var pivot = row_pivots[seed_y * OUT_TILE + out_x];
-        var count = row_counts[seed_y * OUT_TILE + out_x];
-        var steps = SEED_OFFSET_X;
-        if right {
-            steps = SPACING_X - 1u - SEED_OFFSET_X;
-        }
-        for (var step = 0u; step < steps; step++) {
-            var center_index: i32;
-            var leading_at: u32;
-            var trailing_at: u32;
-            if right {
-                out_x += 1u;
-                center_index = i32((radius + out_y) * in_tile + radius + out_x);
-                leading_at = PARAM_OFFSETS_E;
-                trailing_at = PARAM_OFFSETS_W;
-            } else {
-                out_x -= 1u;
-                center_index = i32((radius + out_y) * in_tile + radius + out_x + 1u);
-                leading_at = PARAM_OFFSETS_W;
-                trailing_at = PARAM_OFFSETS_E;
-            }
-            for (var k = 0u; k < dims.num_offsets; k++) {
-                let leading = i32(ordinal[ordinal_base + u32(center_index + params[leading_at + k])]);
-                let trailing = i32(ordinal[ordinal_base + u32(center_index + params[trailing_at + k])]);
-                count += i32(leading < pivot) - i32(trailing < pivot);
-            }
-            let center = vec2<i32>(i32(radius + out_x), i32(radius + out_y));
-            write_output(tile_origin, vec2<u32>(out_x, out_y), channel, solve(base, center, &pivot, &count));
-            row_pivots[seed_y * OUT_TILE + out_x] = pivot;
-            row_counts[seed_y * OUT_TILE + out_x] = count;
-        }
+        let step = select(vec2<i32>(-1, 0), vec2<i32>(1, 0), right);
+        let steps = select(SEED_OFFSET.x, SPACING.x - 1u - SEED_OFFSET.x, right);
+        sweep(base, ordinal_base, tile_origin, channel, radius, out, step, steps, row_pivots[at], row_counts[at], i32(seed_row));
     }
     workgroupBarrier();
 
     // `VerticalSweep`: from each seed row, moves the windows up and down to
     // fill in the tile.
-    for (var item = lid; item < OUT_TILE * 2u * SEEDS_Y; item += WORKGROUP) {
-        let out_x = item % OUT_TILE;
-        let row = item / OUT_TILE;
-        let down = row >= SEEDS_Y;
-        let seed_y = row % SEEDS_Y;
-        var out_y = SEED_OFFSET_Y + seed_y * SPACING_Y;
-        var pivot = row_pivots[seed_y * OUT_TILE + out_x];
-        var count = row_counts[seed_y * OUT_TILE + out_x];
-        var steps = SEED_OFFSET_Y;
-        if down {
-            steps = SPACING_Y - 1u - SEED_OFFSET_Y;
-        }
-        for (var step = 0u; step < steps; step++) {
-            var center_index: i32;
-            var leading_at: u32;
-            var trailing_at: u32;
-            if down {
-                out_y += 1u;
-                center_index = i32((radius + out_y) * in_tile + radius + out_x);
-                leading_at = PARAM_OFFSETS_S;
-                trailing_at = PARAM_OFFSETS_N;
-            } else {
-                out_y -= 1u;
-                center_index = i32((radius + out_y + 1u) * in_tile + radius + out_x);
-                leading_at = PARAM_OFFSETS_N;
-                trailing_at = PARAM_OFFSETS_S;
-            }
-            for (var k = 0u; k < dims.num_offsets; k++) {
-                let leading = i32(ordinal[ordinal_base + u32(center_index + params[leading_at + k])]);
-                let trailing = i32(ordinal[ordinal_base + u32(center_index + params[trailing_at + k])]);
-                count += i32(leading < pivot) - i32(trailing < pivot);
-            }
-            let center = vec2<i32>(i32(radius + out_x), i32(radius + out_y));
-            write_output(tile_origin, vec2<u32>(out_x, out_y), channel, solve(base, center, &pivot, &count));
-        }
+    for (var item = lid; item < OUT_TILE * 2u * SEEDS.y; item += WORKGROUP) {
+        let seed_row = item / OUT_TILE % SEEDS.y;
+        let out = vec2<u32>(item % OUT_TILE, SEED_OFFSET.y + seed_row * SPACING.y);
+        let at = seed_row * OUT_TILE + out.x;
+        let down = item >= OUT_TILE * SEEDS.y;
+        let step = select(vec2<i32>(0, -1), vec2<i32>(0, 1), down);
+        let steps = select(SEED_OFFSET.y, SPACING.y - 1u - SEED_OFFSET.y, down);
+        sweep(base, ordinal_base, tile_origin, channel, radius, out, step, steps, row_pivots[at], row_counts[at], -1);
     }
 }

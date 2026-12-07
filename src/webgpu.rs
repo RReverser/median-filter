@@ -49,9 +49,6 @@ use crate::ordinal::OrdinalType;
 /// code.
 pub const GPU_MAX_RADIUS: u32 = 96;
 
-/// The CUDA code pads each tile's omnigram to a multiple of this.
-const OMNIGRAM_PAD: u32 = 128;
-
 /// The most memory a scratch buffer is given, whatever the device allows.
 const SCRATCH_BUDGET: u64 = 128 << 20;
 
@@ -121,6 +118,12 @@ impl Variant {
 
     fn source(self) -> String {
         SHADER
+            .replace(
+                "{{WORKGROUP}}",
+                &wgpu::Limits::default()
+                    .max_compute_invocations_per_workgroup
+                    .to_string(),
+            )
             .replace("{{BITS}}", &self.bits.to_string())
             .replace("{{OUT_TILE}}", &self.out_tile.to_string())
             .replace("{{SHIFT}}", &self.shift.to_string())
@@ -141,11 +144,10 @@ struct Dims {
     tile_base: u32,
     threshold: i32,
     percentile: i32,
-    num_offsets: u32,
     omnigram_offset: i32,
-    num_buckets: u32,
+    num_blocks: u32,
     scratch_stride: u32,
-    _pad: [u32; 2],
+    _pad: [u32; 3],
 }
 
 /// A percentile filter on a GPU device.
@@ -360,9 +362,9 @@ impl GpuFilter {
     ) -> Result<Vec<u32>, GpuError> {
         let device = &self.device;
         let storage = wgpu::BufferUsages::STORAGE;
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("median-filter params"),
-            contents: bytemuck::cast_slice(&plan.params),
+        let insets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("median-filter insets"),
+            contents: bytemuck::cast_slice(&plan.insets),
             usage: storage,
         });
         let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -413,7 +415,7 @@ impl GpuFilter {
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
                 let [a, b, c, d] = &scratch;
-                let group = self.bind_group(&[&uniform, &params, &input, &output, a, b, c, d]);
+                let group = self.bind_group(&[&uniform, &insets, &input, &output, a, b, c, d]);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
             }
@@ -483,7 +485,7 @@ struct Plan {
     variant: Variant,
     num_tiles: u32,
     dims: Dims,
-    params: Vec<i32>,
+    insets: Vec<i32>,
 }
 
 impl Plan {
@@ -502,44 +504,25 @@ impl Plan {
         channels: u32,
     ) -> Self {
         let kernel = CircularKernel::new(radius as usize);
-        let r = radius as i32;
         let tile = variant.out_tile;
         let tile_columns = image_size[0].div_ceil(tile);
         let tile_rows = image_size[1].div_ceil(tile);
         let in_tile = tile + 2 * radius;
-        let it = in_tile as i32;
 
-        // Each window row's inset, top to bottom.
+        // Each window row's inset, top to bottom. The input tile's rows
+        // nearer its edges than the radius lose as much on each side, so it
+        // loses twice what the window does.
         let insets: Vec<i32> = kernel
             .row_spans()
             .map(|span| *span.extent.start() as i32)
             .collect();
-
-        let mut params = vec![0i32; 1280];
-        let mut elements = in_tile * in_tile;
-        for row in 0..it {
-            let inset = if row < r {
-                insets[row as usize]
-            } else if row > it - 1 - r {
-                insets[(it - 1 - row) as usize]
-            } else {
-                0
-            };
-            params[row as usize] = inset;
-            elements -= 2 * inset as u32;
-        }
-        for (i, &inset) in insets.iter().enumerate() {
-            let along = i as i32 - r;
-            params[256 + i] = (inset - r - 1) * it + along;
-            params[512 + i] = (r - inset) * it + along;
-            params[768 + i] = (inset - r - 1) + it * along;
-            params[1024 + i] = (r - inset) + it * along;
-        }
+        let trimmed = insets.iter().sum::<i32>() as u32;
+        let elements = in_tile * in_tile - 2 * trimmed;
 
         let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
         let rank = i32::from(rank);
         let block = 1 << variant.shift;
-        let num_buckets = elements.div_ceil(block);
+        let num_blocks = elements.div_ceil(block);
         let seeds = 8 * variant.seeds_y;
         Self {
             variant,
@@ -549,18 +532,17 @@ impl Plan {
                 channels,
                 in_tile,
                 elements,
-                stride: elements.next_multiple_of(OMNIGRAM_PAD),
+                stride: num_blocks * block,
                 tile_columns,
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
                 percentile: rank,
-                num_offsets: 2 * radius + 1,
                 omnigram_offset: (rank >> variant.shift) - 1,
-                num_buckets,
-                scratch_stride: (1u32 << variant.bits).max(seeds * num_buckets),
-                _pad: [0; 2],
+                num_blocks,
+                scratch_stride: (1u32 << variant.bits).max(seeds * num_blocks),
+                _pad: [0; 3],
             },
-            params,
+            insets,
         }
     }
 
