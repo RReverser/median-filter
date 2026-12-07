@@ -20,9 +20,17 @@ fn main() {
             assert!(status.success(), "`git submodule update` failed: {status}");
         }
 
-        let dst = cmake::Config::new("tests/abseil-cpp")
-            .define("CMAKE_CXX_STANDARD", "17")
-            .build();
+        let mut build = cc::Build::new();
+        build.prefer_clang_cl_over_msvc(true);
+        // MSVC has no such flag, and needs none.
+        let pthread = !build.get_compiler().is_like_msvc();
+
+        let mut abseil = cmake::Config::new("tests/abseil-cpp");
+        abseil.define("CMAKE_CXX_STANDARD", "17");
+        if pthread {
+            abseil.cflag("-pthread").cxxflag("-pthread");
+        }
+        let dst = abseil.build();
 
         let abseil_lib_dir = dst.join("lib");
         abseil_lib_dir
@@ -37,10 +45,10 @@ fn main() {
                 );
             });
 
-        let mut build = cc::Build::new();
-
+        if pthread {
+            build.flag("-pthread");
+        }
         build
-            .prefer_clang_cl_over_msvc(true)
             .include(dst.join("include"))
             .include("tests/cpp")
             .files([
