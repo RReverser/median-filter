@@ -13,6 +13,7 @@ use js_sys::Uint8ClampedArray;
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::ImageData;
 
+#[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
 /// The largest radius `percentileFilter` accepts.
