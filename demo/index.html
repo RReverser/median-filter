@@ -37,11 +37,12 @@
   a { color: var(--accent); }
   .lede { font-size: 1.1rem; }
   /* A row per slider: its name, the slider and its value. */
-  .controls {
+  #controls {
     display: grid;
     grid-template-columns: max-content 1fr max-content;
     align-items: center;
     gap: 0.75rem 1rem;
+    min-inline-size: 0;
     margin: 2rem 0 1.5rem;
     padding: 1rem 1.25rem;
     background: var(--surface);
@@ -50,10 +51,10 @@
     scroll-snap-align: start;
     scroll-margin-top: 1rem;
   }
-  .controls label { display: contents; }
-  .controls input { accent-color: var(--accent); }
-  .controls p { grid-column: 1 / -1; margin: 0; color: var(--muted); }
-  .controls output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  #controls label { display: contents; }
+  #controls input { accent-color: var(--accent); }
+  #controls p { grid-column: 1 / -1; margin: 0; color: var(--muted); }
+  #controls output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1.5rem; }
   figure { margin: 0; }
   img, canvas {
@@ -83,36 +84,38 @@
   figcaption { margin-top: 0.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 </style>
 <main>
-  <h1>Fast isotropic median filter</h1>
-  <p class="lede">
-    A median filter replaces each pixel with the median of the pixels around it. It smooths an
-    image while keeping its edges sharp, and ignores outliers such as specks of noise.
-  </p>
-  <p>
-    This one uses a circular window, which avoids the streaks a square one leaves, and stays fast
-    at large radii. It implements Ben Weiss's
-    <a href="https://doi.org/10.1145/3721238.3730763">Fast Isotropic Median Filtering</a>
-    (SIGGRAPH 2025) in Rust, compiled to WebAssembly and run here on all your processor's cores.
-    Check out the code at
-    <a href="https://github.com/RReverser/median-filter">RReverser/median-filter</a>.
-  </p>
+  <header>
+    <h1>Fast isotropic median filter</h1>
+    <p class="lede">
+      A median filter replaces each pixel with the median of the pixels around it. It smooths an
+      image while keeping its edges sharp, and ignores outliers such as specks of noise.
+    </p>
+    <p>
+      This one uses a circular window, which avoids the streaks a square one leaves, and stays fast
+      at large radii. It implements Ben Weiss's
+      <a href="https://doi.org/10.1145/3721238.3730763">Fast Isotropic Median Filtering</a>
+      (SIGGRAPH 2025) in Rust, compiled to WebAssembly and run here on all your processor's cores.
+      Check out the code at
+      <a href="https://github.com/RReverser/median-filter">RReverser/median-filter</a>.
+    </p>
+  </header>
 
-  <div class="controls">
+  <fieldset id="controls" disabled>
     <p id="setup" hidden>
       Running on <a href="https://github.com/RReverser/wasm-bindgen-rayon"><span id="threads"></span>
       threads</a>, <span id="relaxed">relaxed </span><a href="https://v8.dev/features/simd">SIMD</a>
     </p>
     <label>
       Radius
-      <input id="radius" type="range" min="2" value="25" disabled>
+      <input id="radius" type="range" min="2" value="25">
       <output id="value" for="radius">25</output>
     </label>
     <label>
       Percentile
-      <input id="percentile" type="range" min="0" max="1" step="0.05" value="0.5" disabled>
+      <input id="percentile" type="range" min="0" max="1" step="0.05" value="0.5">
       <output id="percentileValue" for="percentile">0.5</output>
     </label>
-  </div>
+  </fieldset>
 
   <div class="images">
     <figure>
@@ -199,7 +202,7 @@
     image = context.getImageData(0, 0, canvas.width, canvas.height);
     output.width = image.width;
     output.height = image.height;
-    radius.disabled = percentile.disabled = false;
+    controls.disabled = false;
     caption.textContent = 'Filtering…';
     run();
   };
