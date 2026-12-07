@@ -1,8 +1,16 @@
 [package]
 name = "median-filter"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "A fast circular-window median and percentile filter for 8- and 16-bit images"
+repository = "https://github.com/RReverser/median-filter"
+readme = "README.md"
+keywords = ["median", "filter", "image", "simd", "wasm"]
+categories = ["multimedia::images", "computer-vision", "wasm"]
+# The library alone: the tests and benchmarks need the C++ reference's
+# submodules, and the rest is for the web demo.
+include = ["/src", "/build.rs", "/README.md", "/LICENSE"]
 
 [lib]
 # A `cdylib` too, for `wasm-bindgen` to turn into a JavaScript module.
