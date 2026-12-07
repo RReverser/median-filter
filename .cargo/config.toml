@@ -15,3 +15,7 @@ rustflags = [
     "-C", "link-arg=--export=__tls_align",
     "-C", "link-arg=--export=__tls_base",
 ]
+
+# The Wasm module needs the standard library rebuilt with atomics.
+[unstable]
+build-std = ["panic_abort", "std"]

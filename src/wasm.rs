@@ -2,8 +2,8 @@
 //!
 //! `js/index.js` wraps these for use from a page: it runs them on a Web
 //! Worker, after starting the thread pool there. Threads need atomics, so
-//! the module is built with nightly Rust, `-Z build-std=panic_abort,std` and
-//! the target features `.cargo/config.toml` sets, and pages that use it
+//! the module is built with nightly Rust, which rebuilds the standard library
+//! with the target features `.cargo/config.toml` sets, and pages that use it
 //! need cross-origin isolation. `pnpm build` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
