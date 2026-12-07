@@ -27,6 +27,9 @@
       background: #000;
     }
   }
+  /* Scrolling near the controls stops with them at the top, past the
+     description. */
+  html { scroll-snap-type: y proximity; }
   body { margin: 0; }
   main { max-width: 68rem; margin: 0 auto; padding: 2.5rem 1.5rem 4rem; }
   h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 0.75rem; }
@@ -45,6 +48,8 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 0.75rem;
+    scroll-snap-align: start;
+    scroll-margin-top: 1rem;
   }
   .controls label { display: flex; align-items: center; gap: 0.75rem; flex: 1 1 20rem; }
   .controls input { flex: 1; accent-color: var(--accent); }
