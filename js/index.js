@@ -4,13 +4,13 @@
 import * as detect from 'wasm-feature-detect';
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-const ready = await new Promise((resolve, reject) => {
-  worker.addEventListener('message', ({ data }) => resolve(data), { once: true });
-  worker.addEventListener('error', reject, { once: true });
-  // Detected here rather than in the worker, which can't use the page's
-  // import map to find `wasm-feature-detect`.
-  detect.relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), reject);
-});
+const started = Promise.withResolvers();
+worker.addEventListener('message', ({ data }) => started.resolve(data), { once: true });
+worker.addEventListener('error', started.reject, { once: true });
+// Detected here rather than in the worker, which can't use the page's import
+// map to find `wasm-feature-detect`.
+detect.relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), started.reject);
+const ready = await started.promise;
 
 /** The largest radius `percentileFilter` accepts. */
 export const { maxRadius } = ready;
@@ -40,8 +40,8 @@ worker.onmessage = ({ data: { id, output, error } }) => {
  */
 export default function percentileFilter(imageData, radius, percentile = 0.5) {
   const id = nextId++;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    worker.postMessage({ id, imageData, radius, percentile });
-  });
+  const result = Promise.withResolvers();
+  pending.set(id, result);
+  worker.postMessage({ id, imageData, radius, percentile });
+  return result.promise;
 }
