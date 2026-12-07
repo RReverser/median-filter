@@ -53,7 +53,6 @@ jobs:
       - run: cargo bench --bench median_bench -- "$BENCH"
         env:
           BENCH: ${{ inputs.bench }}
-          # Replaces `.cargo/config.toml`'s flags, so repeats them.
           RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
           # Keeps `RUSTFLAGS` off build scripts, as in CI's `test`.
           CARGO_BUILD_TARGET: ${{ matrix.target }}

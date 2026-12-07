@@ -47,8 +47,8 @@ beyond the edges count as zero. It runs on Rayon's thread pool.
 `percentile_filter` also takes a percentile and picks that value of each
 window instead of the median: 0.0 for the smallest, 1.0 for the largest.
 
-Build with `-C target-cpu=native` (as `.cargo/config.toml` does) or another
-target CPU to use its SIMD instructions; the only check at run time is for
+SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
+another target CPU to use its instructions. The only check at run time is for
 processors with slow `pdep`.
 
 ### JavaScript

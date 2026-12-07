@@ -1,6 +1,3 @@
-[build]
-rustflags = ["-C", "target-cpu=native"]
-
 # Threads, which the JavaScript bindings run the filter on, need atomics and
 # a memory the module imports and shares with its workers, up to the most a
 # 32-bit module can address, with each thread's own storage exported for

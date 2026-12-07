@@ -144,16 +144,18 @@ alpha. On AArch64, the reference's NEON code needs clang rather than GCC:
 CC=clang CXX=clang++ cargo test --release
 ```
 
-`.cargo/config.toml` builds for the host CPU. To test the code for another
-set of target features, override it, for example for AVX2 or plain SSE2:
+Without flags, that only tests the code for the target's baseline features,
+such as plain SSE2. Set a target CPU to test other paths, for example the
+host's own or AVX2:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+```
 
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release
 ```
 
-```bash
-RUSTFLAGS="-C target-cpu=x86-64" cargo test --release
-```
 The WebAssembly build needs nightly Rust with `rust-src` and the
 `wasm32-unknown-unknown` target, plus the `wasm-bindgen` CLI at the version
 in `Cargo.lock`. `npm test` runs the same cases in Chromium, with and without
@@ -181,12 +183,13 @@ sure a benchmark image is realistic, too: sorting costs depend on how many
 distinct values it has, and a badly converted image still filters correctly.
 
 `cargo bench` times this crate and the C++ reference, built with clang for
-the same target CPU, on `examples/rincon.png` (2240×2240), on all threads
-and on one (named with `_1t`). The C++ code runs on as many threads as the
-Rayon pool it is called from. To compare just this crate and the reference:
+the same target CPU, on `examples/rincon.png` (2240×2240), on all threads and
+on one (the `_1t` benchmarks). The C++ code uses as many threads as the Rayon
+pool it's called from. Benchmark for the host CPU, as the crate's users would
+build it. To compare just this crate and the reference:
 
 ```bash
-cargo bench --bench median_bench -- "rust|cpp"
+RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench -- "rust|cpp"
 ```
 
 The `itk` feature adds [ITK](https://itk.org)'s `RankImageFilter` at the
@@ -199,7 +202,7 @@ it in Criterion's quick mode, which runs anything slower than five seconds
 only once:
 
 ```bash
-cargo bench --bench median_bench --features itk -- --quick itk
+RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features itk -- --quick itk
 ```
 
 `npm run bench` builds the JavaScript bindings, times them in Chromium on the
