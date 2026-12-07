@@ -217,14 +217,5 @@ fn itk_median<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, radius: u32) ->
     out
 }
 
-criterion_group! {
-    name = benches;
-    // plotters measures text through the DOM on Wasm, which Node lacks.
-    config = if cfg!(target_family = "wasm") {
-        Criterion::default().without_plots()
-    } else {
-        Criterion::default()
-    };
-    targets = bench_median
-}
+criterion_group!(benches, bench_median);
 criterion_main!(benches);
