@@ -156,15 +156,14 @@
       do {
         again = false;
         const source = image;
-        const [r, p] = [radius.value, percentile.value];
         try {
           const start = performance.now();
-          const result = await percentileFilter(source, Number(r), Number(p));
+          const result = await percentileFilter(source, Number(radius.value), Number(percentile.value));
           const ms = performance.now() - start;
           // A result for an image since replaced is dropped.
           if (source === image) {
             output.getContext('2d').putImageData(result, 0, 0);
-            status.textContent = `Radius ${r}, percentile ${p}, filtered in ${ms.toFixed(0)} ms ${setup}`;
+            status.textContent = `Filtered in ${ms.toFixed(0)} ms ${setup}`;
           }
         } catch (error) {
           status.textContent = `Failed: ${error}`;
