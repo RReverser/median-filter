@@ -1,11 +1,12 @@
 //! Writes the cases `tests/wasm` checks the JavaScript bindings against: RGBA
 //! inputs, and each one's native result, with red, green and blue filtered
-//! on their own and alpha kept, as `medianFilter` does.
+//! on their own and alpha kept, as `percentileFilter` does. Cases without a
+//! percentile check its default, the median.
 //!
 //! Usage: `cargo run --release --example wasm_cases -- <directory>`
 
 use image::{GrayImage, Luma};
-use median_filter::median_filter;
+use median_filter::percentile_filter;
 use std::fmt::Write;
 
 /// A fixed pseudo-random sequence.
@@ -33,7 +34,7 @@ fn main() {
         .expect("usage: wasm_cases <directory>");
     std::fs::create_dir_all(&directory).unwrap();
     let mut manifest = String::new();
-    let mut case = |name: &str, planes: [GrayImage; 4], radius: u32| {
+    let mut case = |name: &str, planes: [GrayImage; 4], radius: u32, percentile: Option<f32>| {
         let (width, height) = planes[0].dimensions();
         let interleave = |planes: &[GrayImage; 4]| -> Vec<u8> {
             (0..planes[0].as_raw().len())
@@ -43,7 +44,7 @@ fn main() {
         let [red, green, blue, alpha] = &planes;
         let expected = [red, green, blue].map(|plane| {
             let mut plane = plane.clone();
-            median_filter(&mut plane, radius).unwrap();
+            percentile_filter(&mut plane, radius, percentile.unwrap_or(0.5)).unwrap();
             plane
         });
         let expected = [
@@ -54,9 +55,10 @@ fn main() {
         ];
         std::fs::write(format!("{directory}/{name}.in"), interleave(&planes)).unwrap();
         std::fs::write(format!("{directory}/{name}.out"), interleave(&expected)).unwrap();
+        let percentile = percentile.map_or(String::new(), |p| format!(r#", "percentile": {p}"#));
         writeln!(
             manifest,
-            r#"  {{"name": "{name}", "width": {width}, "height": {height}, "radius": {radius}}},"#
+            r#"  {{"name": "{name}", "width": {width}, "height": {height}, "radius": {radius}{percentile}}},"#
         )
         .unwrap();
     };
@@ -72,7 +74,17 @@ fn main() {
     );
     for radius in [1, 8, 25, 50, 100] {
         let planes = [photo.clone(), mirrored.clone(), blue.clone(), alpha.clone()];
-        case(&format!("photo-r{radius}"), planes, radius);
+        case(&format!("photo-r{radius}"), planes, radius, None);
+    }
+    // Other percentiles, the extremes included.
+    for percentile in [0.0, 0.1, 0.5, 0.9, 1.0] {
+        let planes = [photo.clone(), mirrored.clone(), blue.clone(), alpha.clone()];
+        case(
+            &format!("photo-r8-p{percentile}"),
+            planes,
+            8,
+            Some(percentile),
+        );
     }
 
     // Pseudo-random images of awkward sizes, so that tiles end in every way.
@@ -90,6 +102,7 @@ fn main() {
             &format!("random-{width}x{height}-r{radius}"),
             planes,
             radius,
+            None,
         );
     }
 

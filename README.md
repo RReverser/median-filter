@@ -53,11 +53,11 @@ processors with slow `pdep`.
 
 ### JavaScript
 
-The `wasm32` build exports `medianFilter(imageData, radius)` for
-`ImageData`, through `js/index.js`, which runs it on a Web Worker with a
-thread pool. It filters red, green and blue separately and keeps alpha.
-Threads share memory, so the page must be cross-origin isolated: serve it
-with `Cross-Origin-Opener-Policy: same-origin` and
+`js/index.js` exports `percentileFilter(imageData, radius, percentile = 0.5)`
+as its default. It filters the red, green and blue of an `ImageData` on a Web
+Worker with a thread pool, and keeps alpha. The threads share memory, so the
+page has to be cross-origin isolated, served with
+`Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`.
 
 `npm run build` builds the module twice, with and without relaxed SIMD, and

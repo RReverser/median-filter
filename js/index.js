@@ -1,4 +1,5 @@
-// A median filter for `ImageData`, run on a Web Worker. The page must be
+// A circular-window percentile filter, the median by default, for
+// `ImageData`, run on a Web Worker. The page must be
 // cross-origin isolated, as the filter's threads share memory.
 import * as detect from 'wasm-feature-detect';
 
@@ -11,7 +12,7 @@ const ready = await new Promise((resolve, reject) => {
   detect.relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), reject);
 });
 
-/** The largest radius `medianFilter` accepts. */
+/** The largest radius `percentileFilter` accepts. */
 export const { maxRadius } = ready;
 /** Whether the build in use has relaxed SIMD, which this engine supports. */
 export const { relaxed: relaxedSimd } = ready;
@@ -26,18 +27,21 @@ worker.onmessage = ({ data: { id, output, error } }) => {
 };
 
 /**
- * Applies a circular-window median filter of `radius` to the red, green and
- * blue of `image`, each on its own with zeros beyond the edges, and keeps its
- * alpha. Resolves to a new `ImageData`; `image` is left as it was.
+ * Replaces the red, green and blue of each pixel of `imageData`, each on its
+ * own, with the value at `percentile` of that channel's values in the circle
+ * of `radius` around it, with zeros beyond the edges: 0 for the smallest, 0.5
+ * for the median and 1 for the largest. Keeps alpha. Resolves to a new
+ * `ImageData`; `imageData` is left as it was.
  *
- * @param {ImageData} image
+ * @param {ImageData} imageData
  * @param {number} radius
+ * @param {number} [percentile]
  * @returns {Promise<ImageData>}
  */
-export function medianFilter(image, radius) {
+export default function percentileFilter(imageData, radius, percentile = 0.5) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    worker.postMessage({ id, image, radius });
+    worker.postMessage({ id, imageData, radius, percentile });
   });
 }

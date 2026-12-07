@@ -119,7 +119,7 @@
   // The filter's threads share memory, which needs cross-origin isolation:
   // the server must send the headers in `_headers`.
   if (crossOriginIsolated) {
-    const { medianFilter, maxRadius, relaxedSimd } = await import('../js/index.js');
+    const { default: percentileFilter, maxRadius, relaxedSimd } = await import('../js/index.js');
 
     await input.decode();
     const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
@@ -142,7 +142,7 @@
       status.textContent = 'Filtering…';
       try {
         const start = performance.now();
-        const result = await medianFilter(image, Number(radius.value));
+        const result = await percentileFilter(image, Number(radius.value));
         const ms = performance.now() - start;
         output.getContext('2d').putImageData(result, 0, 0);
         status.textContent = `Radius ${radius.value}, filtered in ${ms.toFixed(0)} ms`;

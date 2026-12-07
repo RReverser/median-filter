@@ -7,7 +7,7 @@
 //! need cross-origin isolation. `js/build.sh` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
-use crate::{MAX_RADIUS, median_filter};
+use crate::{MAX_RADIUS, percentile_filter};
 use image::RgbaImage;
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::{Clamped, prelude::*};
@@ -15,7 +15,7 @@ use web_sys::ImageData;
 
 pub use wasm_bindgen_rayon::init_thread_pool;
 
-/// The largest radius `medianFilter` accepts.
+/// The largest radius `percentileFilter` accepts.
 #[wasm_bindgen(js_name = maxRadius)]
 #[must_use]
 #[expect(
@@ -26,16 +26,25 @@ pub fn max_radius() -> u32 {
     MAX_RADIUS
 }
 
-/// Applies a circular-window median filter of `radius` to the red, green and
-/// blue of `image`, each on its own with zeros beyond the edges, and keeps
-/// its alpha. Returns the result as a new `ImageData`.
+/// Applies a circular-window percentile filter of `radius` to the red, green
+/// and blue of `image`, and keeps its alpha. Returns a new `ImageData`.
+///
+/// Each channel's pixels are replaced, on their own, with the value at
+/// `percentile` of that channel's values in the circle around them, with
+/// zeros beyond the edges: 0.0 for the smallest, 0.5 for the median and 1.0
+/// for the largest.
 ///
 /// # Errors
 ///
 /// Throws if `image` holds a different number of pixels than its size says,
-/// or if `radius` is above the largest the filter supports.
-#[wasm_bindgen(js_name = medianFilter)]
-pub fn median_filter_image_data(image: &ImageData, radius: u32) -> Result<ImageData, JsValue> {
+/// if `radius` is above the largest the filter supports, or if `percentile`
+/// is outside `0.0..=1.0` or NaN.
+#[wasm_bindgen(js_name = percentileFilter)]
+pub fn percentile_filter_image_data(
+    image: &ImageData,
+    radius: u32,
+    percentile: f32,
+) -> Result<ImageData, JsValue> {
     let (width, height) = (image.width(), image.height());
     let Clamped(rgba) = image.data();
     let Some(mut rgba) = RgbaImage::from_raw(width, height, rgba)
@@ -45,7 +54,7 @@ pub fn median_filter_image_data(image: &ImageData, radius: u32) -> Result<ImageD
             JsError::new("`ImageData` holds a different number of pixels than its size").into(),
         );
     };
-    median_filter(&mut rgba, radius).map_err(JsError::from)?;
+    percentile_filter(&mut rgba, radius, percentile).map_err(JsError::from)?;
     // Copied out of the module's memory first: `ImageData` keeps the array
     // it is given, and a view into memory that Rust frees on return would
     // be overwritten by the next allocation.

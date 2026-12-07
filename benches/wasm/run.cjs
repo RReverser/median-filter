@@ -1,5 +1,5 @@
-// Times the JavaScript bindings in Chromium: `medianFilter` with relaxed
-// SIMD and without.
+// Times the JavaScript bindings in Chromium: `percentileFilter` at the
+// median, with relaxed SIMD and without.
 //
 // Usage: node benches/wasm/run.cjs <output.json>, from the repository root,
 // after `js/build.sh`. Writes the median milliseconds per run on
@@ -14,8 +14,8 @@ const radii = [3, 5, 10, 25, 50, 100];
 const runs = 11;
 // Chart series names, and the filter and build each times.
 const series = {
-  relaxed: 'medianFilter:relaxed',
-  simd128: 'medianFilter:simd128',
+  relaxed: 'percentileFilter:relaxed',
+  simd128: 'percentileFilter:simd128',
 };
 const root = path.resolve(__dirname, '../..');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png' };

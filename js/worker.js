@@ -14,9 +14,9 @@ const filter = relaxed
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);
 
-self.onmessage = ({ data: { id, image, radius } }) => {
+self.onmessage = ({ data: { id, imageData, radius, percentile } }) => {
   try {
-    const output = filter.medianFilter(image, radius);
+    const output = filter.percentileFilter(imageData, radius, percentile);
     self.postMessage({ id, output }, [output.data.buffer]);
   } catch (error) {
     self.postMessage({ id, error });

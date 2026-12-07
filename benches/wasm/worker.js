@@ -12,7 +12,7 @@ await filter.initThreadPool(navigator.hardwareConcurrency);
 
 self.onmessage = ({ data: { name, image, radius } }) => {
   try {
-    filter[name](image, radius);
+    filter[name](image, radius, 0.5);
     self.postMessage({});
   } catch (error) {
     self.postMessage({ error });
