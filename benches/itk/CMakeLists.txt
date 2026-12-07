@@ -1,5 +1,5 @@
 # Builds `itk_median.cpp` as a shared library against an installed ITK, for
-# `build.rs` with the `itk` feature.
+# `build.rs` with the `__itk` feature.
 cmake_minimum_required(VERSION 3.16)
 # C too: the dependencies ITK's CMake config looks for need it.
 project(itk_median C CXX)

@@ -192,7 +192,7 @@ build it. To compare just this crate and the reference:
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench -- "rust|cpp"
 ```
 
-The `itk` feature adds [ITK](https://itk.org)'s `RankImageFilter` at the
+The `__itk` feature adds [ITK](https://itk.org)'s `RankImageFilter` at the
 median, given the same circular window. `benches/itk/` builds it into a
 shared library with CMake, and the benchmark first checks that it matches
 this crate's output away from the edges. It needs ITK's development files,
@@ -202,7 +202,7 @@ it in Criterion's quick mode, which runs anything slower than five seconds
 only once:
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features itk -- --quick itk
+RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features __itk -- --quick itk
 ```
 
 `npm run bench` builds the JavaScript bindings, times them in Chromium on the

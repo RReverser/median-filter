@@ -56,7 +56,7 @@
 )]
 
 /// FFI to the existing C++ implementation
-#[cfg(feature = "test")]
+#[cfg(feature = "__test")]
 pub mod ffi;
 
 /// JavaScript bindings

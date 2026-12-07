@@ -47,13 +47,8 @@ pub fn percentile_filter_image_data(
 ) -> Result<ImageData, JsValue> {
     let (width, height) = (image.width(), image.height());
     let Clamped(rgba) = image.data();
-    let Some(mut rgba) = RgbaImage::from_raw(width, height, rgba)
-        .filter(|rgba| rgba.len() == 4 * width as usize * height as usize)
-    else {
-        return Err(
-            JsError::new("`ImageData` holds a different number of pixels than its size").into(),
-        );
-    };
+    let mut rgba = RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| JsError::new("`ImageData` holds fewer pixels than its size"))?;
     percentile_filter(&mut rgba, radius, percentile).map_err(JsError::from)?;
     // Copied out of the module's memory first: `ImageData` keeps the array
     // it is given, and a view into memory that Rust frees on return would
