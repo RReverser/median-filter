@@ -2,7 +2,7 @@
 // median, with relaxed SIMD and without.
 //
 // Usage: node benches/wasm/run.cjs <output.json>, from the repository root,
-// after `js/build.sh`. Writes the median milliseconds per run on
+// after `pnpm build`. Writes the median milliseconds per run on
 // `examples/rincon.png`, as RGBA `ImageData`, at each radius. Needs the
 // packages in `package.json`, and Chromium.
 const http = require('node:http');

@@ -1,7 +1,7 @@
 // Checks the JavaScript bindings in Chromium against native results.
 //
 // Usage: node tests/wasm/run.cjs <cases directory> [--no-relaxed-simd], from
-// the repository root, after `js/build.sh` and writing the cases with
+// the repository root, after `pnpm build` and writing the cases with
 // `cargo run --release --example wasm_cases`. Chromium has relaxed SIMD, so
 // `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
 // build without it. Needs the packages in `package.json`, and Chromium.

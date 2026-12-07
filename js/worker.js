@@ -3,7 +3,7 @@
 //
 // The first message says whether the engine has relaxed SIMD. Not every
 // engine does, and one that doesn't rejects a module that uses it, so the
-// filter is built both with and without it; see `build.sh`.
+// filter is built both with and without it; see `package.json`.
 const { relaxed } = await new Promise((resolve) => {
   self.addEventListener('message', ({ data }) => resolve(data), { once: true });
 });

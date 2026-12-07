@@ -82,7 +82,7 @@ jobs:
 
   wasm:
     # The JavaScript bindings in Chromium, threads included, against native
-    # results, with each of the two builds `js/build.sh` makes: with relaxed
+    # results, with each of the two builds `pnpm build` makes: with relaxed
     # SIMD, which Chromium has, and with fixed-width SIMD alone, for engines
     # without it.
     name: Wasm

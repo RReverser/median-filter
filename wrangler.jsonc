@@ -1,5 +1,5 @@
 // Serves the demo as static assets: the repository's files that
-// `.assetsignore` leaves, at their own paths, once `js/build.sh` has built
+// `.assetsignore` leaves, at their own paths, once `pnpm build` has built
 // `pkg/` and `pkg-relaxed/`. `_headers` adds cross-origin isolation and
 // `_redirects` sends the root to the page. `pnpm demo` serves it locally;
 // CI deploys it from `main`. The Worker's domain, median.rreverser.com, is
