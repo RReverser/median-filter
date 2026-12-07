@@ -67,7 +67,7 @@ struct Dims {
     // Squared distance from a window's center to its farthest pixel.
     threshold: i32,
     // One-based rank of the result within a window.
-    percentile: i32,
+    rank: u32,
     // Omnigram blocks, rounded up.
     num_blocks: u32,
     // A tile's stride in `scratch`.
@@ -91,8 +91,8 @@ struct Dims {
 @group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
 
 // The seed rows' pivots and counts.
-var<workgroup> row_pivots: array<i32, SEEDS.y * OUT_TILE>;
-var<workgroup> row_counts: array<i32, SEEDS.y * OUT_TILE>;
+var<workgroup> row_pivots: array<u32, SEEDS.y * OUT_TILE>;
+var<workgroup> row_counts: array<u32, SEEDS.y * OUT_TILE>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 
 // The sample of input tile pixel `pixel` in channel `channel`, or zero beyond
@@ -122,18 +122,18 @@ fn in_circle(coord: u32, center: vec2<i32>) -> bool {
 }
 
 // Position of the `n`th set bit of `mask`, counting from 1.
-fn nth_set_bit(mask: u32, n: i32) -> u32 {
+fn nth_set_bit(mask: u32, n: u32) -> u32 {
     var m = mask;
-    for (var i = 1; i < n; i++) {
+    for (var i = 1u; i < n; i++) {
         m &= m - 1u;
     }
     return countTrailingZeros(m);
 }
 
 // Where window `center`'s pixels in omnigram block `block` are, as a bitmask.
-fn block_bits(base: u32, block: i32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
+fn block_bits(base: u32, block: u32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
     var bits: array<u32, BLOCK_WORDS>;
-    let start = base + (u32(block) << SHIFT);
+    let start = base + (block << SHIFT);
     for (var w = 0u; w < BLOCK_WORDS; w++) {
         var mask = 0u;
         for (var b = 0u; b < WORD_BITS; b++) {
@@ -144,60 +144,58 @@ fn block_bits(base: u32, block: i32, center: vec2<i32>) -> array<u32, BLOCK_WORD
     return bits;
 }
 
-fn popcount_bits(bits: array<u32, BLOCK_WORDS>) -> i32 {
+fn popcount_bits(bits: array<u32, BLOCK_WORDS>) -> u32 {
     var total = 0u;
     for (var w = 0u; w < BLOCK_WORDS; w++) {
         total += countOneBits(bits[w]);
     }
-    return i32(total);
+    return total;
 }
 
-// After a window moves and `count` holds how many of its pixels are in blocks
-// below `pivot`, scans the omnigram block by block from the pivot to
-// the one with the result, finds the result in it, and returns its value. Then
-// moves the pivot and count to the block boundary nearest the result, for the
-// next window.
-fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, i32>, count: ptr<function, i32>) -> u32 {
-    let percentile = dims.percentile;
-    var bits: array<u32, BLOCK_WORDS>;
-    loop {
-        if *count >= percentile {
-            *pivot -= 1;
-            bits = block_bits(base, *pivot, center);
-            *count -= popcount_bits(bits);
-            if *count < percentile {
-                break;
-            }
-        } else {
-            bits = block_bits(base, *pivot, center);
-            let n = popcount_bits(bits);
-            if *count + n >= percentile {
-                break;
-            }
-            *count += n;
-            *pivot += 1;
-        }
-    }
-
-    // `SolveLastBits`: the result is in block `pivot`.
-    var nth = percentile - *count;
+// Position of the `n`th set bit of a block's bitmask, counting from 1.
+fn nth_in_block(bits: array<u32, BLOCK_WORDS>, n: u32) -> u32 {
+    var k = n;
     var word = 0u;
-    loop {
-        let n = i32(countOneBits(bits[word]));
-        if nth <= n {
+    for (; word < BLOCK_WORDS - 1u; word++) {
+        let ones = countOneBits(bits[word]);
+        if k <= ones {
             break;
         }
-        nth -= n;
-        word++;
+        k -= ones;
     }
-    let solution = (u32(*pivot) << SHIFT) + word * WORD_BITS + nth_set_bit(bits[word], nth);
-    // If the result is in the block's second half, the next window starts
-    // from the block's end.
-    if word >= BLOCK_WORDS / 2u {
-        *count += popcount_bits(bits);
-        *pivot += 1;
+    return word * WORD_BITS + nth_set_bit(bits[word], k);
+}
+
+// The crate's `search_up_down`: after a window moves and `count` holds how
+// many of its pixels are in blocks below `pivot`, scans the omnigram's blocks
+// from the pivot towards the one with the result, and returns the result's
+// value. Leaves the pivot at that block and the count at the window's pixels
+// below it, so the next window's search takes that block first if it goes
+// up, and the one below if it goes down.
+fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, u32>, count: ptr<function, u32>) -> u32 {
+    let rank = dims.rank;
+    var bits: array<u32, BLOCK_WORDS>;
+    if *count >= rank {
+        loop {
+            *pivot -= 1u;
+            bits = block_bits(base, *pivot, center);
+            *count -= popcount_bits(bits);
+            if *count < rank {
+                break;
+            }
+        }
+    } else {
+        loop {
+            bits = block_bits(base, *pivot, center);
+            let ones = popcount_bits(bits);
+            if *count + ones >= rank {
+                break;
+            }
+            *count += ones;
+            *pivot += 1u;
+        }
     }
-    return values[base + solution];
+    return values[base + (*pivot << SHIFT) + nth_in_block(bits, rank - *count)];
 }
 
 fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32) {
@@ -221,7 +219,7 @@ fn covered(pixel: vec2<u32>, radius: u32) -> bool {
 // Moves a window one pixel, by `step`, from center `origin`, keeping `count` the
 // number of its pixels with ordinals below `pivot`: adds those of the pixels
 // it gains, past its leading edge, and subtracts those it loses.
-fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i32, pivot: i32, count: ptr<function, i32>) {
+fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i32, pivot: u32, count: ptr<function, u32>) {
     let across = abs(step.yx);
     let in_tile = i32(dims.in_tile);
     for (var k = 0; k <= 2 * radius; k++) {
@@ -229,9 +227,10 @@ fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i
         let line = origin + across * (k - radius);
         let leading = line + step * (half_chord + 1);
         let trailing = line - step * half_chord;
-        let lead = i32(ordinal[ordinal_base + u32(leading.y * in_tile + leading.x)]);
-        let trail = i32(ordinal[ordinal_base + u32(trailing.y * in_tile + trailing.x)]);
-        *count += i32(lead < pivot) - i32(trail < pivot);
+        let lead = ordinal[ordinal_base + u32(leading.y * in_tile + leading.x)];
+        let trail = ordinal[ordinal_base + u32(trailing.y * in_tile + trailing.x)];
+        *count += u32(lead < pivot);
+        *count -= u32(trail < pivot);
     }
 }
 
@@ -240,7 +239,7 @@ fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i
 // negative, records each pixel's pivot and count in that seed row.
 fn sweep(
     base: u32, ordinal_base: u32, tile_origin: vec2<u32>, channel: u32, radius: u32,
-    start: vec2<u32>, step: vec2<i32>, steps: u32, start_pivot: i32, start_count: i32,
+    start: vec2<u32>, step: vec2<i32>, steps: u32, start_pivot: u32, start_count: u32,
     seed_row: i32,
 ) {
     var pivot = start_pivot;
@@ -276,7 +275,7 @@ fn main(
     let scratch_base = slot * dims.scratch_stride;
     let base = slot * dims.stride;
     let ordinal_base = slot * pixels;
-    let percentile = dims.percentile;
+    let rank = dims.rank;
 
     // Sorts the tile's pixels by value, with their coordinates, which the CUDA
     // code packs and hands to CUB's segmented radix sort. A counting sort
@@ -356,10 +355,10 @@ fn main(
     if lid < NUM_SEEDS {
         let histogram = scratch_base + lid * num_blocks;
         var block = 0u;
-        var count = 0;
+        var count = 0u;
         loop {
-            let n = i32(atomicLoad(&scratch[histogram + block]));
-            if count + n >= percentile || block + 1u >= num_blocks {
+            let n = atomicLoad(&scratch[histogram + block]);
+            if count + n >= rank || block + 1u >= num_blocks {
                 break;
             }
             count += n;
@@ -367,20 +366,10 @@ fn main(
         }
         let out = seed_output(lid);
         let center = vec2<i32>(out + radius);
-        var nth = percentile - count;
-        var found = block * BLOCK;
-        for (var i = 0u; i < BLOCK; i++) {
-            if in_circle(omnigram[base + block * BLOCK + i], center) {
-                nth -= 1;
-                if nth == 0 {
-                    found = block * BLOCK + i;
-                    break;
-                }
-            }
-        }
+        let found = (block << SHIFT) + nth_in_block(block_bits(base, block, center), rank - count);
         write_output(tile_origin, out, channel, values[base + found]);
         let row = lid / SEEDS.x * OUT_TILE + out.x;
-        row_pivots[row] = i32(block);
+        row_pivots[row] = block;
         row_counts[row] = count;
     }
 

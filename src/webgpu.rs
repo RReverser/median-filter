@@ -143,7 +143,7 @@ struct Dims {
     tile_columns: u32,
     tile_base: u32,
     threshold: i32,
-    percentile: i32,
+    rank: u32,
     num_blocks: u32,
     scratch_stride: u32,
     _pad: [u32; 4],
@@ -519,7 +519,7 @@ impl Plan {
         let elements = in_tile * in_tile - 2 * trimmed;
 
         let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
-        let rank = i32::from(rank);
+        let rank = u32::from(rank);
         let block = 1 << variant.shift;
         let num_blocks = elements.div_ceil(block);
         let seeds = 8 * variant.seeds_y;
@@ -535,7 +535,7 @@ impl Plan {
                 tile_columns,
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
-                percentile: rank,
+                rank,
                 num_blocks,
                 scratch_stride: (1u32 << variant.bits).max(seeds * num_blocks),
                 _pad: [0; 4],
