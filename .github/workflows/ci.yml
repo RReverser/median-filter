@@ -86,6 +86,9 @@ jobs:
     # without it.
     name: Wasm
     runs-on: ubuntu-latest
+    # The native cases too, so they share the toolchain with the modules.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-unknown
