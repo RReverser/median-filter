@@ -1,4 +1,6 @@
 /target
+# Criterion's results on Wasm, where it can't find Cargo's target directory.
+/dev/target
 /pkg
 /node_modules
 /pkg-relaxed
