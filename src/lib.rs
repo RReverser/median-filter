@@ -53,12 +53,14 @@
 //! # }
 //! ```
 //!
-//! [`median_filter`] works on any [`image`] `ImageBuffer` with 8- or 16-bit
-//! channels, such as `Luma<u8>` or `Rgba<u16>`, with a radius of up to
-//! [`MAX_RADIUS`] (124). It overwrites the image, but every window still sees
-//! the original pixels, so clone the image first if you need it. Each channel is
-//! filtered separately, alpha is left alone, and pixels beyond the edges count as
-//! zero. It runs on Rayon's thread pool.
+//! [`median_filter`] works on any [`image::ImageBuffer`] with 8- or 16-bit
+//! channels, such as [`Luma<u8>`](image::Luma) or [`Rgba<u16>`](image::Rgba),
+//! with a radius of up to [`MAX_RADIUS`].
+//!
+//! It overwrites the image, but every window still sees the original pixels, so
+//! clone the image first if you need it. Each channel is filtered separately,
+//! alpha is left alone, and pixels beyond the edges count as zero. It runs on
+//! Rayon's thread pool.
 //!
 //! [`percentile_filter`] also takes a percentile and picks that value of each
 //! window instead of the median: 0.0 for the smallest, 1.0 for the largest.
