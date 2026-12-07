@@ -48,18 +48,7 @@ SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 another target CPU to use its instructions. The only check at run time is for
 processors with slow `pdep`.
 
-### JavaScript / Wasm
-
-Try it in the [demo](https://median.rreverser.com), on your own images too.
-
-`js/index.js` exports `percentileFilter(imageData, radius, percentile = 0.5)`
-as its default. It filters the red, green and blue of an `ImageData` on a Web
-Worker with a thread pool, and keeps alpha. The threads share memory, so the
-page has to be cross-origin isolated, served with
-`Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`.
-
-## Performance
+### Performance
 
 Times for `examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel Xeon
 with AVX-512, on all cores and on one. They're compared with the paper's C++
@@ -73,8 +62,25 @@ keeps 16-bit histograms in a map. Its slowest runs were timed once each.
 
 ![Median filter times on one thread](benches/one-thread.svg)
 
-From JavaScript, in Chromium on the same machine, filtering an RGBA
-`ImageData` with and without relaxed SIMD:
+### JavaScript / Wasm
+
+Try it in the [demo](https://median.rreverser.com), on your own images too.
+
+`js/index.js` exports `percentileFilter(imageData, radius, percentile = 0.5)`
+as its default. It filters the red, green and blue of an `ImageData` on a Web
+Worker with a thread pool, and keeps alpha. The threads share memory, so the
+page has to be [cross-origin isolated](https://web.dev/articles/coop-coep),
+meaning served with
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+### Performance
+
+When executed in Chromium on the same machine as the native benchmarks above,
+filtering an RGBA `ImageData` with and without relaxed SIMD takes:
 
 ![Median filter times from JavaScript](benches/wasm.svg)
 
