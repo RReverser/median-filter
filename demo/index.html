@@ -110,7 +110,7 @@
     <label>
       Percentile
       <input id="percentile" type="range" min="0" max="1" step="0.1" value="0.5" disabled>
-      <output id="percentile-value" for="percentile">0.5</output>
+      <output id="percentileValue" for="percentile">0.5</output>
     </label>
   </div>
 
@@ -130,141 +130,128 @@
   </div>
 </main>
 <script type="module">
-  const [input, drop, file, output, radius, value, percentile, percentileValue, status] = [
-    'input', 'drop', 'file', 'output', 'radius', 'value', 'percentile', 'percentile-value', 'status',
-  ].map((id) => document.getElementById(id));
+  import { default: percentileFilter, maxRadius, relaxedSimd } from '../js/index.js';
 
-  // The filter's threads share memory, which needs cross-origin isolation:
-  // the server must send the headers in `_headers`.
-  if (crossOriginIsolated) {
-    const { default: percentileFilter, maxRadius, relaxedSimd } = await import('../js/index.js');
+  // How the filter runs here.
+  threads.textContent = navigator.hardwareConcurrency;
+  relaxed.hidden = !relaxedSimd;
+  setup.hidden = false;
 
-    // How the filter runs here.
-    document.getElementById('threads').textContent = navigator.hardwareConcurrency;
-    document.getElementById('relaxed').hidden = !relaxedSimd;
-    document.getElementById('setup').hidden = false;
-
-    // Filters the image with the current settings. A run can't be stopped,
-    // so changes made during one only start another once it's done, with
-    // the latest settings.
-    let running = false;
-    let again = false;
-    const run = async () => {
-      if (running) {
-        again = true;
-        return;
-      }
-      running = true;
-      do {
-        again = false;
-        const source = image;
-        try {
-          const start = performance.now();
-          const result = await percentileFilter(source, Number(radius.value), Number(percentile.value));
-          const ms = performance.now() - start;
-          // A result for an image since replaced is dropped.
-          if (source === image) {
-            output.getContext('2d').putImageData(result, 0, 0);
-            status.textContent = `Filtered in ${ms.toFixed(0)} ms`;
-          }
-        } catch (error) {
-          status.textContent = `Failed: ${error}`;
+  // Filters the image with the current settings. A run can't be stopped,
+  // so changes made during one only start another once it's done, with
+  // the latest settings.
+  let running = false;
+  let again = false;
+  const run = async () => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = true;
+    do {
+      again = false;
+      const source = image;
+      try {
+        const start = performance.now();
+        const result = await percentileFilter(source, radius.valueAsNumber, percentile.valueAsNumber);
+        const ms = performance.now() - start;
+        // A result for an image since replaced is dropped.
+        if (source === image) {
+          output.getContext('2d').putImageData(result, 0, 0);
+          status.textContent = `Filtered in ${ms.toFixed(0)} ms`;
         }
-      } while (again);
-      running = false;
-    };
-    // Waits for a pause in a slider's changes.
-    let timer;
-    const later = () => {
-      clearTimeout(timer);
-      timer = setTimeout(run, 100);
-    };
-
-    radius.max = maxRadius;
-    radius.oninput = () => {
-      value.value = radius.value;
-      later();
-    };
-    percentile.oninput = () => {
-      percentileValue.value = percentile.value;
-      later();
-    };
-
-    // The original shown: its address and description, and its pixels.
-    let shown = { src: input.src, alt: input.alt };
-    let image;
-    // Reads the pixels of each original that loads, the first one included,
-    // into an empty output of its size, and filters them.
-    input.onload = () => {
-      // The last original, put back after one that failed to load.
-      if (image && input.src === shown.src) return;
-      if (shown.src.startsWith('blob:') && shown.src !== input.src) URL.revokeObjectURL(shown.src);
-      shown = { src: input.src, alt: input.alt };
-      const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
-      const context = canvas.getContext('2d');
-      context.drawImage(input, 0, 0);
-      image = context.getImageData(0, 0, canvas.width, canvas.height);
-      output.width = image.width;
-      output.height = image.height;
-      radius.disabled = percentile.disabled = false;
-      status.textContent = 'Filtering…';
-      run();
-    };
-    input.onerror = () => {
-      status.textContent = `Couldn't open ${input.alt}.`;
-      URL.revokeObjectURL(input.src);
-      input.src = shown.src;
-      input.alt = shown.alt;
-    };
-    // The first original may have loaded before this script ran.
-    if (input.complete) input.onload();
-
-    // Whether the browser decodes images of `type`: a `<picture>` only picks
-    // a `<source>` of a type it supports, which shows within a microtask.
-    const canDecode = async (type) => {
-      const picture = document.createElement('picture');
-      const source = document.createElement('source');
-      const img = document.createElement('img');
-      source.srcset = 'data:,x';
-      source.type = type;
-      picture.append(source, img);
-      await 0;
-      return img.currentSrc !== '';
-    };
-    // Every browser decodes the formats already accepted; add the others
-    // this one does.
-    const optional = ['image/avif', 'image/jxl', 'image/heic', 'image/heif', 'image/tiff'];
-    const supported = await Promise.all(optional.map(canDecode));
-    file.accept += optional.filter((_, i) => supported[i]).map((type) => `,${type}`).join('');
-    const types = file.accept.split(',');
-
-    // A custom image, chosen or dropped onto the original.
-    const open = (chosen) => {
-      if (!types.includes(chosen?.type)) {
-        if (chosen) status.textContent = `Your browser can't open ${chosen.name}.`;
-        return;
+      } catch (error) {
+        status.textContent = `Failed: ${error}`;
       }
-      input.src = URL.createObjectURL(chosen);
-      input.alt = chosen.name;
-    };
-    file.onchange = () => {
-      open(file.files[0]);
-      // So that choosing the same file again opens it again.
-      file.value = '';
-    };
-    drop.ondragover = (event) => {
-      event.preventDefault();
-      drop.classList.add('over');
-    };
-    drop.ondragleave = () => drop.classList.remove('over');
-    drop.ondrop = (event) => {
-      event.preventDefault();
-      drop.classList.remove('over');
-      open(event.dataTransfer.files[0]);
-    };
-  } else {
-    status.textContent =
-      'This page must be served with cross-origin isolation headers to run the filter.';
+    } while (again);
+    running = false;
+  };
+  // Waits for a pause in a slider's changes.
+  let timer;
+  const later = () => {
+    clearTimeout(timer);
+    timer = setTimeout(run, 100);
+  };
+
+  radius.max = maxRadius;
+  radius.oninput = () => {
+    value.value = radius.value;
+    later();
+  };
+  percentile.oninput = () => {
+    percentileValue.value = percentile.value;
+    later();
+  };
+
+  // The original shown: its address and description, and its pixels.
+  let shown = { src: input.src, alt: input.alt };
+  let image;
+  // Reads the pixels of each original that loads, the first one included,
+  // into an empty output of its size, and filters them.
+  input.onload = () => {
+    // The last original, put back after one that failed to load.
+    if (image && input.src === shown.src) return;
+    if (shown.src.startsWith('blob:') && shown.src !== input.src) URL.revokeObjectURL(shown.src);
+    shown = { src: input.src, alt: input.alt };
+    const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
+    const context = canvas.getContext('2d');
+    context.drawImage(input, 0, 0);
+    image = context.getImageData(0, 0, canvas.width, canvas.height);
+    output.width = image.width;
+    output.height = image.height;
+    radius.disabled = percentile.disabled = false;
+    status.textContent = 'Filtering…';
+    run();
+  };
+  input.onerror = () => {
+    status.textContent = `Couldn't open ${input.alt}.`;
+    URL.revokeObjectURL(input.src);
+    input.src = shown.src;
+    input.alt = shown.alt;
+  };
+  // The first original may have loaded before this script ran.
+  if (input.complete) input.onload();
+
+  // Whether the browser decodes images of `type`: a `<picture>` only picks
+  // a `<source>` of a type it supports, which shows within a microtask.
+  async function addIfSupported(type) {
+    type = `image/${type}`;
+    const picture = document.createElement('picture');
+    const source = document.createElement('source');
+    const img = document.createElement('img');
+    source.srcset = 'data:,x';
+    source.type = type;
+    picture.append(source, img);
+    await 0;
+    if (img.currentSrc !== '') {
+      file.accept += `,${type}`;
+    }
   }
+
+  // Every browser decodes the formats already in the `accept`; add the optional ones if supported.
+  for (const optional of ['avif', 'jxl', 'heic', 'heif', 'tiff']) {
+    addIfSupported(optional);
+  }
+
+  // A custom image, chosen or dropped onto the original.
+  const open = (chosen) => {
+    input.src = URL.createObjectURL(chosen);
+    input.alt = chosen.name;
+  };
+  file.onchange = () => {
+    open(file.files[0]);
+    // So that choosing the same file again opens it again.
+    file.value = '';
+  };
+  drop.ondragover = (event) => {
+    event.preventDefault();
+    drop.classList.add('over');
+  };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (event) => {
+    event.preventDefault();
+    drop.classList.remove('over');
+    open(event.dataTransfer.files[0]);
+  };
 </script>
 </html>
