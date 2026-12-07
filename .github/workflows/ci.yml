@@ -1,8 +1,11 @@
 name: CI
 
+# Not for changes to Markdown alone, which none of the jobs read.
 on:
   push:
+    paths-ignore: ['**.md']
   pull_request:
+    paths-ignore: ['**.md']
 
 # A newer run for the same ref and event cancels the older one.
 concurrency:
