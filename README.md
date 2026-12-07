@@ -119,10 +119,44 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ### Performance
 
-When executed in Chromium on the same machine as the native benchmarks above,
-filtering an RGBA `ImageData` with and without relaxed SIMD takes:
+The same benchmarks, built for WebAssembly with SIMD and threads and run
+under Node 22 on the same machine. The C++ code is built with
+[Emscripten](https://emscripten.org), which translates its AVX2 intrinsics
+to WebAssembly SIMD:
 
-![Median filter times from JavaScript](dev/benches/wasm.svg)
+```mermaid
+---
+config:
+  themeVariables:
+    xyChart:
+      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+---
+xychart-beta
+  title "All threads"
+  x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
+  y-axis "Time (ms)" 0 --> 300
+  line "median-filter, 8-bit" [55.1, 53.1, 65.4, 69.5, 94.6, 167.0]
+  line "C++, 8-bit" [65.3, 60.1, 63.9, 72.8, 119.9, 213.7]
+  line "median-filter, 16-bit" [62.5, 58.6, 62.3, 77.4, 97.0, 181.7]
+  line "C++, 16-bit" [78.3, 86.7, 70.6, 88.7, 127.1, 279.0]
+```
+
+```mermaid
+---
+config:
+  themeVariables:
+    xyChart:
+      plotColorPalette: '#257de0, #f47230, #8cc0f5, #f9b48f'
+---
+xychart-beta
+  title "One thread"
+  x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
+  y-axis "Time (ms)" 0 --> 1100
+  line "median-filter, 8-bit" [211.3, 207.7, 222.8, 271.5, 424.7, 1053.1]
+  line "C++, 8-bit" [206.2, 203.1, 218.1, 293.2, 403.9, 770.5]
+  line "median-filter, 16-bit" [247.2, 248.0, 260.6, 286.1, 395.2, 873.9]
+  line "C++, 16-bit" [260.5, 305.6, 282.5, 312.4, 486.1, 961.7]
+```
 
 ## How it works
 
