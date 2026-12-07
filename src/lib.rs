@@ -86,13 +86,13 @@ mod tile;
 mod view;
 
 /// Largest radius [`median_filter`] and [`percentile_filter`] accept.
-///
-/// An input tile must still fit, beside the window's diameter, the narrowest
-/// output tile, and windows this large always use 16-bit ordinals. The window
-/// test also clamps each coordinate difference to `i8::MAX`, which keeps the
-/// result only while a clamped difference lands outside every window: the
-/// squared-distance threshold, `(r + 0.5)²` rounded down, must stay below
-/// `i8::MAX²`, which holds up to `r = i8::MAX - 1`.
+//
+// An input tile must still fit, beside the window's diameter, the narrowest
+// output tile, and windows this large always use 16-bit ordinals. The window
+// test also clamps each coordinate difference to `i8::MAX`, which keeps the
+// result only while a clamped difference lands outside every window: the
+// squared-distance threshold, `(r + 0.5)²` rounded down, must stay below
+// `i8::MAX²`, which holds up to `r = i8::MAX - 1`.
 #[expect(clippy::cast_possible_truncation)]
 pub const MAX_RADIUS: u32 = {
     let tiles = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;

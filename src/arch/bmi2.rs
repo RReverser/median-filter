@@ -56,8 +56,9 @@ impl<A: Arch> Arch for FastPdep<A> {
     }
 
     /// One `pdep` deposits the `n`th lowest bit of a run at the mask's
-    /// `n`th set bit. LLVM doesn't form `pdep` from plain code, and `wide`
-    /// has only vector operations.
+    /// `n`th set bit.
+    // LLVM doesn't form `pdep` from plain code, and `wide` has only vector
+    // operations.
     #[inline]
     fn nth_set_bit(self, mask: u64, n: u16) -> u16 {
         debug_assert!((1..=mask.count_ones()).contains(&u32::from(n)));

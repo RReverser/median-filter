@@ -53,10 +53,10 @@ impl<'a, T: Copy> View<'a, T> {
     /// Returns `len` pixels from column `start` of row `y`, which may run on
     /// past the row into the image's next ones, and past the last row into
     /// the spare pixels the view was made with.
-    ///
-    /// Checked against how far a run may reach, a value at hand, rather
-    /// than against the data's length, which is the costlier check, as it
-    /// is called for every span of every row's count update.
+    //
+    // Checked against how far a run may reach, a value at hand, rather
+    // than against the data's length, which is the costlier check, as it
+    // is called for every span of every row's count update.
     pub fn row_run(self, y: usize, start: usize, len: usize) -> &'a [T] {
         assert!(y < self.rows && start <= self.reach && len <= self.reach - start);
         // SAFETY: `data` holds `reach` pixels from the start of every row
@@ -161,9 +161,9 @@ impl<'a, T: Copy> PaddedView<'a, T> {
 
     /// How many of the rectangle's pixels lie in the image; the rest are the
     /// border's zeros.
-    ///
-    /// Counted from the rectangle's position rather than over its rows,
-    /// which leaves the compiler a loop of row bounds checks to vectorise.
+    //
+    // Counted from the rectangle's position rather than over its rows,
+    // which leaves the compiler a loop of row bounds checks to vectorise.
     pub fn image_pixels(self) -> usize {
         // How much of `start..start + len` lies in the image's `extent`.
         let overlap = |start: usize, len: usize, extent: usize| {

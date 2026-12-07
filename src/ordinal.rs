@@ -27,10 +27,10 @@ pub trait OrdinalType:
 
     /// An ordinal as the ordinal image holds it: with its top bit flipped,
     /// as a signed integer, which orders the same.
-    ///
-    /// Count updates compare ordinals against pivots in vectors, and a
-    /// signed comparison takes one instruction where an unsigned one takes
-    /// two, as on x86 without AVX-512. Elsewhere both take one.
+    //
+    // Count updates compare ordinals against pivots in vectors, and a
+    // signed comparison takes one instruction where an unsigned one takes
+    // two, as on x86 without AVX-512. Elsewhere both take one.
     type Stored: Pod + Ord + Default + Into<i16> + Sync + Send;
 
     /// This ordinal as the ordinal image holds it.
@@ -39,9 +39,9 @@ pub trait OrdinalType:
     /// The ordinal `stored` holds.
     fn load(stored: Self::Stored) -> Self;
 
-    /// 64 ordinals stored as bytes, where `BYTES`, in one 512-bit vector:
-    /// LLVM's tuning for Intel AVX-512 CPUs vectorizes plain code at 256
-    /// bits, and the halves then take an extra instruction to join.
+    /// 64 ordinals stored as bytes, where `BYTES`, in one 512-bit vector.
+    // LLVM's tuning for Intel AVX-512 CPUs vectorizes plain code at 256
+    // bits, and the halves then take an extra instruction to join.
     #[inline]
     fn store_bytes(_values: &[Self; 64]) -> [i8; 64] {
         unreachable!("only byte ordinals are compared as bytes")
@@ -179,15 +179,15 @@ pub trait OrdinalType:
 }
 
 /// Bands of rows the sort of an 8-bit tile counts and places side by side.
-///
-/// A pixel equal to the one before it in its band has to wait for that
-/// one's table update: loaded, incremented, stored, and the store forwarded
-/// to the next load. With 256 values, neighbouring pixels are often equal.
-/// The counting loop does one store per pixel, and forwarding takes about
-/// four times as long as a core takes to issue a store, so with four bands
-/// each band's update has the time it needs before its next pixel. Each band
-/// adds a pass over its table, which for 8-bit pixels is at most 256
-/// entries, little next to any tile.
+//
+// A pixel equal to the one before it in its band has to wait for that
+// one's table update: loaded, incremented, stored, and the store forwarded
+// to the next load. With 256 values, neighbouring pixels are often equal.
+// The counting loop does one store per pixel, and forwarding takes about
+// four times as long as a core takes to issue a store, so with four bands
+// each band's update has the time it needs before its next pixel. Each band
+// adds a pass over its table, which for 8-bit pixels is at most 256
+// entries, little next to any tile.
 pub const U8_SORT_BANDS: usize = 4;
 
 impl OrdinalType for u8 {
@@ -434,11 +434,13 @@ impl OrdinalType for u16 {
     )]
     type SortTables = Self::PerValue<SortPosition>;
 
-    /// Sorts with one table, unlike bytes. Each band would add a pass over
-    /// its own table, as long as the tile's value range, which for 16-bit
-    /// pixels compares with the tile's pixel count. And 16-bit data is
-    /// rarely quantised coarsely enough for neighbouring pixels to be equal
-    /// often, so bands would have little to overlap.
+    /// Sorts with one table, unlike bytes.
+    //
+    // Each band would add a pass over its own table, as long as the tile's
+    // value range, which for 16-bit pixels compares with the tile's pixel
+    // count. And 16-bit data is rarely quantised coarsely enough for
+    // neighbouring pixels to be equal often, so bands would have little to
+    // overlap.
     #[inline]
     fn sort_tile<O: OrdinalType>(
         padded_input: PaddedView<Self>,
@@ -536,11 +538,11 @@ impl OrdinalType for u16 {
 /// `OrdinalType::count_change`, with `below` comparing a row's
 /// `TRANSPOSED_ROW_ALIGNMENT` pixels to the pivot as a vector, all ones in
 /// each lane that lies below, and `widen` taking such lanes to 16 bits.
-///
-/// Each lane tallies its own changes first, at most one per that many
-/// pixels of a padded row, so they add up at the pixels' own width. Written
-/// with vectors: from lanes of plain integers, LLVM also vectorizes across
-/// the row's vectors, which gathers each lane a pixel at a time.
+//
+// Each lane tallies its own changes first, at most one per that many
+// pixels of a padded row, so they add up at the pixels' own width. Written
+// with vectors: from lanes of plain integers, LLVM also vectorizes across
+// the row's vectors, which gathers each lane a pixel at a time.
 #[inline]
 fn count_change<S: Pod, V: Pod + Add<Output = V> + Sub<Output = V>>(
     arch: impl Arch,

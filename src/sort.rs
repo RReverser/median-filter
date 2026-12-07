@@ -25,11 +25,11 @@ impl SeenValues for RangeFull {
 
 /// Runs from the lowest value seen to the highest.
 impl SeenValues for RangeInclusive<usize> {
-    /// Takes a pass of its own: a smallest and largest value over a row
-    /// vectorise, while tracking them per pixel in the counting loop, which
-    /// can't vectorise, costs a compare and select each.
-    ///
     /// No rows, or only empty ones, give an empty range.
+    //
+    // Takes a pass of its own: a smallest and largest value over a row
+    // vectorise, while tracking them per pixel in the counting loop, which
+    // can't vectorise, costs a compare and select each.
     #[inline]
     fn covering<'a, C: Copy + Into<u16> + 'a>(rows: impl Iterator<Item = &'a [C]>) -> Self {
         let (lowest, highest) = rows.fold((u16::MAX, 0), |(lowest, highest), row| {
@@ -45,9 +45,9 @@ impl SeenValues for RangeInclusive<usize> {
 
 /// Places a run of zeros of the tile's border, from column `x` of row `y`,
 /// taking the next positions from `next`.
-///
-/// Their positions and coordinates are consecutive, so this is a plain fill
-/// that vectorises.
+//
+// Their positions and coordinates are consecutive, so this is a plain fill
+// that vectorises.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -129,19 +129,19 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 ///
 /// Sums modulo the entry's range: every position they give is below 2^16
 /// and so exact, even after a count that wrapped to zero.
-///
-/// `N` entries at a time in a vector, in groups of eight: adding each group
-/// shifted up by one, two and four lanes gives each entry the sum of itself
-/// and those before it in its group, and adding each pair of groups' first
-/// last sum to its second, then each pair of pairs', extends that to the
-/// whole vector. Shifts that stay within groups of eight are single
-/// instructions for 128-bit vectors and for each 128-bit lane of wider ones;
-/// the steps across groups take a two-source permute, which AVX-512 has for
-/// 16-bit lanes, and which AVX2 has only for 32-bit ones, so it takes 16
-/// lanes there (see `Arch::counts_to_positions`). In explicit vectors with
-/// constant shuffles: LLVM turns the same shifts written over arrays into
-/// scalar loads and inserts, or, for sums done in 64-bit words, into scalar
-/// multiplies.
+//
+// `N` entries at a time in a vector, in groups of eight: adding each group
+// shifted up by one, two and four lanes gives each entry the sum of itself
+// and those before it in its group, and adding each pair of groups' first
+// last sum to its second, then each pair of pairs', extends that to the
+// whole vector. Shifts that stay within groups of eight are single
+// instructions for 128-bit vectors and for each 128-bit lane of wider ones;
+// the steps across groups take a two-source permute, which AVX-512 has for
+// 16-bit lanes, and which AVX2 has only for 32-bit ones, so it takes 16
+// lanes there (see `Arch::counts_to_positions`). In explicit vectors with
+// constant shuffles: LLVM turns the same shifts written over arrays into
+// scalar loads and inserts, or, for sums done in 64-bit words, into scalar
+// multiplies.
 #[inline]
 pub fn counts_to_positions<V: PrefixLanes<N>, const N: usize>(entries: &mut [SortPosition]) {
     /// Lanes of each group.

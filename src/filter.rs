@@ -34,22 +34,22 @@ impl MedianFilter {
 
     /// Scale of the output tile side, which grows as this times the
     /// two-thirds power of the radius.
-    ///
-    /// Sorting an input tile costs per output pixel in proportion to its
-    /// overlap with its neighbours, `(x + d)² / x²` for a square output tile
-    /// of side `x` and a kernel of diameter `d`, which favours big tiles.
-    /// Searching the tile's blocks of ordinals for each pixel's median costs
-    /// in proportion to the tile's pixel count over the radius, `(x + d)² / r`,
-    /// which favours small ones. The sum is smallest at
-    /// `x³ = 2·a·r² / c`, where `a` and `c` are the costs per unit of the two
-    /// terms. Fitting them to counts of the work gave `x ≈ 7.2·r^(2/3)` for
-    /// byte pixels and `8.8·r^(2/3)` for 16-bit pixels, and the cost is flat
-    /// around the minimum, so one value serves both: timed against 6, 7 and 9
-    /// on both pixel types, 8 was as good as any. Weighting the work by the
-    /// instructions or cycles each unit of it takes in the compiled loops
-    /// instead put the optimum at 8 for AVX-512, but nearer 6 for AVX2,
-    /// which timings refuted: those weights leave out that the sort's table
-    /// increments wait on each other through memory.
+    //
+    // Sorting an input tile costs per output pixel in proportion to its
+    // overlap with its neighbours, `(x + d)² / x²` for a square output tile
+    // of side `x` and a kernel of diameter `d`, which favours big tiles.
+    // Searching the tile's blocks of ordinals for each pixel's median costs
+    // in proportion to the tile's pixel count over the radius, `(x + d)² / r`,
+    // which favours small ones. The sum is smallest at
+    // `x³ = 2·a·r² / c`, where `a` and `c` are the costs per unit of the two
+    // terms. Fitting them to counts of the work gave `x ≈ 7.2·r^(2/3)` for
+    // byte pixels and `8.8·r^(2/3)` for 16-bit pixels, and the cost is flat
+    // around the minimum, so one value serves both: timed against 6, 7 and 9
+    // on both pixel types, 8 was as good as any. Weighting the work by the
+    // instructions or cycles each unit of it takes in the compiled loops
+    // instead put the optimum at 8 for AVX-512, but nearer 6 for AVX2,
+    // which timings refuted: those weights leave out that the sort's table
+    // increments wait on each other through memory.
     const TILE_SIDE_SCALE: usize = 8;
 
     /// Most columns an output tile can have: those a radius of one leaves.
@@ -634,11 +634,11 @@ fn with_first(first: usize, f: impl FnOnce(usize)) {
 
 /// Splits `pixels`, of pixels `P`, into `planes`, one for each of the `N`
 /// channels from `first`.
-///
-/// Not inlined, like `join_channels`: inlined into the tile loop, their
-/// loops took a scalar path for many rows. Every slice is cut to the
-/// row's length first, which leaves no index that could fail, so the
-/// vectorized loops need no scalar one after them for that.
+//
+// Not inlined, like `join_channels`: inlined into the tile loop, their
+// loops took a scalar path for many rows. Every slice is cut to the
+// row's length first, which leaves no index that could fail, so the
+// vectorized loops need no scalar one after them for that.
 #[inline(never)]
 fn split_channels<P: Pixel<Subpixel: OrdinalType>, const N: usize>(
     pixels: &[P::Subpixel],

@@ -23,8 +23,9 @@ impl Arch for Neon {
     /// The largest coordinate difference whose square, twice, fits 16 bits.
     const MAX_COORD_DIFF: Option<usize> = Some((u16::MAX as usize / 2).isqrt());
 
-    /// One `cnt`, which LLVM doesn't form from the shifts and masks of the
-    /// plain code, and which `wide` has no method for.
+    /// One `cnt`.
+    // LLVM doesn't form it from the shifts and masks of the plain code, and
+    // `wide` has no method for it.
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         // SAFETY: this module is only compiled where the target enables NEON.
@@ -38,19 +39,19 @@ impl Arch for Neon {
     /// neither the clamp nor the signed compare of the plain code. The sum
     /// fits 16 bits because tiles keep every difference within
     /// `MAX_COORD_DIFF`.
-    ///
-    /// The default, through `square_pairs`, would work, but takes half again
-    /// as many instructions per block: it splits each lane's bytes apart
-    /// with masks and shifts after loading them together.
-    ///
-    /// This is plain code too, which LLVM compiles to those instructions:
-    /// the loop over interleaved pairs vectorizes to two-way loads, `max -
-    /// min` of bytes is LLVM's pattern for a byte absolute difference, and
-    /// squares of widened bytes summed in 16 bits are its pattern for
-    /// widening multiplies, here signed, as blocks store coordinates (see
-    /// `CoordBlock`): the difference wraps to the distance as an unsigned
-    /// byte. Rust's `abs_diff` is neither absolute-difference pattern, and
-    /// LLVM widens before taking it.
+    //
+    // The default, through `square_pairs`, would work, but takes half again
+    // as many instructions per block: it splits each lane's bytes apart
+    // with masks and shifts after loading them together.
+    //
+    // This is plain code too, which LLVM compiles to those instructions:
+    // the loop over interleaved pairs vectorizes to two-way loads, `max -
+    // min` of bytes is LLVM's pattern for a byte absolute difference, and
+    // squares of widened bytes summed in 16 bits are its pattern for
+    // widening multiplies, here signed, as blocks store coordinates (see
+    // `CoordBlock`): the difference wraps to the distance as an unsigned
+    // byte. Rust's `abs_diff` is neither absolute-difference pattern, and
+    // LLVM widens before taking it.
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -72,10 +73,11 @@ impl Arch for Neon {
         bytemuck::must_cast(flags)
     }
 
-    /// NEON has no movemask. Narrowing pairs of vectors to bytes and
-    /// weighting each byte by its bit, three rounds of pairwise adds sum
-    /// eight bytes into each of the mask's bytes; `to_bitmask` instead sums
-    /// each eight lanes across a register and merges the results.
+    /// Narrowing pairs of vectors to bytes and weighting each byte by its
+    /// bit, three rounds of pairwise adds sum eight bytes into each of the
+    /// mask's bytes.
+    // NEON has no movemask. `to_bitmask` instead sums each eight lanes across
+    // a register and merges the results.
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         // Each lane's low byte, then its high one: unzipping the even bytes
@@ -114,9 +116,10 @@ impl Arch for Neon {
 
 /// Transposes `N` vectors of `N` pixels each, 16 bytes or 8 16-bit ones,
 /// by transposing 2x2 blocks of ever wider units, as NEON's `trn`
-/// instructions do. `wide`'s interleaves and transposes reach NEON through
-/// halves of vectors, which take extra instructions to put back together,
-/// and plain code doesn't form these shuffles.
+/// instructions do.
+// `wide`'s interleaves and transposes reach NEON through halves of vectors,
+// which take extra instructions to put back together, and plain code
+// doesn't form these shuffles.
 #[inline]
 fn transpose_trn<const N: usize>(rows: [uint8x16_t; N]) -> [uint8x16_t; N] {
     let mut rows = rows;

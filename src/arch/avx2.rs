@@ -52,9 +52,9 @@ impl Arch for Avx2 {
 }
 
 /// Each row of the block's upper half with the row 8 below it, in the
-/// upper 128-bit lane. `wide` joins halves only by casting, which LLVM
-/// does through memory, where this is one `vinserti128` of each row as it
-/// is loaded.
+/// upper 128-bit lane.
+// `wide` joins halves only by casting, which LLVM does through memory, where
+// this is one `vinserti128` of each row as it is loaded.
 #[inline]
 fn join_halves(rows: [__m128i; TRANSPOSE_BLOCK]) -> [__m256i; 8] {
     // SAFETY: this module is only compiled where the target enables AVX2.
@@ -80,14 +80,14 @@ fn transpose_lanes(rows: [__m256i; 8]) -> [__m256i; 8] {
 /// Interleaves the `UNIT`-bit units of each 128-bit lane of the vectors
 /// `pair(k)`, for `k` from 0 to 3: vector `2 * k` of the result from the
 /// lanes' low halves, and `2 * k + 1` from their high ones.
-///
-/// The interleaves are called by name. `wide`'s 256-bit interleaves
-/// interleave the halves of whole vectors, a different shuffle, and it has
-/// none of bytes or 16-bit units. Its two-vector shuffles with constant
-/// indices fold only in part, through the byte shuffles and blends it
-/// builds them from. And written as `wide`'s 128-bit interleaves of each
-/// lane, which do fold into one instruction each, they stay 128-bit: LLVM
-/// doesn't join the two lanes' instructions into one.
+//
+// The interleaves are called by name. `wide`'s 256-bit interleaves
+// interleave the halves of whole vectors, a different shuffle, and it has
+// none of bytes or 16-bit units. Its two-vector shuffles with constant
+// indices fold only in part, through the byte shuffles and blends it
+// builds them from. And written as `wide`'s 128-bit interleaves of each
+// lane, which do fold into one instruction each, they stay 128-bit: LLVM
+// doesn't join the two lanes' instructions into one.
 #[inline]
 fn interleave<const UNIT: usize>(
     rows: [__m256i; 8],

@@ -133,8 +133,8 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Produces the first output row and initializes each column's pivot state.
     ///
     /// Later rows reuse those pivots as the circular window moves downward.
-    ///
-    /// Kept out of line for the searches' sake, as `write_row` is.
+    //
+    // Kept out of line for the searches' sake, as `write_row` is.
     #[inline(never)]
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     fn solve_first_row<O: OrdinalType, C: OrdinalType>(
@@ -335,11 +335,11 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     }
 
     /// Solves output row `row` into `cardinal_output`, as `solve_row`.
-    ///
-    /// Kept out of line, where the searches have the registers to
-    /// themselves: inlined into `apply`, with everything else that it inlines,
-    /// LLVM can be left spilling a search's constants and reloading them for
-    /// every block.
+    //
+    // Kept out of line, where the searches have the registers to
+    // themselves: inlined into `apply`, with everything else that it inlines,
+    // LLVM can be left spilling a search's constants and reloading them for
+    // every block.
     #[inline(never)]
     fn write_row<O: OrdinalType, C: OrdinalType>(
         &self,
@@ -357,8 +357,8 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Solves output row `row`, the next tile's first, into the offset of
     /// each column's solution within its window, for the next tile to
     /// start from.
-    ///
-    /// Kept out of line for the searches' sake, as `write_row` is.
+    //
+    // Kept out of line for the searches' sake, as `write_row` is.
     #[inline(never)]
     fn forward_row<O: OrdinalType>(
         &self,

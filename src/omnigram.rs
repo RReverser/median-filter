@@ -16,16 +16,17 @@ use crate::view::{PaddedView, View};
 #[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C)]
 pub struct OmnigramItem {
-    /// The pixel's value, widened to the same size for every pixel type: a
-    /// narrower one would only be padded out to the coordinate's alignment.
+    /// The pixel's value, widened to the same size for every pixel type.
+    // A narrower one would only be padded out to the coordinate's alignment.
     pub pixel: u16,
     pub coord: TileCoord,
 }
 
 /// The coordinates of one SIMD-sized range of ordinals, two bytes each,
-/// with each byte's top bit flipped. So stored, coordinates order as signed
-/// bytes, whose saturating differences give a window test's distances in
-/// fewer instructions than unsigned bytes' do; see `Arch::inside`.
+/// with each byte's top bit flipped, so that they order as signed bytes.
+//
+// Signed bytes' saturating differences give a window test's distances in
+// fewer instructions than unsigned bytes' do; see `Arch::inside`.
 #[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C, align(128))]
 #[expect(
@@ -121,11 +122,12 @@ pub struct OrdinalTile<'s, O: OrdinalType> {
 }
 
 /// Stores cardinal pixels in ordinal order with inverse coordinates.
-#[derive(Clone, Copy)]
 ///
 /// Its tables are the whole scratch arrays, of which a tile uses the first
-/// `blocks` blocks: indexed by an ordinal, which is below their length by
-/// its type, they need no bounds checks.
+/// `blocks` blocks.
+// Indexed by an ordinal, which is below their length by its type, they need
+// no bounds checks.
+#[derive(Clone, Copy)]
 pub struct Omnigram<'s> {
     /// Each ordinal's pixel and coordinate.
     items: &'s [OmnigramItem; MAX_TILE_PIXELS],
@@ -146,10 +148,12 @@ impl Omnigram<'_> {
     /// those from its block on, for a search for a window's ranked item.
     ///
     /// Unlike `split_at_ordinal`, the upper part runs past the tile's
-    /// blocks, which needs no bounds checks, as an ordinal's block is below
-    /// the array's length by its type. A search never reaches past the
-    /// tile's blocks: it stops at the block holding its item, and every
-    /// item of a window is among the tile's.
+    /// blocks.
+    //
+    // That needs no bounds checks, as an ordinal's block is below the
+    // array's length by its type. A search never reaches past the tile's
+    // blocks: it stops at the block holding its item, and every item of a
+    // window is among the tile's.
     #[inline]
     pub fn search_blocks(&self, ordinal: u16) -> (&[CoordBlock], &[CoordBlock]) {
         self.coords
@@ -203,10 +207,11 @@ impl Omnigram<'_> {
 
     /// Builds an ordinal image and inverse lookup from a cardinal tile.
     ///
-    /// Equal-valued pixels are ranked in raster order. Any order would give
-    /// the same median within one tile, but a solution forwarded to the next
-    /// tile must keep its rank there, so overlapping tiles have to agree on
-    /// the relative order of the pixels they share.
+    /// Equal-valued pixels are ranked in raster order.
+    //
+    // Any order would give the same median within one tile, but a solution
+    // forwarded to the next tile must keep its rank there, so overlapping
+    // tiles have to agree on the relative order of the pixels they share.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     pub fn transform<'s, C: OrdinalType, O: OrdinalType>(
         padded_input: PaddedView<C>,

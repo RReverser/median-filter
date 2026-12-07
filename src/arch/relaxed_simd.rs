@@ -20,7 +20,8 @@ impl Arch for RelaxedSimd {
     }
 
     /// The dot product of signed and 7-bit bytes is `pmaddubsw` for bytes up
-    /// to 127, which these are. `wide`'s dot products are of 16-bit lanes.
+    /// to 127, which these are.
+    // `wide`'s dot products are of 16-bit lanes.
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
         let quarters: [v128; 4] = bytemuck::must_cast(diff);

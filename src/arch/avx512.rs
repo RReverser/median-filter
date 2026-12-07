@@ -26,12 +26,12 @@ impl Arch for Avx512 {
 
     /// As by default, but compared unsigned, which AVX-512 does in one
     /// instruction, and so without clamping the differences.
-    ///
-    /// The absolute values of the saturating differences are at most 128.
-    /// The differences that saturate lie outside every window (see
-    /// `MAX_RADIUS`), and so do their squares' sums: up to 127 they square
-    /// as any other, and 128, taken as -128 by `pmaddubsw`'s signed operand,
-    /// makes the sum negative, which compares above any threshold unsigned.
+    //
+    // The absolute values of the saturating differences are at most 128.
+    // The differences that saturate lie outside every window (see
+    // `MAX_RADIUS`), and so do their squares' sums: up to 127 they square
+    // as any other, and 128, taken as -128 by `pmaddubsw`'s signed operand,
+    // makes the sum negative, which compares above any threshold unsigned.
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -173,15 +173,15 @@ pub const fn permute_indices<const LANES: usize>(stage: usize, half: usize) -> [
 /// The changes of `Arch::byte_count_changes` and `word_count_changes`, in
 /// lanes of ones' width: each comparison's mask, from `below`, adds or
 /// takes one from the changes of the lanes it selects, in one masked
-/// instruction, `add` or `sub`. `wide` has no masked operations: its
-/// comparisons give vectors, which AVX-512 makes from mask registers with a
-/// `vpmovm2b` or `vpmovm2w` each.
-///
-/// Written with intrinsics, a masked add of ones is still a `select`
-/// between `change + 1` and `change` to LLVM, which rewrites it as
-/// subtracting the sign-extended mask, back in that same form. Passed
-/// through an empty `asm!`, the ones could be any vector to LLVM, and the
-/// adds stay masked.
+/// instruction, `add` or `sub`.
+//
+// `wide` has no masked operations: its comparisons give vectors, which
+// AVX-512 makes from mask registers with a `vpmovm2b` or `vpmovm2w` each.
+//
+// Written with intrinsics, a masked add of ones is still a `select` between
+// `change + 1` and `change` to LLVM, which rewrites it as subtracting the
+// sign-extended mask, back in that same form. Passed through an empty
+// `asm!`, the ones could be any vector to LLVM, and the adds stay masked.
 #[inline]
 fn masked_changes<P: Copy, M: Copy, const K: usize>(
     mut ones: __m512i,

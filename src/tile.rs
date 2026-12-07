@@ -17,9 +17,9 @@ pub const MAX_TILE_PIXELS: usize = MAX_TILE_SIDE.pow(2);
 pub const MAX_TILE_BLOCKS: usize = MAX_TILE_PIXELS / CoordBlock::LEN;
 
 /// Buffers a worker thread reuses from block to block.
-///
-/// All of them are arrays, so their lengths are part of the type, and they
-/// are allocated together.
+//
+// All of them are arrays, so their lengths are part of the type, and they
+// are allocated together.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 pub struct BlockScratch<O: OrdinalType, C: OrdinalType> {
@@ -35,9 +35,9 @@ pub const CHANNEL_GROUP: usize = 4;
 
 /// Buffers for a tile of an image of several channels: the planes of a
 /// group of them, split out of the interleaved pixels.
-///
-/// Laid out in order from the alignment of the widest vectors, so that each
-/// plane starts aligned to them.
+//
+// Laid out in order from the alignment of the widest vectors, so that each
+// plane starts aligned to them.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 #[repr(C)]
@@ -64,10 +64,10 @@ pub struct TileScratch<O: OrdinalType, C: OrdinalType> {
 }
 
 /// An entry of the tile sort's table: a count of pixels, then a position.
-///
-/// A tile has at most 2^16 pixels, so all its positions fit 16 bits. A count
-/// or a position just past the last can reach 2^16 and wrap to zero, but
-/// sums of counts are still exact positions modulo 2^16, and a position
-/// past a value's last pixel is never used. Half the size of `u32`, the
-/// table for 16-bit pixels takes 128 KiB rather than 256.
+//
+// A tile has at most 2^16 pixels, so all its positions fit 16 bits. A count
+// or a position just past the last can reach 2^16 and wrap to zero, but
+// sums of counts are still exact positions modulo 2^16, and a position
+// past a value's last pixel is never used. Half the size of `u32`, the
+// table for 16-bit pixels takes 128 KiB rather than 256.
 pub type SortPosition = u16;

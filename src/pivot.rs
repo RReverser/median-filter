@@ -49,10 +49,10 @@ pub struct PivotMut<'a, O> {
 }
 
 /// Buffers for `OrdinalFilter::apply`.
-///
-/// Laid out in order, starting at the alignment of the count updates'
-/// vectors, so that each vector they load or store from the pivots is
-/// aligned too: both arrays' lengths are whole numbers of vectors.
+//
+// Laid out in order, starting at the alignment of the count updates'
+// vectors, so that each vector they load or store from the pivots is
+// aligned too: both arrays' lengths are whole numbers of vectors.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 #[repr(C)]
@@ -70,9 +70,9 @@ pub struct FilterScratch<O: OrdinalType> {
     pub first_row: FirstRowScratch<O>,
 }
 
-/// Buffers for `OrdinalFilter::solve_first_row`, laid out in order from the
-/// alignment of the widest vectors, so that the transposes' blocks are
-/// aligned too.
+/// Buffers for `OrdinalFilter::solve_first_row`.
+// Laid out in order from the alignment of the widest vectors, so that the
+// transposes' blocks are aligned too.
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 #[repr(C)]
@@ -98,10 +98,10 @@ pub const TRANSPOSE_BLOCK: usize = 16;
 const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 
 /// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
-///
-/// Each output column takes a padded row of at most `diameter + 16` pixels,
-/// and there are at most `MAX_TILE_SIDE - diameter` output columns; the product peaks
-/// where the two are equal.
+//
+// Each output column takes a padded row of at most `diameter + 16` pixels,
+// and there are at most `MAX_TILE_SIDE - diameter` output columns; the product peaks
+// where the two are equal.
 pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
 
 /// Most columns that pad a tile's output columns for count updates.
@@ -111,8 +111,8 @@ pub const MAX_COLUMN_PADDING: usize = 64;
 const MAX_PADDED_COLS: usize =
     MedianFilter::MAX_OUTPUT_TILE_COLS.next_multiple_of(MAX_COLUMN_PADDING);
 
-/// Pivots of a tile's output columns, with values and counts kept apart so
-/// that updating the counts vectorises.
+/// Pivots of a tile's output columns, with values and counts kept apart.
+// Kept apart so that updating the counts vectorises.
 pub struct Pivots<'a, O> {
     /// Values of the output columns and the padding after them.
     values: &'a mut [O],
@@ -125,11 +125,11 @@ pub struct Pivots<'a, O> {
 impl<'a, O: OrdinalType> Pivots<'a, O> {
     /// Pivots of `columns` output columns, padded to whole vectors of count
     /// updates (see `count_columns`), in the scratch buffers.
-    ///
-    /// Count updates then read whole vectors of every span, past the end of
-    /// its row into the next row or, after the last row, into the ordinal
-    /// image's spare ordinals; and they leave nonsense in the padding's
-    /// counts, which nothing reads. So neither needs clearing.
+    //
+    // Count updates then read whole vectors of every span, past the end of
+    // its row into the next row or, after the last row, into the ordinal
+    // image's spare ordinals; and they leave nonsense in the padding's
+    // counts, which nothing reads. So neither needs clearing.
     pub fn new(
         values: &'a mut [O; MAX_PADDED_COLS],
         counts: &'a mut [u16; MAX_PADDED_COLS],
@@ -377,11 +377,11 @@ count_vector! {
 }
 
 /// How `add_spans` updates each whole vector of `N` columns.
-///
-/// A trait rather than a closure or function passed in: LLVM inlines those
-/// calls later, which changed the loops' code on other targets, such as
-/// AVX2's single-span loop, where the counts' loads no longer folded into
-/// the additions.
+//
+// A trait rather than a closure or function passed in: LLVM inlines those
+// calls later, which changed the loops' code on other targets, such as
+// AVX2's single-span loop, where the counts' loads no longer folded into
+// the additions.
 trait VectorUpdate<const N: usize> {
     fn update<O: OrdinalType, const K: usize>(
         count: &mut [u16; N],
@@ -451,15 +451,15 @@ impl VectorUpdate<64> for ByteLanes {
 
 /// Adds to a vector of columns' counts the change from `K` spans' leaving and
 /// entering pixels, as the ordinal image holds them.
-///
-/// Written with explicit vectors: LLVM's default tuning for Intel AVX-512
-/// CPUs keeps autovectorised loops at 256 bits, which halves the columns each
-/// comparison covers, and it fully unrolls shorter fixed-size loops into
-/// scalar code instead of vectorising them. LLVM also turns an AVX-512 masked
-/// add written with intrinsics back into this form.
-///
-/// Always inlined: for byte ordinals LLVM otherwise calls it out of line for
-/// every vector, passing the spans' pixels through memory.
+//
+// Written with explicit vectors: LLVM's default tuning for Intel AVX-512
+// CPUs keeps autovectorised loops at 256 bits, which halves the columns each
+// comparison covers, and it fully unrolls shorter fixed-size loops into
+// scalar code instead of vectorising them. LLVM also turns an AVX-512 masked
+// add written with intrinsics back into this form.
+//
+// Always inlined: for byte ordinals LLVM otherwise calls it out of line for
+// every vector, passing the spans' pixels through memory.
 #[expect(clippy::inline_always, reason = "measured: see above")]
 #[inline(always)]
 fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
@@ -524,10 +524,10 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     ///
     /// Searches whole blocks in the required direction, updating the cached
     /// aligned pivot and count when it finds the block containing the result.
-    ///
-    /// Takes the region's kernel and center apart rather than the region:
-    /// the region, a reference and a two-byte array, is passed through
-    /// memory, where each of these goes in a register.
+    //
+    // Takes the region's kernel and center apart rather than the region:
+    // the region, a reference and a two-byte array, is passed through
+    // memory, where each of these goes in a register.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn search_up_down(
         self,

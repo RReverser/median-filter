@@ -14,19 +14,20 @@ use crate::omnigram::{CoordBlock, OmnigramItem};
 pub struct Simd128;
 
 impl Arch for Simd128 {
-    /// One `i8x16.popcnt`, which LLVM doesn't form from the shifts and masks
-    /// of the plain code, and which `wide` has no method for.
+    /// One `i8x16.popcnt`.
+    // LLVM doesn't form it from the shifts and masks of the plain code, and
+    // `wide` has no method for it.
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         u64x2_extract_lane::<0>(i8x16_popcnt(u64x2_splat(mask)))
     }
 
-    /// Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
-    /// narrowing and a byte mask each; narrowing two vectors at once first
-    /// gives one byte mask per 16 items instead of two. Truncating as the
-    /// plain code does becomes a general byte shuffle instead, even clamped
-    /// to `i8` first as LLVM's pattern for the narrowing has it: LLVM drops
-    /// the clamp from lanes it knows are all ones or all zeros.
+    // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
+    // narrowing and a byte mask each; narrowing two vectors at once first
+    // gives one byte mask per 16 items instead of two. Truncating as the
+    // plain code does becomes a general byte shuffle instead, even clamped
+    // to `i8` first as LLVM's pattern for the narrowing has it: LLVM drops
+    // the clamp from lanes it knows are all ones or all zeros.
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         let pairs: [i16x16; 4] = bytemuck::must_cast(flags);
@@ -35,8 +36,8 @@ impl Arch for Simd128 {
         })
     }
 
-    /// Each eight items' coordinates in one shuffle of their bytes, where
-    /// LLVM narrows them from 32-bit lanes with shifts and three shuffles.
+    /// Each eight items' coordinates in one shuffle of their bytes.
+    // LLVM narrows them from 32-bit lanes with shifts and three shuffles.
     #[inline]
     fn copy_coords(self, items: &[OmnigramItem; CoordBlock::LEN]) -> [TileCoord; CoordBlock::LEN] {
         let coord_bytes = u8x16::new([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
@@ -47,8 +48,8 @@ impl Arch for Simd128 {
     }
 
     /// Wasm SIMD adds pairs of lanes into 32-bit lanes in one instruction,
-    /// `wide`'s `dot` with ones, where LLVM, and `wide`'s `reduce_add`, take
-    /// out every lane on its own.
+    /// `wide`'s `dot` with ones.
+    // LLVM, and `wide`'s `reduce_add`, take out every lane on its own.
     #[inline]
     fn sum_lanes(self, lanes: i16x8) -> i16 {
         let pairs = lanes.dot(i16x8::splat(1)).to_array();

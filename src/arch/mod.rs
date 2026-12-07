@@ -86,9 +86,9 @@ pub type NativeWithPdep = bmi2::FastPdep<Native>;
 pub type NativeWithPdep = Native;
 
 /// `Native` with a fast `pdep`, if this processor has one.
-///
-/// Zen 1 and 2 report BMI2, but run `pdep` in microcode for up to hundreds
-/// of cycles, so the processor is asked once per filter.
+//
+// Zen 1 and 2 report BMI2, but run `pdep` in microcode for up to hundreds
+// of cycles, so the processor is asked once per filter.
 #[inline]
 #[cfg_attr(
     not(all(target_arch = "x86_64", target_feature = "bmi2")),
@@ -130,11 +130,11 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     const MAX_COORD_DIFF: Option<usize> = None;
 
     /// The set bits of each byte of `mask`, in that byte.
-    ///
-    /// LLVM's vectorizers count the bits of bytes loaded from memory, but
-    /// the bytes of a word in a register reach them as shifts and
-    /// truncations, which they vectorize as such before counting. `wide`
-    /// has no byte popcount.
+    //
+    // LLVM's vectorizers count the bits of bytes loaded from memory, but
+    // the bytes of a word in a register reach them as shifts and
+    // truncations, which they vectorize as such before counting. `wide`
+    // has no byte popcount.
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         // The first steps of the parallel popcount ("Counting bits set, in
@@ -205,13 +205,13 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
 
     /// Packs per-item lane masks, all ones or all zeros, into a bitmask with
     /// bit `i` set for item `i`.
-    ///
-    /// Truncating the lanes to bytes first gives one byte mask per 32 items,
-    /// as on AVX2, which has no movemask for 16-bit lanes: LLVM sees the
-    /// lanes are all ones or all zeros and narrows them with a saturating
-    /// pack, two vectors at once. `wide`'s `to_bitmask` for 16-bit lanes
-    /// narrows each half on its own, which takes a cross-lane extract per 16
-    /// items.
+    //
+    // Truncating the lanes to bytes first gives one byte mask per 32 items,
+    // as on AVX2, which has no movemask for 16-bit lanes: LLVM sees the
+    // lanes are all ones or all zeros and narrows them with a saturating
+    // pack, two vectors at once. `wide`'s `to_bitmask` for 16-bit lanes
+    // narrows each half on its own, which takes a cross-lane extract per 16
+    // items.
     #[inline]
     fn bitmask(self, flags: [u16x32; 2]) -> u64 {
         // Called twice rather than through `flags.map`, whose closure LLVM
@@ -280,8 +280,9 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     }
 
     /// Replaces each count in `entries` with the sum of those before it, 16
-    /// entries at a time: wider vectors take a two-source permute of 16-bit
-    /// lanes across 128-bit lanes, which AVX2 lacks.
+    /// entries at a time.
+    // Wider vectors take a two-source permute of 16-bit lanes across 128-bit
+    // lanes, which AVX2 lacks.
     #[inline]
     fn counts_to_positions(self, entries: &mut [SortPosition]) {
         crate::sort::counts_to_positions::<wide::u16x16, 16>(entries);
@@ -317,10 +318,10 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     }
 
     /// The sum of `lanes`, which is known to fit them.
-    ///
-    /// On x86 and NEON LLVM reduces this in vector shuffles and adds, or a
-    /// single `addv`. Wasm has neither, and there it takes out every lane on
-    /// its own.
+    //
+    // On x86 and NEON LLVM reduces this in vector shuffles and adds, or a
+    // single `addv`. Wasm has neither, and there it takes out every lane on
+    // its own.
     #[inline]
     fn sum_lanes(self, lanes: i16x8) -> i16 {
         lanes.to_array().iter().sum()
