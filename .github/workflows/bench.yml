@@ -60,3 +60,33 @@ jobs:
         with:
           name: criterion-${{ matrix.os }}
           path: target/criterion
+
+  wasm:
+    # The same as WebAssembly in headless Chrome, against the C++ reference
+    # built with Emscripten. Criterion keeps its results in Chrome's profile,
+    # so they're only in the log.
+    name: Benchmark (Wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-emscripten
+      - uses: Swatinem/rust-cache@v2
+      # Must match the `wasm-bindgen` version in `Cargo.lock`.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: emscripten-core/setup-emsdk@v15
+        with:
+          version: 7.0.3
+          actions-cache-folder: emsdk-cache
+      - run: lscpu
+      - run: cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --bench median_bench -- "$BENCH"
+        env:
+          BENCH: ${{ inputs.bench }}
+          # Added to the flags in `.cargo/config.toml`, which `RUSTFLAGS`
+          # would replace.
+          CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS: ${{ inputs.rustflags }}
+          # `cc` would take the workflow's `CXX` over Emscripten's own compiler.
+          CXX: em++
