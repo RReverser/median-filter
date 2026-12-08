@@ -57,8 +57,10 @@ jobs:
     #
     # Each job names its CPU rather than build for the runner's own: runners
     # of one kind have different processors, and the cache would bring code
-    # built for one to another that lacks its instructions. So AVX-512, which
-    # not every x86-64 runner has, isn't tested here.
+    # built for one to another that lacks its instructions. AVX-512, which
+    # not every x86-64 runner has, runs under Intel's emulator, SDE, as the
+    # processor `sde` names. Those jobs name their target, which keeps
+    # `RUSTFLAGS` off build scripts, which run outside the emulator.
     name: Test (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.code
@@ -67,6 +69,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: x86-64 Linux, AVX-512 VBMI (SDE)
+            os: ubuntu-latest
+            cpu: icelake-server
+            sde: icx
+          - name: x86-64 Linux, x86-64-v4 (SDE)
+            os: ubuntu-latest
+            cpu: x86-64-v4
+            sde: skx
           - name: x86-64 Linux, x86-64-v3
             os: ubuntu-latest
             cpu: x86-64-v3
@@ -90,6 +100,12 @@ jobs:
           key: ${{ matrix.cpu }}
       - if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: command -v ld.lld || sudo apt-get install -y lld
+      - if: matrix.sde
+        uses: petarpetrovt/setup-sde@v6.0
+      - if: matrix.sde
+        run: |
+          echo "CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$SDE_PATH/sde64 -${{ matrix.sde }} --" >> "$GITHUB_ENV"
       - run: cargo test --release
       # Debug builds check integer overflow, which the sort's 16-bit table
       # entries must only ever wrap through explicitly.
