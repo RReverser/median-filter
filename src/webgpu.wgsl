@@ -30,6 +30,10 @@ const WORD_BITS: u32 = 32u;
 const SAMPLES_PER_WORD: u32 = WORD_BITS / BITS;
 // Distinct sample values, the size of the counting sort's table.
 const NUM_BINS: u32 = 1u << BITS;
+// Whether the sort finds the range of the tile's values first, to skip the
+// table's other entries: worth a pass over the tile only where the table
+// holds several entries per thread, as with 16-bit samples, not 8-bit.
+const TRACK_RANGE: bool = NUM_BINS > WORKGROUP;
 // Side of an output tile, a multiple of the seed grid's.
 const OUT_TILE: u32 = {{OUT_TILE}}u;
 // log2 of the pixels in an omnigram block, the unit a pivot steps by.
@@ -95,6 +99,9 @@ struct Dims {
 var<workgroup> row_pivots: array<u32, SEEDS.y * OUT_TILE>;
 var<workgroup> row_counts: array<u32, SEEDS.y * OUT_TILE>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
+// The tile's lowest and highest values.
+var<workgroup> lowest: atomic<u32>;
+var<workgroup> highest: atomic<u32>;
 
 // The sample of input tile pixel `pixel` in channel `channel`, or zero beyond
 // the image's edges, which the image isn't padded with.
@@ -281,9 +288,36 @@ fn main(
     // Sorts the tile's pixels by value, with their coordinates, which the CUDA
     // code packs and hands to CUB's segmented radix sort. A counting sort
     // doesn't keep equal values in order, but the result doesn't depend on
-    // how ties are ordered: any order gives a window the same values.
-    for (var i = lid; i < NUM_BINS; i += WORKGROUP) {
-        atomicStore(&scratch[scratch_base + i], 0u);
+    // how ties are ordered: any order gives a window the same values. As in
+    // the crate's `sort_in_one`, where the table is larger than a pass over it
+    // costs, only its entries from the tile's lowest value to its highest are
+    // used.
+    if lid == 0u {
+        atomicStore(&lowest, NUM_BINS - 1u);
+        atomicStore(&highest, 0u);
+    }
+    workgroupBarrier();
+    var thread_lowest = 0u;
+    var thread_highest = NUM_BINS - 1u;
+    if TRACK_RANGE {
+        thread_lowest = NUM_BINS - 1u;
+        thread_highest = 0u;
+        for (var i = lid; i < pixels; i += WORKGROUP) {
+            let pixel = vec2<u32>(i % in_tile, i / in_tile);
+            if covered(pixel, radius) {
+                let value = read_input(in_origin, pixel, channel);
+                thread_lowest = min(thread_lowest, value);
+                thread_highest = max(thread_highest, value);
+            }
+        }
+    }
+    atomicMin(&lowest, thread_lowest);
+    atomicMax(&highest, thread_highest);
+    workgroupBarrier();
+    let first_bin = scratch_base + atomicLoad(&lowest);
+    let bins = atomicLoad(&highest) + 1u - atomicLoad(&lowest);
+    for (var i = lid; i < bins; i += WORKGROUP) {
+        atomicStore(&scratch[first_bin + i], 0u);
     }
     storageBarrier();
     for (var i = lid; i < pixels; i += WORKGROUP) {
@@ -296,10 +330,11 @@ fn main(
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
-    let per_thread = NUM_BINS / WORKGROUP;
-    let run_start = scratch_base + lid * per_thread;
+    let per_thread = (bins + WORKGROUP - 1u) / WORKGROUP;
+    let run_start = first_bin + min(lid * per_thread, bins);
+    let run_len = min(per_thread, first_bin + bins - run_start);
     var run_sum = 0u;
-    for (var i = 0u; i < per_thread; i++) {
+    for (var i = 0u; i < run_len; i++) {
         run_sum += atomicLoad(&scratch[run_start + i]);
     }
     partial_sums[lid] = run_sum;
@@ -314,7 +349,7 @@ fn main(
         workgroupBarrier();
     }
     var position = partial_sums[lid] - run_sum;
-    for (var i = 0u; i < per_thread; i++) {
+    for (var i = 0u; i < run_len; i++) {
         let n = atomicLoad(&scratch[run_start + i]);
         atomicStore(&scratch[run_start + i], position);
         position += n;
