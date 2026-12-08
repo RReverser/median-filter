@@ -39,8 +39,10 @@ const OUT_TILE: u32 = {{OUT_TILE}}u;
 // log2 of the pixels in an omnigram block, the unit a pivot steps by.
 const SHIFT: u32 = {{SHIFT}}u;
 const BLOCK: u32 = 1u << SHIFT;
-// Words of a block's window bitmask.
-const BLOCK_WORDS: u32 = BLOCK / WORD_BITS;
+// Which of a block's pixels are in a window, a bit each, as the crate's
+// `CoordBlock::cmp` gives them.
+const MASK_WORDS: u32 = BLOCK / WORD_BITS;
+alias BlockMask = array<u32, MASK_WORDS>;
 // Bits of each of an omnigram coordinate's halves, `y` above `x`. They're
 // positions in an input tile, not samples, so they don't follow `SAMPLE_BITS`:
 // the largest input tile needs more than 8, and as a coordinate takes a word
@@ -147,40 +149,38 @@ fn nth_set_bit(mask: u32, n: u32) -> u32 {
     return position;
 }
 
-// Where window `center`'s pixels in omnigram block `block` are, as a bitmask.
-fn block_bits(base: u32, block: u32, center: vec2<i32>) -> array<u32, BLOCK_WORDS> {
-    var bits: array<u32, BLOCK_WORDS>;
+// Which pixels of omnigram block `block` are in window `center`.
+fn block_mask(base: u32, block: u32, center: vec2<i32>) -> BlockMask {
+    var mask: BlockMask;
     let start = base + (block << SHIFT);
-    for (var w = 0u; w < BLOCK_WORDS; w++) {
-        var mask = 0u;
+    for (var w = 0u; w < MASK_WORDS; w++) {
         for (var b = 0u; b < WORD_BITS; b++) {
-            mask |= u32(in_circle(omnigram[start + w * WORD_BITS + b], center)) << b;
+            mask[w] |= u32(in_circle(omnigram[start + w * WORD_BITS + b], center)) << b;
         }
-        bits[w] = mask;
     }
-    return bits;
+    return mask;
 }
 
-fn popcount_bits(bits: array<u32, BLOCK_WORDS>) -> u32 {
+fn mask_ones(mask: BlockMask) -> u32 {
     var total = 0u;
-    for (var w = 0u; w < BLOCK_WORDS; w++) {
-        total += countOneBits(bits[w]);
+    for (var w = 0u; w < MASK_WORDS; w++) {
+        total += countOneBits(mask[w]);
     }
     return total;
 }
 
-// Position of the `n`th set bit of a block's bitmask, counting from 1.
-fn nth_in_block(bits: array<u32, BLOCK_WORDS>, n: u32) -> u32 {
+// Position of the `n`th set bit of `mask`, counting from 1.
+fn mask_nth_set_bit(mask: BlockMask, n: u32) -> u32 {
     var k = n;
     var word = 0u;
-    for (; word < BLOCK_WORDS - 1u; word++) {
-        let ones = countOneBits(bits[word]);
+    for (; word < MASK_WORDS - 1u; word++) {
+        let ones = countOneBits(mask[word]);
         if k <= ones {
             break;
         }
         k -= ones;
     }
-    return word * WORD_BITS + nth_set_bit(bits[word], k);
+    return word * WORD_BITS + nth_set_bit(mask[word], k);
 }
 
 // The crate's `search_up_down`: after a window moves and `count` holds how
@@ -191,20 +191,20 @@ fn nth_in_block(bits: array<u32, BLOCK_WORDS>, n: u32) -> u32 {
 // up, and the one below if it goes down.
 fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, u32>, count: ptr<function, u32>) -> u32 {
     let rank = dims.rank;
-    var bits: array<u32, BLOCK_WORDS>;
+    var mask: BlockMask;
     if *count >= rank {
         loop {
             *pivot -= 1u;
-            bits = block_bits(base, *pivot, center);
-            *count -= popcount_bits(bits);
+            mask = block_mask(base, *pivot, center);
+            *count -= mask_ones(mask);
             if *count < rank {
                 break;
             }
         }
     } else {
         loop {
-            bits = block_bits(base, *pivot, center);
-            let ones = popcount_bits(bits);
+            mask = block_mask(base, *pivot, center);
+            let ones = mask_ones(mask);
             if *count + ones >= rank {
                 break;
             }
@@ -212,7 +212,7 @@ fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, u32>, count: ptr<fun
             *pivot += 1u;
         }
     }
-    return values[base + (*pivot << SHIFT) + nth_in_block(bits, rank - *count)];
+    return values[base + (*pivot << SHIFT) + mask_nth_set_bit(mask, rank - *count)];
 }
 
 fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32) {
@@ -431,7 +431,7 @@ fn main(
         }
         let out = seed_output(lid);
         let center = vec2<i32>(out + radius);
-        let found = (block << SHIFT) + nth_in_block(block_bits(base, block, center), rank - count);
+        let found = (block << SHIFT) + mask_nth_set_bit(block_mask(base, block, center), rank - count);
         write_output(tile_origin, out, channel, values[base + found]);
         let row = lid / SEEDS.x * OUT_TILE + out.x;
         row_pivots[row] = block;
