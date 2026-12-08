@@ -90,8 +90,11 @@ struct Dims {
 // The filtered samples, packed as the input's, into words that start as zeros.
 // Neighbouring samples of a word can come from other tiles' workgroups.
 @group(0) @binding(3) var<storage, read_write> output: array<atomic<u32>>;
-// Per slot: the counting sort's table.
-@group(0) @binding(4) var<storage, read_write> table: array<array<atomic<u32>, NUM_BINS>>;
+// The counting sort's table. The host declares the 8-bit one in workgroup
+// memory, a single slot of 1 KiB, and the 16-bit one, of 256 KiB, past what
+// WebGPU promises a workgroup, in a storage buffer with a slot per tile.
+{{TABLE}}
+const TABLE_ON_CHIP: bool = {{TABLE_ON_CHIP}};
 // Per omnigram block of each slot: the seed pixels' windows' pixels in it.
 @group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS>>;
 // Per omnigram block of each slot: the sorted values, the reverse map from
@@ -358,10 +361,11 @@ fn main(
     // costs, only its entries from the tile's lowest value to its highest are
     // used.
     //
-    // The table is all zeros on the way in, as buffers start and as the
-    // seeds' counts below leave it for the next tile, so it needs no pass to
-    // clear it first, and the range is found while counting.
-    let counts = &table[slot];
+    // The table is all zeros on the way in, as workgroup memory and buffers
+    // start and as the seeds' counts below leave a buffer's for the next
+    // tile, so it needs no pass to clear it first, and the range is found
+    // while counting.
+    let counts = &table[select(slot, 0u, TABLE_ON_CHIP)];
     var thread_lowest = 0u;
     var thread_highest = NUM_BINS - 1u;
     if TRACK_RANGE {
@@ -402,6 +406,8 @@ fn main(
         atomicStore(&counts[bin], position);
         position += n;
     }
+    // Both, as the table is in workgroup memory or in a buffer.
+    workgroupBarrier();
     storageBarrier();
 
     // Places each pixel, and writes its block to the ordinal image as it goes:
@@ -427,9 +433,12 @@ fn main(
     }
     storageBarrier();
 
-    // Clears the sort's table for the next tile.
-    for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
-        atomicStore(&counts[bin], 0u);
+    // Clears a buffer's table for the next tile; workgroup memory starts each
+    // workgroup as zeros.
+    if !TABLE_ON_CHIP {
+        for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
+            atomicStore(&counts[bin], 0u);
+        }
     }
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
     // their blocks in the ordinal image, a row of a window at a time, where
