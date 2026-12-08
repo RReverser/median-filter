@@ -4,6 +4,16 @@ use std::ops::RangeInclusive;
 use crate::MAX_RADIUS;
 use crate::geometry::{Axis, CircularRegion, TileCoord, Vec2};
 
+/// The one-based rank of `percentile` among `count` values.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub const fn percentile_rank(percentile: f32, count: usize) -> u16 {
+    percentile.mul_add((count - 1) as f32, 1.5) as u16
+}
+
 /// Stores the radius-derived geometry shared by all filter tiles.
 #[derive(Clone)]
 pub struct CircularKernel {
@@ -84,12 +94,23 @@ impl CircularKernel {
         }
     }
 
+    /// Each row's inset from either side of the bounding square, top to
+    /// bottom.
+    #[inline]
+    pub fn insets(&self) -> &[u8] {
+        &self.insets[..=self.diameter()]
+    }
+
+    /// The one-based rank of the `percentile` of a window's pixels.
+    pub const fn rank(&self, percentile: f32) -> u16 {
+        percentile_rank(percentile, self.support)
+    }
+
     /// Iterates over each row's inclusive horizontal span through the circle.
     #[inline]
     pub fn row_spans(&self) -> impl Iterator<Item = KernelSpan> + '_ {
         let diameter = self.diameter();
-        let insets = &self.insets[..=diameter];
-        insets.iter().enumerate().map(move |(offset, &inset)| {
+        self.insets().iter().enumerate().map(move |(offset, &inset)| {
             let inset = usize::from(inset);
             KernelSpan {
                 offset,

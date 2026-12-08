@@ -532,17 +532,13 @@ struct Plan {
     variant: Variant,
     num_tiles: u32,
     dims: Dims,
-    insets: Vec<i32>,
+    /// The kernel's insets, a word each for the shader.
+    insets: Vec<u32>,
 }
 
 impl Plan {
     /// `ComputeFastIsotropicMedianFilterParams`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn new(
         variant: Variant,
         radius: u32,
@@ -555,18 +551,11 @@ impl Plan {
         let [tile_columns, tile_rows] = image_size.map(|side| side.div_ceil(tile));
         let in_tile = tile + 2 * radius;
 
-        // Each window row's inset, top to bottom. The input tile's rows
-        // nearer its edges than the radius lose as much on each side, so it
-        // loses twice what the window does.
-        let insets: Vec<i32> = kernel
-            .row_spans()
-            .map(|span| *span.extent.start() as i32)
-            .collect();
-        let trimmed = insets.iter().sum::<i32>() as u32;
-        let elements = in_tile * in_tile - 2 * trimmed;
-
-        let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
-        let rank = u32::from(rank);
+        // The input tile's rows nearer its edges than the radius are inset as
+        // the window's are, so it loses what the window's bounding square
+        // does around the window.
+        let window = (kernel.diameter() + 1).pow(2);
+        let elements = in_tile * in_tile - (window - kernel.support) as u32;
         let block = 1 << variant.shift;
         let num_blocks = elements.div_ceil(block);
         Self {
@@ -581,9 +570,9 @@ impl Plan {
                 tile_columns,
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
-                rank,
+                rank: u32::from(kernel.rank(percentile)),
             },
-            insets,
+            insets: kernel.insets().iter().copied().map(u32::from).collect(),
         }
     }
 

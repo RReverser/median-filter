@@ -7,7 +7,7 @@ use itertools::izip;
 use crate::arch::Arch;
 use crate::filter::MedianFilter;
 use crate::geometry::{CircularRegion, PixelOffset, TileCoord, Vec2};
-use crate::kernel::CircularKernel;
+use crate::kernel::{CircularKernel, percentile_rank};
 use crate::omnigram::{BlockAxis, Omnigram};
 use crate::ordinal::{Ordinal, OrdinalType};
 use crate::pivot::{
@@ -274,22 +274,12 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
 
         Self {
             kernel,
-            rank: Self::percentile_rank(percentile, kernel.support),
+            rank: kernel.rank(percentile),
             percentile,
             clip,
             omnigram,
             arch,
         }
-    }
-
-    /// The one-based rank of `percentile` among `count` values.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    const fn percentile_rank(percentile: f32, count: usize) -> u16 {
-        percentile.mul_add((count - 1) as f32, 1.5) as u16
     }
 
     /// The one-based rank to select in `region`'s window.
@@ -356,7 +346,7 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
                 .sum()
         };
         let outside = self.kernel.support - inside;
-        u16::try_from(outside + usize::from(Self::percentile_rank(self.percentile, inside)))
+        u16::try_from(outside + usize::from(percentile_rank(self.percentile, inside)))
             .expect("a rank within the window's support, which fits 16 bits")
     }
 

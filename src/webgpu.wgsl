@@ -80,7 +80,7 @@ struct Dims {
 
 @group(0) @binding(0) var<uniform> dims: Dims;
 // Each window row's inset from the window's bounding square, top to bottom.
-@group(0) @binding(1) var<storage, read> insets: array<i32>;
+@group(0) @binding(1) var<storage, read> insets: array<u32>;
 // The image's samples, packed into words.
 @group(0) @binding(2) var<storage, read> input: array<u32>;
 // The filtered samples, one per word, where the image's are.
@@ -266,7 +266,7 @@ fn seed_output(seed: vec2<u32>) -> vec2<u32> {
 // its edges than the radius are inset as the window's are.
 fn covered(pixel: vec2<u32>) -> bool {
     let edge = min(pixel, dims.in_tile - 1u - pixel);
-    return edge.y >= tile.radius || edge.x >= u32(insets[edge.y]);
+    return edge.y >= tile.radius || edge.x >= insets[edge.y];
 }
 
 // Moves a window one pixel, by `step`, from center `origin`, keeping `pivot`'s
@@ -276,7 +276,7 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
     let radius = i32(tile.radius);
     let across = abs(step.yx);
     for (var k = 0; k <= 2 * radius; k++) {
-        let half_chord = radius - insets[k];
+        let half_chord = radius - i32(insets[k]);
         let line = origin + across * (k - radius);
         let leading = vec2<u32>(line + step * (half_chord + 1));
         let trailing = vec2<u32>(line - step * half_chord);
@@ -447,7 +447,7 @@ fn main(
         // Window row `k`, inset as the window's, from the window's bounding
         // square at the seed, which starts at the seed's output pixel.
         let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
-        let inset = u32(insets[k]);
+        let inset = insets[k];
         for (var x = row.x + inset; x < row.x + diameter - inset; x++) {
             let block = ordinal[ordinal_index(vec2<u32>(x, row.y))];
             atomicAdd(&histograms[tile.first_block + block][seed], 1u);
