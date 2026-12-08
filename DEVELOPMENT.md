@@ -174,7 +174,8 @@ pnpm test
 
 The tests also run as WebAssembly in headless Chrome, against the C++
 reference built with [Emscripten](https://emscripten.org), which translates
-its AVX2 code to Wasm SIMD. That needs nightly Rust with `rust-src` and the
+its AVX2 code to Wasm SIMD. Both use relaxed SIMD, as the build of the
+JavaScript bindings that Chrome loads does. That needs nightly Rust with `rust-src` and the
 `wasm32-unknown-emscripten` target, Emscripten 6.0.10 or newer, with its
 tools on `PATH`, the `wasm-bindgen` CLI as above, which Emscripten runs on
 the output, and Chrome. Emscripten's `emrun` opens each test binary in

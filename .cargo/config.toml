@@ -53,8 +53,10 @@ runner = [
 # private file system, and the example image the tests and benchmarks open is
 # preloaded into it, from the path relative to the workspace root, where
 # cargo links, to where they look from the root, the page's working directory.
+# They use relaxed SIMD, as the build that Chrome loads does, and so does the
+# C++ reference; see `dev/build.rs`.
 rustflags = [
-    "-C", "target-feature=+atomics,+bulk-memory,+simd128",
+    "-C", "target-feature=+atomics,+bulk-memory,+simd128,+relaxed-simd",
     "-C", "link-arg=-sWASM_BINDGEN",
     "-C", "link-arg=-Wno-experimental",
     "-C", "link-arg=-pthread",
