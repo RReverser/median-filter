@@ -147,7 +147,9 @@ impl Variant {
     /// a seed row, a `Pivot` of two words, and its other workgroup arrays
     /// take.
     const ROW_BYTES: u32 = 2 * 4;
-    const FIXED_BYTES: u32 = Self::workgroup() * 4;
+    /// `partial_sums`, a word per thread, and the words of `highest`,
+    /// `lowest_below_top` and the subgroup scan's `subgroups_seen`.
+    const FIXED_BYTES: u32 = Self::workgroup() * 4 + 3 * 4;
 
     /// Whether the counting sort's table for `sample_bits`, a word per value,
     /// goes in workgroup memory: where it fits what WebGPU promises beside
@@ -163,13 +165,23 @@ impl Variant {
         4 << sample_bits
     }
 
+    /// Bytes of the shader's `occupied`, a bit per group of the table: groups
+    /// of 32 entries where the sort tracks its range, as the 16-bit one, with
+    /// more entries than threads, does, and of one entry otherwise.
+    const fn occupied_bytes(sample_bits: u32) -> u32 {
+        let bins = 1 << sample_bits;
+        let group_bins = if bins > Self::workgroup() { 32 } else { 1 };
+        (bins / group_bins).div_ceil(32) * 4
+    }
+
     /// Bytes of workgroup memory besides the seed rows, with the table where
     /// it's on chip.
     const fn fixed_bytes(sample_bits: u32) -> u32 {
+        let fixed = Self::FIXED_BYTES + Self::occupied_bytes(sample_bits);
         if Self::table_on_chip(sample_bits) {
-            Self::FIXED_BYTES + Self::table_bytes(sample_bits)
+            fixed + Self::table_bytes(sample_bits)
         } else {
-            Self::FIXED_BYTES
+            fixed
         }
     }
 

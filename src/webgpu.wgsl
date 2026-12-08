@@ -42,6 +42,14 @@ const NUM_BINS: u32 = 1u << SAMPLE_BITS;
 // table's other entries: worth a pass over the tile only where the table
 // holds several entries per thread, as with 16-bit samples, not 8-bit.
 const TRACK_RANGE: bool = NUM_BINS > WORKGROUP;
+// Where the range is tracked, the table is also cut into groups of a word's
+// entries, with a bit each in `occupied` for whether the tile has a value in
+// the group, so that the sums, the fill and the clear skip empty groups: a
+// tile has at most as many values as pixels, against the 16-bit table's
+// 65536 entries.
+const GROUP_BINS: u32 = select(1u, 32u, TRACK_RANGE);
+const NUM_GROUPS: u32 = NUM_BINS / GROUP_BINS;
+const OCCUPIED_WORDS: u32 = (NUM_GROUPS + 31u) / 32u;
 // Side of an output tile, a multiple of the seed grid's.
 const OUT_TILE: u32 = {{OUT_TILE}}u;
 // log2 of the pixels in an omnigram block, the unit a pivot steps by.
@@ -80,8 +88,10 @@ const MAX_BLOCKS: u32 = (MAX_PIXELS + BLOCK - 1u) / BLOCK;
 // pixels side by side, as rows have an even length.
 const PIXEL_ROUNDS: u32 = (MAX_PIXELS + WORKGROUP - 1u) / WORKGROUP;
 const PAIR_ROUNDS: u32 = (MAX_PIXELS / 2u + WORKGROUP - 1u) / WORKGROUP;
-// Bins of the table per thread, as rounds of the workgroup or as a run.
+// Bins of the table per thread, as rounds of the workgroup, and groups of it
+// per thread, as a run.
 const BINS_PER_THREAD: u32 = (NUM_BINS + WORKGROUP - 1u) / WORKGROUP;
+const GROUPS_PER_THREAD: u32 = (NUM_GROUPS + WORKGROUP - 1u) / WORKGROUP;
 // Halvings of a word down to a bit.
 const WORD_HALVINGS: u32 = countTrailingZeros(WORD_BITS);
 // Steps a sweep takes, along either axis, from a seed towards the next.
@@ -165,6 +175,14 @@ var<workgroup> partial_sums: array<u32, WORKGROUP>;
 // is, so that both start at zero, as workgroup memory does.
 var<workgroup> highest: atomic<u32>;
 var<workgroup> lowest_below_top: atomic<u32>;
+// A bit per group of the table, set where the tile has a value in it.
+var<workgroup> occupied: array<atomic<u32>, OCCUPIED_WORDS>;
+
+// Whether group `group` of the table holds any of the tile's values: every
+// group does where the table isn't cut into groups.
+fn group_occupied(group: u32) -> bool {
+    return !TRACK_RANGE || extractBits(atomicLoad(&occupied[group / 32u]), group % 32u, 1u) != 0u;
+}
 
 // The tile's sample at input tile pixel `pixel`, or zero beyond the image's
 // edges, which the image isn't padded with.
@@ -437,6 +455,8 @@ fn main(
             if TRACK_RANGE {
                 thread_lowest = min(thread_lowest, value);
                 thread_highest = max(thread_highest, value);
+                let group = value / GROUP_BINS;
+                atomicOr(&occupied[group / 32u], 1u << (group % 32u));
             }
         }
     }
@@ -449,27 +469,40 @@ fn main(
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
-    // The runs follow the scan's order, which may not be the threads'.
-    let per_thread = (end_bin - first_bin + WORKGROUP - 1u) / WORKGROUP;
-    let run_start = min(first_bin + scan_order(lid) * per_thread, end_bin);
-    let run_end = min(run_start + per_thread, end_bin);
+    // The runs follow the scan's order, which may not be the threads', and
+    // are of whole groups, of which only the occupied are read. A group's
+    // entries outside the range are zeros, so they add nothing.
+    let first_group = first_bin / GROUP_BINS;
+    let end_group = (end_bin + GROUP_BINS - 1u) / GROUP_BINS;
+    let per_thread = (end_group - first_group + WORKGROUP - 1u) / WORKGROUP;
+    let run_start = min(first_group + scan_order(lid) * per_thread, end_group);
+    let run_end = min(run_start + per_thread, end_group);
     var run_sum = 0u;
-    for (var j = 0u; j < BINS_PER_THREAD; j++) {
-        let bin = run_start + j;
-        if bin >= run_end {
+    for (var j = 0u; j < GROUPS_PER_THREAD; j++) {
+        let group = run_start + j;
+        if group >= run_end {
             break;
         }
-        run_sum += atomicLoad(&counts[bin]);
+        if group_occupied(group) {
+            for (var k = 0u; k < GROUP_BINS; k++) {
+                run_sum += atomicLoad(&counts[group * GROUP_BINS + k]);
+            }
+        }
     }
     var position = exclusive_scan(lid, run_sum);
-    for (var j = 0u; j < BINS_PER_THREAD; j++) {
-        let bin = run_start + j;
-        if bin >= run_end {
+    for (var j = 0u; j < GROUPS_PER_THREAD; j++) {
+        let group = run_start + j;
+        if group >= run_end {
             break;
         }
-        let n = atomicLoad(&counts[bin]);
-        atomicStore(&counts[bin], position);
-        position += n;
+        if group_occupied(group) {
+            for (var k = 0u; k < GROUP_BINS; k++) {
+                let bin = group * GROUP_BINS + k;
+                let n = atomicLoad(&counts[bin]);
+                atomicStore(&counts[bin], position);
+                position += n;
+            }
+        }
     }
     // Both, as the table is in workgroup memory or in a buffer.
     workgroupBarrier();
@@ -515,11 +548,13 @@ fn main(
     // workgroup as zeros.
     if !TABLE_ON_CHIP {
         for (var round = 0u; round < BINS_PER_THREAD; round++) {
-            let bin = first_bin + round * WORKGROUP + lid;
-            if bin >= end_bin {
+            let bin = first_group * GROUP_BINS + round * WORKGROUP + lid;
+            if bin >= end_group * GROUP_BINS {
                 break;
             }
-            atomicStore(&counts[bin], 0u);
+            if group_occupied(bin / GROUP_BINS) {
+                atomicStore(&counts[bin], 0u);
+            }
         }
     }
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
