@@ -130,12 +130,18 @@ fn in_circle(coord: u32, center: vec2<i32>) -> bool {
 }
 
 // Position of the `n`th set bit of `mask`, counting from 1.
+// Narrows the search to the half of the remaining bits that holds it, as many
+// times as halving a word takes, whatever `n`.
 fn nth_set_bit(mask: u32, n: u32) -> u32 {
-    var m = mask;
-    for (var i = 1u; i < n; i++) {
-        m &= m - 1u;
+    var position = 0u;
+    var k = n;
+    for (var width = WORD_BITS / 2u; width > 0u; width >>= 1u) {
+        let lower = countOneBits(extractBits(mask, position, width));
+        let above = k > lower;
+        position += select(0u, width, above);
+        k -= select(0u, lower, above);
     }
-    return countTrailingZeros(m);
+    return position;
 }
 
 // Where window `center`'s pixels in omnigram block `block` are, as a bitmask.
