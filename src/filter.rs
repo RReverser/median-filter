@@ -71,7 +71,7 @@ impl MedianFilter {
     // instead put the optimum at 8 for AVX-512, but nearer 6 for AVX2,
     // which timings refuted: those weights leave out that the sort's table
     // increments wait on each other through memory.
-    const TILE_SIDE_SCALE: usize = 8;
+    pub(crate) const TILE_SIDE_SCALE: usize = 8;
 
     /// Most columns an output tile can have: those a radius of one leaves
     /// of the widest input tile.

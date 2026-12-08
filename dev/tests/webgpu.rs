@@ -52,8 +52,9 @@ macro_rules! check {
     }};
 }
 
-/// Radii at each change of tile side and quantization, and the extremes.
-const RADII: [u32; 10] = [1, 2, 7, 15, 16, 20, 21, 48, 49, 96];
+/// Radii on both sides of the change in block size, at the smallest tiles
+/// and beyond, and the extremes.
+const RADII: [u32; 10] = [1, 2, 7, 15, 16, 30, 48, 49, 90, 124];
 
 #[test]
 fn random_8_bit() {

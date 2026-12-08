@@ -30,7 +30,7 @@ const WORD_BITS: u32 = 32u;
 const SAMPLES_PER_WORD: u32 = WORD_BITS / BITS;
 // Distinct sample values, the size of the counting sort's table.
 const NUM_BINS: u32 = 1u << BITS;
-// Side of an output tile.
+// Side of an output tile, a multiple of the seed grid's.
 const OUT_TILE: u32 = {{OUT_TILE}}u;
 // log2 of the pixels in an omnigram block, the unit a pivot steps by.
 const SHIFT: u32 = {{SHIFT}}u;
@@ -39,9 +39,10 @@ const BLOCK: u32 = 1u << SHIFT;
 const BLOCK_WORDS: u32 = BLOCK / WORD_BITS;
 // Bits of each of an omnigram coordinate's halves, `y` above `x`.
 const COORD_BITS: u32 = 16u;
-// Seed pixels, solved from scratch, on a grid of SEEDS.x by SEEDS.y, from which
-// windows move left and right to fill in the seed rows, then up and down.
-const SEEDS: vec2<u32> = vec2<u32>(8u, {{SEEDS_Y}}u);
+// Seed pixels, solved from scratch, on a grid, from which windows move left and
+// right to fill in the seed rows, then up and down. As tiles grow, so do the
+// gaps between seeds, and the seed rows are fewer.
+const SEEDS: vec2<u32> = vec2<u32>({{SEED_COLUMNS}}u, {{SEED_ROWS}}u);
 const NUM_SEEDS: u32 = SEEDS.x * SEEDS.y;
 const SPACING: vec2<u32> = OUT_TILE / SEEDS;
 const SEED_OFFSET: vec2<u32> = SPACING / 2u;

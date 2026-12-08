@@ -17,17 +17,25 @@
 //! - **256 threads per workgroup**, the most WebGPU promises, each taking
 //!   several of the CUDA code's threads' windows in turn.
 //! - **No 8- or 16-bit storage**, so values, coordinates, ordinals and
-//!   results take a 32-bit word each, and the input is unpacked by shifts.
+//!   results take a 32-bit word each, and the input is unpacked in the
+//!   shader.
 //!
-//! As in the reference, the output tile is 32 or 64 pixels square and the
-//! input tile, with the window's radius on each side, holds coordinates of
-//! 8 bits, which limits the radius to [`GPU_MAX_RADIUS`]. Tiles are filtered
-//! in batches whose scratch memory fits the device's limits.
+//! It also takes those of the crate's changes to the reference that GPUs
+//! benefit from, as `DEVELOPMENT.md` lists them:
 //!
-//! As in the crate, the image is read where it is, with zeros beyond its
-//! edges, rather than from a padded copy, and a tile's channels are filtered
-//! in the same dispatch, so the output matches
-//! [`crate::percentile_filter`]'s.
+//! - **Tile size from the crate's cost model**, rather than the CUDA code's
+//!   32 or 64 pixels, with a grid of seed pixels that spreads out, and has
+//!   fewer rows, as tiles grow. Coordinates of 16 bits leave the input tile no 256-pixel
+//!   limit, so the radius goes up to the crate's [`MAX_RADIUS`].
+//! - **Unquantized ordinals**, where the CUDA code clamps them to bytes.
+//! - **Searches as the crate's**, in one direction per window.
+//! - **No padded copy of the image**: it's read where it is, with zeros
+//!   beyond its edges.
+//! - **Channels a tile at a time**: one dispatch filters every channel but
+//!   alpha.
+//!
+//! Tiles are filtered in batches whose scratch memory fits the device's
+//! limits. The output matches [`crate::percentile_filter`]'s.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -41,13 +49,10 @@ use std::task::{Context, Poll, Waker};
 use image::{ImageBuffer, Pixel};
 use wgpu::util::DeviceExt;
 
+use crate::MAX_RADIUS;
+use crate::filter::MedianFilter;
 use crate::kernel::CircularKernel;
 use crate::ordinal::OrdinalType;
-
-/// Largest radius [`GpuFilter`] accepts: an input tile, 64 pixels of output
-/// and the radius on each side, must fit 8-bit coordinates, as in the CUDA
-/// code.
-pub const GPU_MAX_RADIUS: u32 = 96;
 
 /// The most memory a scratch buffer is given, whatever the device allows.
 const SCRATCH_BUDGET: u64 = 128 << 20;
@@ -61,7 +66,7 @@ pub enum GpuError {
     Adapter(wgpu::RequestAdapterError),
     /// The adapter refused a device.
     Device(wgpu::RequestDeviceError),
-    /// The radius is above [`GPU_MAX_RADIUS`].
+    /// The radius is above [`MAX_RADIUS`].
     RadiusTooLarge,
     /// The percentile is outside `0.0..=1.0`, or NaN.
     InvalidPercentile,
@@ -78,7 +83,7 @@ impl fmt::Display for GpuError {
         match self {
             Self::Adapter(e) => write!(f, "no GPU adapter: {e}"),
             Self::Device(e) => write!(f, "no GPU device: {e}"),
-            Self::RadiusTooLarge => write!(f, "filter radius is above {GPU_MAX_RADIUS}"),
+            Self::RadiusTooLarge => write!(f, "filter radius is above {MAX_RADIUS}"),
             Self::InvalidPercentile => write!(f, "filter percentile is outside 0 to 1"),
             Self::ImageTooLarge => write!(f, "image is too large for the GPU's buffers"),
             Self::Readback(e) => write!(f, "reading the result back failed: {e}"),
@@ -95,39 +100,71 @@ struct Variant {
     bits: u32,
     out_tile: u32,
     shift: u32,
-    seeds_y: u32,
+    seed_rows: u32,
 }
 
 impl Variant {
-    /// The CUDA code's choices: `IdealOutputTileSize`, and the block size
-    /// and seed grid `FastIsotropicMedianFilter` picks.
-    const fn new(bits: u32, radius: u32) -> Self {
-        let out_tile = match (bits, radius) {
-            (8, ..=20) | (16, ..=15) => 32,
-            _ => 64,
-        };
-        let shift = if radius <= 48 { 6 } else { 7 };
-        let seeds_y = if out_tile == 64 && shift == 7 { 8 } else { 4 };
+    /// Seeds across a tile's side, the shader's `SEEDS.x`: tiles are
+    /// multiples of the crate's tile alignment, so that many divide them.
+    #[expect(clippy::cast_possible_truncation, reason = "it's 8")]
+    const SEED_COLUMNS: u32 = MedianFilter::TILE_SIDE_ALIGNMENT as u32;
+
+    /// Bytes of workgroup memory the shader's `row_pivots` and `row_counts`
+    /// take per column of a seed row, and its other workgroup arrays take.
+    const ROW_BYTES: u32 = 2 * 4;
+    const FIXED_BYTES: u32 = Self::workgroup() * 4;
+
+    /// The shader's `WORKGROUP`: the most threads WebGPU promises.
+    const fn workgroup() -> u32 {
+        wgpu::Limits::defaults().max_compute_invocations_per_workgroup
+    }
+
+    /// The crate's tile side for `C`, `MedianFilter::tile_side`, the CUDA
+    /// code's block size, and the fewest seed rows whose sweeps up and down
+    /// give every thread a column.
+    ///
+    /// Each seed is solved from scratch, at the cost of a sweep of `1 /
+    /// SEED_COLUMNS` of a column's, so the seed rows are only as many as keep
+    /// the workgroup busy, rounded down to a power of two to divide the tile.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn new<C: OrdinalType>(radius: u32) -> Self {
+        let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
+        // As large as a seed row's pivots and counts leave room for in the
+        // workgroup memory WebGPU promises.
+        let largest = (wgpu::Limits::defaults().max_compute_workgroup_storage_size
+            - Self::FIXED_BYTES)
+            / Self::ROW_BYTES;
+        let side = (balanced.round() as u32)
+            .max(C::MIN_TILE_SIDE as u32)
+            .min(largest);
+        let out_tile = side - side % Self::SEED_COLUMNS;
+        // Each seed row's columns sweep up and down.
+        let seed_rows = (Self::workgroup() / (2 * out_tile)).max(1);
         Self {
-            bits,
+            bits: 8 * size_of::<C>() as u32,
             out_tile,
-            shift,
-            seeds_y,
+            shift: if radius <= 48 { 6 } else { 7 },
+            seed_rows: 1 << seed_rows.ilog2(),
         }
+    }
+
+    /// Seed pixels, the shader's `NUM_SEEDS`.
+    const fn seeds(self) -> u32 {
+        Self::SEED_COLUMNS * self.seed_rows
     }
 
     fn source(self) -> String {
         SHADER
-            .replace(
-                "{{WORKGROUP}}",
-                &wgpu::Limits::default()
-                    .max_compute_invocations_per_workgroup
-                    .to_string(),
-            )
+            .replace("{{WORKGROUP}}", &Self::workgroup().to_string())
             .replace("{{BITS}}", &self.bits.to_string())
             .replace("{{OUT_TILE}}", &self.out_tile.to_string())
             .replace("{{SHIFT}}", &self.shift.to_string())
-            .replace("{{SEEDS_Y}}", &self.seeds_y.to_string())
+            .replace("{{SEED_COLUMNS}}", &Self::SEED_COLUMNS.to_string())
+            .replace("{{SEED_ROWS}}", &self.seed_rows.to_string())
     }
 }
 
@@ -290,7 +327,7 @@ impl GpuFilter {
     /// # Errors
     ///
     /// Returns [`GpuError::RadiusTooLarge`] if `radius` is above
-    /// [`GPU_MAX_RADIUS`], [`GpuError::InvalidPercentile`] if `percentile`
+    /// [`MAX_RADIUS`], [`GpuError::InvalidPercentile`] if `percentile`
     /// is outside `0.0..=1.0` or NaN, [`GpuError::ImageTooLarge`] if the
     /// image doesn't fit a storage buffer, and [`GpuError::Readback`] or
     /// [`GpuError::MappedRange`] if the result can't be read.
@@ -304,7 +341,7 @@ impl GpuFilter {
         P: Pixel<Subpixel: OrdinalType>,
         Container: DerefMut<Target = [P::Subpixel]>,
     {
-        if radius > GPU_MAX_RADIUS {
+        if radius > MAX_RADIUS {
             return Err(GpuError::RadiusTooLarge);
         }
         if !(0.0..=1.0).contains(&percentile) {
@@ -314,11 +351,10 @@ impl GpuFilter {
         if radius == 0 || width == 0 || height == 0 {
             return Ok(());
         }
-        let bits = if size_of::<P::Subpixel>() == 1 { 8 } else { 16 };
         let channels = u32::from(P::CHANNEL_COUNT);
         let filtered = channels - u32::from(P::HAS_ALPHA);
         let plan = Plan::new(
-            Variant::new(bits, radius),
+            Variant::new::<P::Subpixel>(radius),
             radius,
             percentile,
             [width, height],
@@ -522,7 +558,7 @@ impl Plan {
         let rank = u32::from(rank);
         let block = 1 << variant.shift;
         let num_blocks = elements.div_ceil(block);
-        let seeds = 8 * variant.seeds_y;
+        let seeds = variant.seeds();
         Self {
             variant,
             num_tiles: tile_columns * tile_rows,
