@@ -52,6 +52,8 @@ const COORD_BITS: u32 = WORD_BITS / 2u;
 // gaps between seeds, and the seed rows are fewer.
 const SEEDS: vec2<u32> = vec2<u32>({{SEED_COLUMNS}}u, {{SEED_ROWS}}u);
 const NUM_SEEDS: u32 = SEEDS.x * SEEDS.y;
+// Threads that search each seed's histogram together.
+const SEED_THREADS: u32 = WORKGROUP / NUM_SEEDS;
 const SPACING: vec2<u32> = OUT_TILE / SEEDS;
 const SEED_OFFSET: vec2<u32> = SPACING / 2u;
 
@@ -442,41 +444,57 @@ fn main(
     }
     storageBarrier();
 
-    // From each seed, moves the window left and right to fill in the seed
-    // rows. Each of the seed's two threads finds the block with the seed's
-    // result in its histogram, rather than one finding it for both, which
-    // would take a barrier between them; the one going right solves the seed
-    // itself.
-    if lid < 2u * NUM_SEEDS {
-        let index = lid % NUM_SEEDS;
-        var pivot = Pivot(0u, 0u);
+    // Finds the block with each seed's result, across the seed's share of the
+    // workgroup rather than on one thread: each thread sums its part of the
+    // seed's histogram, and the one whose part holds the rank, by the sums
+    // of the parts before it, searches that part alone and solves the seed.
+    let seed_index = lid / SEED_THREADS;
+    let part = lid % SEED_THREADS;
+    let per_part = (num_blocks + SEED_THREADS - 1u) / SEED_THREADS;
+    let part_start = min(part * per_part, num_blocks);
+    let part_end = min(part_start + per_part, num_blocks);
+    var part_sum = 0u;
+    for (var block = part_start; block < part_end; block++) {
+        part_sum += atomicLoad(&histograms[tile.first_block + block][seed_index]);
+    }
+    partial_sums[lid] = part_sum;
+    workgroupBarrier();
+    var below = 0u;
+    for (var other = lid - part; other < lid; other++) {
+        below += partial_sums[other];
+    }
+    if below < rank && rank <= below + part_sum {
+        var pivot = Pivot(part_start, below);
         loop {
-            let n = atomicLoad(&histograms[tile.first_block + pivot.block][index]);
-            if pivot.count + n >= rank || pivot.block + 1u >= num_blocks {
+            let n = atomicLoad(&histograms[tile.first_block + pivot.block][seed_index]);
+            if pivot.count + n >= rank {
                 break;
             }
             pivot.count += n;
             pivot.block++;
         }
-        let seed = seed_at(index);
+        let seed = seed_at(seed_index);
         let out = seed_output(seed);
-        let right = lid >= NUM_SEEDS;
-        if right {
-            let mask = block_mask(pivot.block, vec2<i32>(out + radius));
-            write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
-            seed_rows[seed.y][out.x] = pivot;
-        }
-        sweep(out, pivot, seed.y, vec2<u32>(1u, 0u), right, true);
+        let mask = block_mask(pivot.block, vec2<i32>(out + radius));
+        write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
+        seed_rows[seed.y][out.x] = pivot;
+    }
+    // Clears the thread's part of the histogram for the next tile, now that
+    // the thread is done with it.
+    for (var block = part_start; block < part_end; block++) {
+        atomicStore(&histograms[tile.first_block + block][seed_index], 0u);
     }
     workgroupBarrier();
 
-    // Clears the histograms for the next tile, now that the seeds' threads
-    // have read them.
-    for (var block = lid; block < num_blocks; block += WORKGROUP) {
-        for (var seed = 0u; seed < NUM_SEEDS; seed++) {
-            atomicStore(&histograms[tile.first_block + block][seed], 0u);
-        }
+    // From each seed, moves the window left and right to fill in the seed
+    // rows.
+    if lid < 2u * NUM_SEEDS {
+        let seed = seed_at(lid % NUM_SEEDS);
+        let out = seed_output(seed);
+        sweep(out, seed_rows[seed.y][out.x], seed.y, vec2<u32>(1u, 0u), lid >= NUM_SEEDS, true);
     }
+    workgroupBarrier();
+
     // From each seed row, moves the windows up and down to fill in the tile.
     for (var item = lid; item < 2u * SEEDS.y * OUT_TILE; item += WORKGROUP) {
         let seed_row = item / OUT_TILE % SEEDS.y;

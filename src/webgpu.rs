@@ -178,7 +178,9 @@ impl Variant {
     ///   and testing at least a block's pixels in the search;
     /// - counts its share of the seeds' window rows' pixels, a window row at
     ///   a time per round;
-    /// - searches a seed's histogram, a block at a time.
+    /// - sums its part of a seed's histogram, shared among the workgroup's
+    ///   threads, adds up the sums of the parts before it, and may search its
+    ///   part again, a block at a time.
     ///
     /// More rows shorten the sweeps up and down, but add seeds, and can
     /// leave the last round mostly idle. Smaller blocks shorten each step's
@@ -200,7 +202,9 @@ impl Variant {
             let across = (out_tile / Self::SEED_COLUMNS).div_ceil(2);
             let down = rounds(2 * rows * out_tile) * (out_tile / rows).div_ceil(2);
             let seeds = rounds(Self::SEED_COLUMNS * rows * window_rows) * (support / window_rows);
-            (across + down) * step + seeds + (elements >> shift)
+            let seed_threads = Self::workgroup() / (Self::SEED_COLUMNS * rows);
+            let search = 2 * (elements >> shift).div_ceil(seed_threads) + seed_threads;
+            (across + down) * step + seeds + search
         };
         let rows = (0..=Self::SEED_COLUMNS.ilog2())
             .map(|power| 1 << power)
