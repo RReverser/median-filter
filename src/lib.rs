@@ -67,6 +67,11 @@
 //! [`percentile_filter_with_edges`] also takes [`Edges::Clip`], so that each
 //! window holds only the image's own pixels instead of zeros beyond its edges.
 //!
+//! [`StripFilter`] filters an image that arrives a strip of rows at a time, such
+//! as from a decoder, and hands back each row once it's final, so the whole
+//! image is never in memory: it holds about twice the radius and a few strips
+//! of rows. It gives the same pixels as [`percentile_filter`], about as fast.
+//!
 //! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 //! another target CPU to use its instructions. The only check at run time is for
 //! processors with slow `pdep`.
