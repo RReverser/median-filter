@@ -223,6 +223,17 @@ process named `chrome`, including any other Chrome:
 cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
 ```
 
+The `webgpu` feature adds `webgpu::GpuFilter`, a prototype port of the
+reference's CUDA filter to WebGPU through [wgpu](https://wgpu.rs);
+`src/webgpu.rs` lists how it differs. The `webgpu` feature of
+`median-filter-dev` tests it against this crate's output on whatever adapter
+wgpu finds. Without a GPU, Mesa's software Vulkan driver, lavapipe (Ubuntu's
+`mesa-vulkan-drivers`), runs it:
+
+```bash
+cargo test --release -p median-filter-dev --features webgpu --test webgpu
+```
+
 `pnpm demo` serves the demo locally, the same way CI deploys it from
 `main`; see `demo/wrangler.jsonc`. Deploying needs a Cloudflare API token
 with Workers Scripts Edit, stored as the repository secret
@@ -258,6 +269,13 @@ runs anything slower than five seconds only once:
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features median-filter-dev/itk -- --quick itk
+```
+
+The same feature times the WebGPU filter, readback included. Lavapipe's times
+only show how much work the shader does on the CPU, not how a GPU runs it:
+
+```bash
+cargo bench -p median-filter-dev --features webgpu --bench median_bench -- --quick webgpu
 ```
 
 `pnpm bench:native` times this crate alone at several revisions, in ABBA
