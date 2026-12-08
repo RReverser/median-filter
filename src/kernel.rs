@@ -1,3 +1,4 @@
+use std::iter::zip;
 use std::ops::RangeInclusive;
 
 use crate::MAX_RADIUS;
@@ -13,6 +14,9 @@ pub struct CircularKernel {
     /// Horizontal offsets that trim each row of the bounding square, top to
     /// bottom, to the circular support.
     insets: [u8; Self::MAXIMUM_WINDOW],
+    /// How many of the window's pixels lie in its first `depth` columns, for
+    /// each `depth` up to the radius; see [`Self::edge_cut`].
+    edge_cuts: [u16; MAX_RADIUS as usize + 1],
 }
 
 impl CircularKernel {
@@ -54,11 +58,27 @@ impl CircularKernel {
         // The bounding square, less what each row loses on both sides.
         let support = window_width.pow(2) - 2 * trimmed;
 
+        // The circle is symmetric across its diagonal, so each column holds
+        // as many pixels as the row of the same number, which loses its
+        // inset on both sides: the first columns add up those rows.
+        let columns = insets[..radius]
+            .iter()
+            .map(|&inset| window_width - 2 * usize::from(inset));
+        let cuts = columns.scan(0, |cut, column| {
+            *cut += column;
+            Some(*cut)
+        });
+        let mut edge_cuts = [0; MAX_RADIUS as usize + 1];
+        for (slot, cut) in zip(&mut edge_cuts[1..=radius], cuts) {
+            *slot = u16::try_from(cut).expect("part of a window, whose support fits 16 bits");
+        }
+
         Self {
             radius,
             threshold,
             support,
             insets,
+            edge_cuts,
         }
     }
 
@@ -74,6 +94,19 @@ impl CircularKernel {
                 extent: inset..=diameter - inset,
             }
         })
+    }
+
+    /// How many of the window's pixels lie in its first `depth` columns. The
+    /// circle is symmetric along both axes and across its diagonal, so this
+    /// is also how many lie in its last `depth` columns, or in its first or
+    /// last `depth` rows.
+    ///
+    /// The window of a pixel in an image reaches past each of its edges by
+    /// at most the radius, which `depth` mustn't exceed.
+    #[inline]
+    pub fn edge_cut(&self, depth: usize) -> usize {
+        debug_assert!(depth <= self.radius, "deeper than the radius");
+        usize::from(self.edge_cuts[depth])
     }
 
     /// Creates the circular window centered on an output pixel in the tile.
