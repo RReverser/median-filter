@@ -60,6 +60,9 @@ use futures_channel::oneshot;
 use image::{ImageBuffer, Pixel};
 use wgpu::util::DeviceExt;
 
+/// The `wgpu` this module's API takes, for [`GpuFilter::from_device`].
+pub use wgpu;
+
 use crate::MAX_RADIUS;
 use crate::filter::MedianFilter;
 use crate::kernel::CircularKernel;
