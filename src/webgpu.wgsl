@@ -378,18 +378,38 @@ fn main(
     }
     storageBarrier();
 
-    // `SolveSeedPixels`: histograms of each seed pixel's window over the
-    // omnigram's blocks, in the sort's table, which is no longer needed.
+    // The ordinal image: each pixel's block in the omnigram, unquantized, as
+    // in the crate: the CUDA code clamps blocks to the 256 around those that
+    // can hold results, to fit bytes, but a word per pixel holds any. Pixels
+    // outside every window are left as they are, since nothing reads them.
+    for (var i = lid; i < dims.elements; i += WORKGROUP) {
+        let pixel = unpack_coord(omnigram[base + i]);
+        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
+    }
+    // Each seed pixel's histogram over the omnigram's blocks goes in the
+    // sort's table, which is no longer needed.
     let num_blocks = dims.num_blocks;
-    for (var item = lid; item < NUM_SEEDS * num_blocks; item += WORKGROUP) {
+    for (var i = lid; i < NUM_SEEDS * num_blocks; i += WORKGROUP) {
+        atomicStore(&scratch[scratch_base + i], 0u);
+    }
+    storageBarrier();
+
+    // The crate's `solve_first_pixel`: counts each seed's window's pixels by
+    // their blocks in the ordinal image, a row of a window at a time, where
+    // the CUDA code's `SolveSeedPixels` tests every pixel of the tile against
+    // the window.
+    let diameter = 2u * radius + 1u;
+    for (var item = lid; item < NUM_SEEDS * diameter; item += WORKGROUP) {
         let seed = item % NUM_SEEDS;
-        let block = item / NUM_SEEDS;
-        let center = vec2<i32>(seed_output(seed) + radius);
-        var sum = 0u;
-        for (var i = 0u; i < BLOCK; i++) {
-            sum += u32(in_circle(omnigram[base + block * BLOCK + i], center));
+        let k = item / NUM_SEEDS;
+        // Window row `k`, inset as the window's, from the window's bounding
+        // square at the seed, which starts at the seed's output pixel.
+        let row = seed_output(seed) + vec2<u32>(0u, k);
+        let inset = u32(insets[k]);
+        let histogram = scratch_base + seed * num_blocks;
+        for (var x = row.x + inset; x < row.x + diameter - inset; x++) {
+            atomicAdd(&scratch[histogram + ordinal[ordinal_base + row.y * in_tile + x]], 1u);
         }
-        atomicStore(&scratch[scratch_base + seed * num_blocks + block], sum);
     }
     storageBarrier();
 
@@ -414,17 +434,7 @@ fn main(
         row_pivots[row] = block;
         row_counts[row] = count;
     }
-
-    // The ordinal image: each pixel's block in the omnigram, unquantized, as
-    // in the crate: the CUDA code clamps blocks to the 256 around those that
-    // can hold results, to fit bytes, but a word per pixel holds any. Pixels
-    // outside every window are left as they are, since nothing reads them.
-    for (var i = lid; i < dims.elements; i += WORKGROUP) {
-        let pixel = unpack_coord(omnigram[base + i]);
-        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
-    }
-    // For the ordinal image, and for the seeds' pivots and counts.
-    storageBarrier();
+    // For the seeds' pivots and counts.
     workgroupBarrier();
 
     // `HorizontalSweep`: from each seed, moves the window left and right to
