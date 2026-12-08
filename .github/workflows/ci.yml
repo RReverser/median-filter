@@ -111,7 +111,8 @@ jobs:
     # The JavaScript bindings in Chromium, threads included, against a native
     # result, with each of the two builds `pnpm build` makes: with relaxed
     # SIMD, which Chromium has, and with fixed-width SIMD alone, for engines
-    # without it.
+    # without it. Then the tests as WebAssembly in Chrome, against the C++
+    # reference built with Emscripten.
     name: Wasm
     needs: changes
     # Also builds the modules the demo deploys.
@@ -119,7 +120,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-unknown
+        with:
+          submodules: recursive
+      - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-unknown -t wasm32-unknown-emscripten
       - uses: Swatinem/rust-cache@v2
       # Must match the `wasm-bindgen` version in `Cargo.lock`.
       - uses: taiki-e/install-action@v2
@@ -130,6 +133,16 @@ jobs:
       - run: pnpm build
       - if: needs.changes.outputs.code
         run: pnpm test
+      - if: needs.changes.outputs.code
+        uses: emscripten-core/setup-emsdk@v15
+        with:
+          version: 7.0.3
+          actions-cache-folder: emsdk-cache
+      # `cc` would take the workflow's `CXX` over Emscripten's own compiler.
+      - if: needs.changes.outputs.code
+        run: cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
+        env:
+          CXX: em++
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
