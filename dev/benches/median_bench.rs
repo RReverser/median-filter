@@ -76,7 +76,7 @@ fn bench_median(c: &mut Criterion) {
     // their own: each routine gets a copy of the image to filter, made
     // before it is timed, as a caller that keeps the original makes one.
 
-    let radii = [3u32, 5, 10, 25, 50, 100];
+    let radii = [3u32, 5, 10, 25, 50, 75, 100];
 
     let mut group = c.benchmark_group("median_filter");
     group.sample_size(20);
