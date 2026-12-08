@@ -29,8 +29,8 @@ worker.onmessage = ({ data: { id, output, error } }) => {
 /**
  * Replaces the red, green and blue of each pixel of `imageData`, each on its
  * own, with the value at `percentile` of that channel's values in the circle
- * of `radius` around it, with zeros beyond the edges: 0 for the smallest, 0.5
- * for the median and 1 for the largest. Keeps alpha. Resolves to a new
+ * of `radius` around it that are in the image: 0 for the smallest, 0.5 for
+ * the median and 1 for the largest. Keeps alpha. Resolves to a new
  * `ImageData`; `imageData` is left as it was.
  *
  * @param {ImageData} imageData
