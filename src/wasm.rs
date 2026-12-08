@@ -7,7 +7,7 @@
 //! need cross-origin isolation. `pnpm build` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
-use crate::{MAX_RADIUS, percentile_filter};
+use crate::{Edges, MAX_RADIUS, percentile_filter_with_edges};
 use image::RgbaImage;
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::{Clamped, prelude::*};
@@ -31,9 +31,9 @@ pub fn max_radius() -> u32 {
 /// and blue of `image`, and keeps its alpha. Returns a new `ImageData`.
 ///
 /// Each channel's pixels are replaced, on their own, with the value at
-/// `percentile` of that channel's values in the circle around them, with
-/// zeros beyond the edges: 0.0 for the smallest, 0.5 for the median and 1.0
-/// for the largest.
+/// `percentile` of that channel's values in the circle around them that are
+/// in the image: 0.0 for the smallest, 0.5 for the median and 1.0 for the
+/// largest.
 ///
 /// # Errors
 ///
@@ -49,7 +49,8 @@ pub fn percentile_filter_image_data(
     let Clamped(rgba) = image.data();
     let mut rgba = RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| JsError::new("`ImageData` holds fewer pixels than its size"))?;
-    percentile_filter(&mut rgba, radius, percentile).map_err(JsError::from)?;
+    percentile_filter_with_edges(&mut rgba, radius, percentile, Edges::Clip)
+        .map_err(JsError::from)?;
     // Copied out of the module's memory first: `ImageData` keeps the array
     // it is given, and a view into memory that Rust frees on return would
     // be overwritten by the next allocation.
