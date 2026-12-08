@@ -13,15 +13,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # The C++ reference's NEON code passes vectors between intrinsics of other
-  # element types without casts, which clang allows and GCC rejects. Only
-  # C++: Criterion's `alloca` builds its C with `-flto` under clang, which
-  # GNU ld can't link.
-  CXX: clang++
-  # GNU ld needs static libraries in the order they depend on each other,
-  # which Abseil's, for the C++ reference, aren't in; lld doesn't. Rust
-  # already links with lld on x86-64 Linux.
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
 
 jobs:
   bench:
@@ -40,7 +31,6 @@ jobs:
           - name: AArch64 Linux
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            linkflags: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +43,7 @@ jobs:
       - run: cargo bench --bench median_bench -- "$BENCH"
         env:
           BENCH: ${{ inputs.bench }}
-          RUSTFLAGS: -C target-cpu=native ${{ matrix.linkflags }} ${{ inputs.rustflags }}
+          RUSTFLAGS: -C target-cpu=native ${{ inputs.rustflags }}
           # Keeps `RUSTFLAGS` off build scripts, as in CI's `test`.
           CARGO_BUILD_TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -88,5 +78,3 @@ jobs:
           # Added to the flags in `.cargo/config.toml`, which `RUSTFLAGS`
           # would replace.
           CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS: ${{ inputs.rustflags }}
-          # `cc` would take the workflow's `CXX` over Emscripten's own compiler.
-          CXX: em++

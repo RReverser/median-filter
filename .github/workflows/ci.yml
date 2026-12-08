@@ -14,15 +14,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The C++ reference's NEON code passes vectors between intrinsics of other
-  # element types without casts, which clang allows and GCC rejects. Only
-  # C++: Criterion's `alloca` builds its C with `-flto` under clang, which
-  # GNU ld can't link.
-  CXX: clang++
-  # GNU ld needs static libraries in the order they depend on each other,
-  # which Abseil's, for the C++ reference, aren't in; lld doesn't. Rust
-  # already links with lld on x86-64 Linux.
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
 
 jobs:
   changes:
@@ -87,9 +78,8 @@ jobs:
             os: ubuntu-24.04-arm
             cpu: native
             target: aarch64-unknown-linux-gnu
-            linkflags: -C link-arg=-fuse-ld=lld
     env:
-      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings ${{ matrix.linkflags }}
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
       # An explicit target keeps `RUSTFLAGS` off build scripts, which may be
       # restored from a cache built on a runner with another processor.
       CARGO_BUILD_TARGET: ${{ matrix.target }}
@@ -138,11 +128,8 @@ jobs:
         with:
           version: 7.0.3
           actions-cache-folder: emsdk-cache
-      # `cc` would take the workflow's `CXX` over Emscripten's own compiler.
       - if: needs.changes.outputs.code
         run: cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
-        env:
-          CXX: em++
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
