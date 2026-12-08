@@ -25,11 +25,11 @@
 // Threads per workgroup: the most WebGPU promises.
 const WORKGROUP: u32 = {{WORKGROUP}}u;
 // Bits per sample: 8 or 16.
-const BITS: u32 = {{BITS}}u;
+const SAMPLE_BITS: u32 = {{SAMPLE_BITS}}u;
 const WORD_BITS: u32 = 32u;
-const SAMPLES_PER_WORD: u32 = WORD_BITS / BITS;
+const SAMPLES_PER_WORD: u32 = WORD_BITS / SAMPLE_BITS;
 // Distinct sample values, the size of the counting sort's table.
-const NUM_BINS: u32 = 1u << BITS;
+const NUM_BINS: u32 = 1u << SAMPLE_BITS;
 // Whether the sort finds the range of the tile's values first, to skip the
 // table's other entries: worth a pass over the tile only where the table
 // holds several entries per thread, as with 16-bit samples, not 8-bit.
@@ -41,8 +41,11 @@ const SHIFT: u32 = {{SHIFT}}u;
 const BLOCK: u32 = 1u << SHIFT;
 // Words of a block's window bitmask.
 const BLOCK_WORDS: u32 = BLOCK / WORD_BITS;
-// Bits of each of an omnigram coordinate's halves, `y` above `x`.
-const COORD_BITS: u32 = 16u;
+// Bits of each of an omnigram coordinate's halves, `y` above `x`. They're
+// positions in an input tile, not samples, so they don't follow `SAMPLE_BITS`:
+// the largest input tile needs more than 8, and as a coordinate takes a word
+// either way, half a word each costs nothing more.
+const COORD_BITS: u32 = WORD_BITS / 2u;
 // Seed pixels, solved from scratch, on a grid, from which windows move left and
 // right to fill in the seed rows, then up and down. As tiles grow, so do the
 // gaps between seeds, and the seed rows are fewer.
@@ -111,7 +114,7 @@ fn read_input(in_origin: vec2<i32>, pixel: vec2<u32>, channel: u32) -> u32 {
         return 0u;
     }
     let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + channel;
-    return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * BITS, BITS);
+    return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * SAMPLE_BITS, SAMPLE_BITS);
 }
 
 fn pack_coord(pixel: vec2<u32>) -> u32 {

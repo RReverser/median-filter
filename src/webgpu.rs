@@ -107,7 +107,7 @@ impl Error for GpuError {}
 /// What the shader is specialized for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
-    bits: u32,
+    sample_bits: u32,
     out_tile: u32,
     shift: u32,
     seed_rows: u32,
@@ -155,7 +155,7 @@ impl Variant {
         // Each seed row's columns sweep up and down.
         let seed_rows = (Self::workgroup() / (2 * out_tile)).max(1);
         Self {
-            bits: 8 * size_of::<C>() as u32,
+            sample_bits: 8 * size_of::<C>() as u32,
             out_tile,
             shift: if radius <= 48 { 6 } else { 7 },
             seed_rows: 1 << seed_rows.ilog2(),
@@ -170,7 +170,7 @@ impl Variant {
     fn source(self) -> String {
         SHADER
             .replace("{{WORKGROUP}}", &Self::workgroup().to_string())
-            .replace("{{BITS}}", &self.bits.to_string())
+            .replace("{{SAMPLE_BITS}}", &self.sample_bits.to_string())
             .replace("{{OUT_TILE}}", &self.out_tile.to_string())
             .replace("{{SHIFT}}", &self.shift.to_string())
             .replace("{{SEED_COLUMNS}}", &Self::SEED_COLUMNS.to_string())
@@ -583,7 +583,7 @@ impl Plan {
                 threshold: kernel.threshold as i32,
                 rank,
                 num_blocks,
-                scratch_stride: (1u32 << variant.bits).max(seeds * num_blocks),
+                scratch_stride: (1u32 << variant.sample_bits).max(seeds * num_blocks),
                 _pad: [0; 4],
             },
             insets,
