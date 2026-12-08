@@ -9,6 +9,12 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOC: MiMalloc = MiMalloc;
 
+#[cfg(feature = "webgpu")]
+static GPU: std::sync::LazyLock<median_filter::webgpu::GpuFilter> =
+    std::sync::LazyLock::new(|| {
+        pollster::block_on(median_filter::webgpu::GpuFilter::new()).expect("a GPU adapter")
+    });
+
 fn bench_median(c: &mut Criterion) {
     // Load fixed example image from repository
     let img =
@@ -64,18 +70,33 @@ fn bench_median(c: &mut Criterion) {
             let (mut image, clip) = (img_u16.clone(), clip.clone());
             Box::new(move || clip.apply(black_box(&mut image)))
         });
+        // The WebGPU prototype, with its uploads and readback.
+        #[cfg(feature = "webgpu")]
+        bench("webgpu", None, &|| {
+            let mut image = img_u8.clone();
+            Box::new(move || {
+                pollster::block_on(GPU.median_filter(black_box(&mut image), r)).unwrap();
+            })
+        });
+        #[cfg(feature = "webgpu")]
+        bench("webgpu_u16", None, &|| {
+            let mut image = img_u16.clone();
+            Box::new(move || {
+                pollster::block_on(GPU.median_filter(black_box(&mut image), r)).unwrap();
+            })
+        });
         #[cfg(feature = "itk")]
-        bench(
-            "itk",
-            Some(&|| {
-                check_u8.call_once(|| {
-                    let mut ours = img_u8.clone();
-                    median_filter(&mut ours, r).unwrap();
-                    check(img_u8, &ours, r);
-                })
-            }),
-            &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
-        );
+    bench(
+        "itk",
+        Some(&|| {
+            check_u8.call_once(|| {
+                let mut ours = img_u8.clone();
+                median_filter(&mut ours, r).unwrap();
+                check(img_u8, &ours, r);
+            })
+        }),
+        &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
+    );
         #[cfg(feature = "itk")]
         bench(
             "itk_u16",

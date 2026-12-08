@@ -11,7 +11,8 @@ publish = false
 # `benches/median_bench.rs` too. Needs ITK and CMake, which finds ITK with
 # `find_package`; see `benches/itk/`.
 itk = []
-# Tests the WebGPU prototype, in `tests/webgpu.rs`, against the CPU filter.
+# Tests the WebGPU prototype against the CPU filter, in `tests/webgpu.rs`,
+# and times it in `benches/median_bench.rs`.
 webgpu = ["median-filter/webgpu"]
 
 [dependencies]
