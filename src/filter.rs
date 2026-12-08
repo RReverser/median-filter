@@ -68,22 +68,27 @@ impl MedianFilter {
     }
 
     /// Which of `tile`'s input pixels are in an image of `width` by `height`,
-    /// if the windows leave out the pixels beyond the image's edges.
+    /// if the windows leave out the pixels beyond the image's edges and the
+    /// tile's input reaches past them.
     fn clip<C>(&self, tile: &Tile<'_, C>, Vec2([width, height]): Vec2<usize>) -> Option<Clip> {
         let radius = self.kernel.radius;
         // On an axis where the tile's output starts at the image's `start`,
         // and its input holds `outputs` windows, which count the row it
         // forwards to the next tile: the image's first and last pixel within
-        // the input, whose pixel `p` is the image's `p + start - radius`.
+        // the input, whose pixel `p` is the image's `p + start - radius`, and
+        // the input's last pixel.
         let axis = |start: usize, outputs: usize, size: usize| {
             let input_last = outputs + self.kernel.diameter() - 1;
             let first = radius.saturating_sub(start);
             let last = min(size - 1 + radius - start, input_last);
-            (first, last)
+            (first, last, input_last)
         };
-        let (first_x, last_x) = axis(tile.left, tile.cols, width);
-        let (first_y, last_y) = axis(tile.top, tile.rows + usize::from(tile.has_next), height);
-        (self.edges == Edges::Clip).then(|| Clip {
+        let (first_x, last_x, input_last_x) = axis(tile.left, tile.cols, width);
+        let (first_y, last_y, input_last_y) =
+            axis(tile.top, tile.rows + usize::from(tile.has_next), height);
+        let inside = Vec2([first_x, first_y]) == Vec2([0; 2])
+            && Vec2([last_x, last_y]) == Vec2([input_last_x, input_last_y]);
+        (self.edges == Edges::Clip && !inside).then(|| Clip {
             first: TileCoord(Vec2([first_x, first_y]).to_bytes()),
             last: TileCoord(Vec2([last_x, last_y]).to_bytes()),
         })
