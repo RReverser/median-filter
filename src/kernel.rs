@@ -110,13 +110,16 @@ impl CircularKernel {
     #[inline]
     pub fn row_spans(&self) -> impl Iterator<Item = KernelSpan> + '_ {
         let diameter = self.diameter();
-        self.insets().iter().enumerate().map(move |(offset, &inset)| {
-            let inset = usize::from(inset);
-            KernelSpan {
-                offset,
-                extent: inset..=diameter - inset,
-            }
-        })
+        self.insets()
+            .iter()
+            .enumerate()
+            .map(move |(offset, &inset)| {
+                let inset = usize::from(inset);
+                KernelSpan {
+                    offset,
+                    extent: inset..=diameter - inset,
+                }
+            })
     }
 
     /// How many of the window's pixels lie in its first `depth` columns. The
