@@ -54,6 +54,11 @@ jobs:
     # Tests compare against the C++ reference, built from the submodules,
     # and run on each architecture's own processors. The crate's code differs
     # by processor, not by operating system, so one system per architecture.
+    #
+    # Each job names its CPU rather than build for the runner's own: runners
+    # of one kind have different processors, and the cache would bring code
+    # built for one to another that lacks its instructions. So AVX-512, which
+    # not every x86-64 runner has, isn't tested here.
     name: Test (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.code
@@ -62,27 +67,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: x86-64 Linux, native
+          - name: x86-64 Linux, x86-64-v3
             os: ubuntu-latest
-            cpu: native
-            target: x86_64-unknown-linux-gnu
+            cpu: x86-64-v3
           - name: x86-64 Linux, x86-64-v2
             os: ubuntu-latest
             cpu: x86-64-v2
-            target: x86_64-unknown-linux-gnu
           - name: x86-64 Linux, baseline
             os: ubuntu-latest
             cpu: x86-64
-            target: x86_64-unknown-linux-gnu
           - name: AArch64 Linux
             os: ubuntu-24.04-arm
-            cpu: native
-            target: aarch64-unknown-linux-gnu
+            cpu: generic
     env:
       RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -D warnings
-      # An explicit target keeps `RUSTFLAGS` off build scripts, which may be
-      # restored from a cache built on a runner with another processor.
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
