@@ -128,13 +128,8 @@ impl Variant {
         wgpu::Limits::defaults().max_compute_invocations_per_workgroup
     }
 
-    /// The crate's tile side for `C`, `MedianFilter::tile_side`, the CUDA
-    /// code's block size, and the fewest seed rows whose sweeps up and down
-    /// give every thread a column.
-    ///
-    /// Each seed is solved from scratch, at the cost of a sweep of `1 /
-    /// SEED_COLUMNS` of a column's, so the seed rows are only as many as keep
-    /// the workgroup busy, rounded down to a power of two to divide the tile.
+    /// The crate's tile side for `C`, `MedianFilter::tile_side`, and the seed
+    /// rows and block size `layout` picks for it.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -151,14 +146,66 @@ impl Variant {
             .max(C::MIN_TILE_SIDE as u32)
             .min(largest);
         let out_tile = side - side % Self::SEED_COLUMNS;
-        // Each seed row's columns sweep up and down.
-        let seed_rows = (Self::workgroup() / (2 * out_tile)).max(1);
+        let (seed_rows, shift) = Self::layout(out_tile, radius);
         Self {
             sample_bits: 8 * size_of::<C>() as u32,
             out_tile,
-            shift: if radius <= 48 { 6 } else { 7 },
-            seed_rows: 1 << seed_rows.ilog2(),
+            shift,
+            seed_rows,
         }
+    }
+
+    /// The seed rows, and the log2 of the omnigram's block size, that leave a
+    /// tile of side `out_tile` the least work on its busiest thread, in
+    /// pixels read; the fewest rows and the smallest blocks on a tie.
+    ///
+    /// A GPU keeps every thread of a workgroup resident until the last one
+    /// finishes, so that thread's work is the workgroup's cost, however many
+    /// workgroups the GPU runs at once: with fewer tiles than it holds, it's
+    /// the whole filter's time, and with more, each wave of tiles takes it.
+    /// (A CPU's driver, such as lavapipe, runs a workgroup's subgroups one
+    /// after another, so its idle threads cost nothing, and its times don't
+    /// follow this.)
+    ///
+    /// The busiest thread:
+    ///
+    /// - sweeps its share of a seed row's gap between seeds, then of the
+    ///   gaps between seed rows, one column at a time per round of the
+    ///   workgroup, each step reading a pixel either side of each window row
+    ///   and testing at least a block's pixels in the search;
+    /// - counts its share of the seeds' window rows' pixels, a window row at
+    ///   a time per round;
+    /// - searches a seed's histogram, a block at a time.
+    ///
+    /// More rows shorten the sweeps up and down, but add seeds, and can
+    /// leave the last round mostly idle. Smaller blocks shorten each step's
+    /// search, but lengthen the seeds'. Blocks are whole words of the
+    /// windows' bitmasks, and rows powers of two, which divide every tile,
+    /// that fit the workgroup memory left.
+    fn layout(out_tile: u32, radius: u32) -> (u32, u32) {
+        let kernel = CircularKernel::new(radius as usize);
+        let window_rows = 2 * radius + 1;
+        let support = u32::try_from(kernel.support).unwrap_or(u32::MAX);
+        let in_tile = out_tile + 2 * radius;
+        let elements = in_tile.pow(2) - (window_rows.pow(2) - support);
+        let fits = (wgpu::Limits::defaults().max_compute_workgroup_storage_size
+            - Self::FIXED_BYTES)
+            / (Self::ROW_BYTES * out_tile);
+        let rounds = |items: u32| items.div_ceil(Self::workgroup());
+        let cost = |(rows, shift): (u32, u32)| {
+            let step = 2 * window_rows + (1 << shift);
+            let across = (out_tile / Self::SEED_COLUMNS).div_ceil(2);
+            let down = rounds(2 * rows * out_tile) * (out_tile / rows).div_ceil(2);
+            let seeds = rounds(Self::SEED_COLUMNS * rows * window_rows) * (support / window_rows);
+            (across + down) * step + seeds + (elements >> shift)
+        };
+        let rows = (0..=Self::SEED_COLUMNS.ilog2())
+            .map(|power| 1 << power)
+            .filter(|&rows| rows <= fits);
+        let shifts = u32::BITS.ilog2()..=elements.ilog2();
+        rows.flat_map(|rows| shifts.clone().map(move |shift| (rows, shift)))
+            .min_by_key(|&layout| cost(layout))
+            .unwrap_or((1, u32::BITS.ilog2()))
     }
 
     /// Seed pixels, the shader's `NUM_SEEDS`.
