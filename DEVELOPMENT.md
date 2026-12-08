@@ -51,6 +51,15 @@ laid out:
   they're copied over those pixels. Alpha is never written. The ring holds
   `ceil(r / (side − 1)) + 2` rows of tiles, about `r + 2·side` rows of the
   image, instead of a whole image.
+- **Filtered as it arrives.** `StripFilter` keeps the image in a ring of
+  rows, filtered in place the same way: about `2r + 3·side` rows plus a
+  strip, the rows tiles still read and the rows being given. A row of tiles
+  starts on Rayon's pool as soon as the last row it reads arrives, while the
+  caller fills the next strip, and a commit waits only until the rows the
+  next strip overwrites are final. On a thread of the pool, it runs the
+  pool's tasks while it waits instead of blocking. A grayscale image's first
+  rows in the ring are repeated after its end, so a tile that wraps around
+  still reads its rows in place. The reference needs the whole image.
 - **Count updates in whole vectors.** Only the counts are padded to a
   multiple of the vector width. The pixels past each row are the next row's,
   or spare ones after the last row, so tiles of any width are updated without
