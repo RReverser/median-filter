@@ -7,14 +7,18 @@
 //! need cross-origin isolation. `pnpm build` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
-use crate::{Edges, MAX_RADIUS, percentile_filter_with_edges};
-use image::RgbaImage;
+use crate::{Edges, MAX_RADIUS, StripFilter};
+use image::Rgba;
 use js_sys::Uint8ClampedArray;
-use wasm_bindgen::{Clamped, prelude::*};
+use wasm_bindgen::prelude::*;
 use web_sys::ImageData;
 
 #[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// Rows of the image copied into the module's memory, and filtered, at a
+/// time.
+const STRIP_ROWS: u32 = 16;
 
 /// The largest radius `percentileFilter` accepts.
 #[wasm_bindgen(js_name = maxRadius)]
@@ -35,6 +39,9 @@ pub fn max_radius() -> u32 {
 /// in the image: 0.0 for the smallest, 0.5 for the median and 1.0 for the
 /// largest.
 ///
+/// Copies the image into the module's memory a strip of rows at a time, and
+/// the rows each strip finishes out of it, while the threads filter.
+///
 /// # Errors
 ///
 /// Throws if `radius` is above the largest the filter supports, or if
@@ -46,14 +53,32 @@ pub fn percentile_filter_image_data(
     percentile: f32,
 ) -> Result<ImageData, JsValue> {
     let (width, height) = (image.width(), image.height());
-    let Clamped(rgba) = image.data();
-    let mut rgba = RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| JsError::new("`ImageData` holds fewer pixels than its size"))?;
-    percentile_filter_with_edges(&mut rgba, radius, percentile, Edges::Clip)
-        .map_err(JsError::from)?;
-    // Copied out of the module's memory first: `ImageData` keeps the array
-    // it is given, and a view into memory that Rust frees on return would
-    // be overwritten by the next allocation.
-    let rgba = Uint8ClampedArray::from(rgba.as_raw().as_slice());
-    ImageData::new_with_js_u8_clamped_array_and_sh(&rgba, width, height)
+    // The array itself, which `ImageData::data` would copy into the
+    // module's memory whole.
+    let input: Uint8ClampedArray = js_sys::Reflect::get(image, &"data".into())?.unchecked_into();
+    let len = width * height * 4;
+    if input.length() < len {
+        return Err(JsError::new("`ImageData` holds fewer pixels than its size").into());
+    }
+    let mut filter =
+        StripFilter::<Rgba<u8>>::new(width, height, radius, percentile, Edges::Clip, STRIP_ROWS)
+            .map_err(JsError::from)?;
+    let output = Uint8ClampedArray::new_with_length(len);
+    let mut given = 0;
+    while let Some(mut strip) = filter.next_strip() {
+        #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
+        let end = given + strip.len() as u32;
+        input.subarray(given, end).copy_to(&mut strip);
+        given = end;
+        let finished = strip.commit();
+        #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
+        let mut at = (finished.first_row() * width as usize * 4) as u32;
+        for run in finished.runs() {
+            #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
+            let end = at + run.len() as u32;
+            output.subarray(at, end).copy_from(run);
+            at = end;
+        }
+    }
+    ImageData::new_with_js_u8_clamped_array_and_sh(&output, width, height)
 }
