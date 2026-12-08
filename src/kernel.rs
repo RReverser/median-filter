@@ -81,7 +81,7 @@ impl CircularKernel {
     pub fn region_at_output(&self, output: Vec2<usize>) -> CircularRegion<'_> {
         CircularRegion {
             kernel: self,
-            center: TileCoord((output + Vec2([self.radius; 2])).to_bytes()),
+            center: TileCoord((output + self.radius).to_bytes()),
         }
     }
 
