@@ -8,13 +8,30 @@
 
 use image::{ImageBuffer, Luma, Pixel, Primitive, Rgba};
 use median_filter::percentile_filter;
-use median_filter::webgpu::GpuFilter;
+use median_filter::webgpu::{GpuFilter, wgpu};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
 
 static GPU: LazyLock<GpuFilter> =
     LazyLock::new(|| pollster::block_on(GpuFilter::new()).expect("a GPU adapter"));
+
+/// A filter on a device without subgroups, even where the adapter has them,
+/// so that both of the shader's prefix sums are tested.
+static WITHOUT_SUBGROUPS: LazyLock<GpuFilter> = LazyLock::new(|| {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .expect("a GPU adapter");
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .unwrap();
+        GpuFilter::from_device(device, queue)
+    })
+});
 
 /// Pseudo-random samples, the same on every run.
 fn samples<T: Primitive>(len: usize, seed: u64) -> Vec<T> {
@@ -27,28 +44,30 @@ fn samples<T: Primitive>(len: usize, seed: u64) -> Vec<T> {
     .collect()
 }
 
-/// Filters `image` on both and compares. A macro, as the crate's bound on
-/// samples is not public.
+/// Filters `image` on the CPU and on both GPU filters, and compares. A macro,
+/// as the crate's bound on samples is not public.
 macro_rules! check {
     ($image:expr, $radius:expr, $percentile:expr) => {{
         let image = $image;
         let (radius, percentile) = ($radius, $percentile);
         let mut expected = image.clone();
         percentile_filter(&mut expected, radius, percentile).unwrap();
-        let mut actual = image.clone();
-        pollster::block_on(GPU.percentile_filter(&mut actual, radius, percentile)).unwrap();
-        let wrong = expected
-            .pixels()
-            .zip(actual.pixels())
-            .filter(|(e, a)| e != a)
-            .count();
-        assert_eq!(
-            wrong,
-            0,
-            "{wrong} of {}×{} pixels differ at radius {radius}, percentile {percentile}",
-            image.width(),
-            image.height()
-        );
+        for (gpu, name) in [(&*GPU, "default"), (&*WITHOUT_SUBGROUPS, "subgroup-less")] {
+            let mut actual = image.clone();
+            pollster::block_on(gpu.percentile_filter(&mut actual, radius, percentile)).unwrap();
+            let wrong = expected
+                .pixels()
+                .zip(actual.pixels())
+                .filter(|(e, a)| e != a)
+                .count();
+            assert_eq!(
+                wrong,
+                0,
+                "{wrong} of {}×{} pixels differ on the {name} device at radius {radius}, percentile {percentile}",
+                image.width(),
+                image.height()
+            );
+        }
     }};
 }
 

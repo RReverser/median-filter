@@ -19,7 +19,9 @@
 // One workgroup filters one channel of one output tile, from the input tile
 // around it, a radius wider on each side. `src/webgpu.rs` describes how this
 // differs from the CUDA code. The host replaces the `{{...}}` placeholders
-// with constants, so that arrays get fixed sizes and loops fixed counts.
+// with constants, so that arrays get fixed sizes and loops fixed counts, and
+// adds `webgpu_scan.wgsl` or, where the device has subgroups,
+// `webgpu_scan_subgroups.wgsl`, for the prefix sum.
 
 // Threads per workgroup: the most WebGPU promises.
 const WORKGROUP: u32 = {{WORKGROUP}}u;
@@ -125,6 +127,7 @@ var<private> tile: Tile;
 
 // Each seed row's pivots.
 var<workgroup> seed_rows: array<array<Pivot, OUT_TILE>, SEEDS.y>;
+// A word per thread, for the prefix sum's and the seeds' searches' sums.
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 // The tile's highest value, and how far below the highest possible its lowest
 // is, so that both start at zero, as workgroup memory does.
@@ -315,6 +318,7 @@ fn main(
     @builtin(num_workgroups) workgroups: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
+    start_scan(lid);
     let index = dims.tile_base + workgroup.x;
     let slot = workgroup.y * workgroups.x + workgroup.x;
     let in_tile = dims.in_tile;
@@ -371,25 +375,15 @@ fn main(
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
+    // The runs follow the scan's order, which may not be the threads'.
     let per_thread = (end_bin - first_bin + WORKGROUP - 1u) / WORKGROUP;
-    let run_start = min(first_bin + lid * per_thread, end_bin);
+    let run_start = min(first_bin + scan_order(lid) * per_thread, end_bin);
     let run_end = min(run_start + per_thread, end_bin);
     var run_sum = 0u;
     for (var bin = run_start; bin < run_end; bin++) {
         run_sum += atomicLoad(&counts[bin]);
     }
-    partial_sums[lid] = run_sum;
-    workgroupBarrier();
-    for (var step = 1u; step < WORKGROUP; step <<= 1u) {
-        var addend = 0u;
-        if lid >= step {
-            addend = partial_sums[lid - step];
-        }
-        workgroupBarrier();
-        partial_sums[lid] += addend;
-        workgroupBarrier();
-    }
-    var position = partial_sums[lid] - run_sum;
+    var position = exclusive_scan(lid, run_sum);
     for (var bin = run_start; bin < run_end; bin++) {
         let n = atomicLoad(&counts[bin]);
         atomicStore(&counts[bin], position);

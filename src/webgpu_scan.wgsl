@@ -1,0 +1,43 @@
+// Copyright 2026 Ingvar Stepanyan
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// `webgpu.wgsl`'s prefix sum on a device without subgroups: a Hillis–Steele
+// scan over every thread's value, a pair of barriers per doubling step.
+// `webgpu_scan_subgroups.wgsl` has the same functions with subgroups.
+
+// Called by every thread first.
+fn start_scan(lid: u32) {}
+
+// The thread's place in the scan's order, from 0 to `WORKGROUP - 1`, after
+// a barrier since `start_scan`.
+fn scan_order(lid: u32) -> u32 {
+    return lid;
+}
+
+// Called by every thread: the sum of `value` over the threads before this
+// one in the scan's order.
+fn exclusive_scan(lid: u32, value: u32) -> u32 {
+    partial_sums[lid] = value;
+    workgroupBarrier();
+    for (var step = 1u; step < WORKGROUP; step <<= 1u) {
+        var addend = 0u;
+        if lid >= step {
+            addend = partial_sums[lid - step];
+        }
+        workgroupBarrier();
+        partial_sums[lid] += addend;
+        workgroupBarrier();
+    }
+    return partial_sums[lid] - value;
+}

@@ -8,7 +8,8 @@
 //!   omnigram block for 32 windows, two coordinates per thread, and
 //!   transposes the resulting bits back with shuffles. WGSL's subgroups are
 //!   optional and of no fixed size, so each window scans its blocks on its
-//!   own thread.
+//!   own thread. Where the device has them, only the sort's prefix sum
+//!   uses them.
 //! - **A counting sort instead of CUB's segmented radix sort**, within the
 //!   same workgroup: 8- or 16-bit values fit a table indexed by value.
 //! - **Global memory instead of shared memory** for the ordinal image and the
@@ -72,6 +73,8 @@ use crate::ordinal::OrdinalType;
 const SCRATCH_BUDGET: u64 = 128 << 20;
 
 const SHADER: &str = include_str!("webgpu.wgsl");
+const SCAN: &str = include_str!("webgpu_scan.wgsl");
+const SCAN_SUBGROUPS: &str = include_str!("webgpu_scan_subgroups.wgsl");
 
 /// Why [`GpuFilter`] failed.
 #[derive(Debug)]
@@ -223,8 +226,20 @@ impl Variant {
         Self::SEED_COLUMNS * self.seed_rows
     }
 
-    fn source(self) -> String {
-        SHADER
+    /// The shader, with the prefix sum for a device with or without
+    /// subgroups.
+    fn source(self, subgroups: bool) -> String {
+        // A browser takes the WGSL as it is, and needs subgroups enabled in
+        // it. wgpu's own compiler enables them with the device's feature,
+        // and refuses the `enable` (https://github.com/gfx-rs/wgpu/issues/5555).
+        let enable = if subgroups && cfg!(target_arch = "wasm32") {
+            "enable subgroups;\n"
+        } else {
+            ""
+        };
+        let scan = if subgroups { SCAN_SUBGROUPS } else { SCAN };
+        [enable, SHADER, scan]
+            .concat()
             .replace("{{WORKGROUP}}", &Self::workgroup().to_string())
             .replace("{{SAMPLE_BITS}}", &self.sample_bits.to_string())
             .replace("{{OUT_TILE}}", &self.out_tile.to_string())
@@ -259,7 +274,8 @@ pub struct GpuFilter {
 }
 
 impl GpuFilter {
-    /// Requests the default adapter, and a device with its largest buffers.
+    /// Requests the default adapter, and a device with its largest buffers
+    /// and, where it has them, subgroups.
     ///
     /// # Errors
     ///
@@ -278,6 +294,7 @@ impl GpuFilter {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("median-filter"),
+                required_features: adapter.features() & wgpu::Features::SUBGROUP,
                 required_limits: wgpu::Limits {
                     max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
                     max_buffer_size: supported.max_buffer_size,
@@ -291,7 +308,8 @@ impl GpuFilter {
     }
 
     /// Uses a device the caller already has, with at least WebGPU's default
-    /// limits.
+    /// limits. The shader's prefix sum uses subgroups if the device has
+    /// [`wgpu::Features::SUBGROUP`].
     #[must_use]
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
@@ -353,7 +371,11 @@ impl GpuFilter {
                     .device
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("median-filter"),
-                        source: wgpu::ShaderSource::Wgsl(variant.source().into()),
+                        source: wgpu::ShaderSource::Wgsl(
+                            variant
+                                .source(self.device.features().contains(wgpu::Features::SUBGROUP))
+                                .into(),
+                        ),
                     });
                 self.device
                     .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
