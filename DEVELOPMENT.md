@@ -138,11 +138,9 @@ same output, with property tests on random 8- and 16-bit images at radii up
 to 100, plus regression cases. `dev/tests/channels.rs` checks that
 multi-channel images, both `image`'s pixel types and a custom one with any
 number of channels, filter as if each channel were filtered alone, and keep
-their alpha. On AArch64, the reference's NEON code needs clang rather than GCC:
-
-```bash
-CC=clang CXX=clang++ cargo test --release
-```
+their alpha. On Linux, `dev/build.rs` builds the reference with clang unless
+`CXX` names another compiler, and on AArch64 Linux links the tests with lld,
+so those need installing.
 
 Without flags, that only tests the code for the target's baseline features,
 such as plain SSE2. Set a target CPU to test other paths, for example the

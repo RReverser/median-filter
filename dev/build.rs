@@ -20,12 +20,43 @@ fn main() {
             assert!(status.success(), "`git submodule update` failed: {status}");
         }
 
+        let target = std::env::var("TARGET").unwrap();
+        let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
         let mut build = cc::Build::new();
         build.prefer_clang_cl_over_msvc(true);
+        // On Linux, clang rather than GCC, unless `CXX` names a compiler, as
+        // `cc` reads it: GCC rejects the NEON code, which passes vectors
+        // between intrinsics of other element types without casts, and the
+        // benchmarks compare with clang's build.
+        let cxx = [
+            format!("CXX_{target}"),
+            format!("CXX_{}", target.replace('-', "_")),
+            "TARGET_CXX".to_owned(),
+            "CXX".to_owned(),
+        ]
+        .into_iter()
+        .filter(|var| {
+            println!("cargo:rerun-if-env-changed={var}");
+            std::env::var_os(var).is_some()
+        })
+        .count()
+            > 0;
+        if target_os == "linux" && !cxx {
+            build.compiler("clang++");
+        }
         // MSVC has no such flag, and needs none.
         let pthread = !build.get_compiler().is_like_msvc();
 
+        // GNU ld needs static libraries in the order they depend on each
+        // other, which Abseil's aren't in, and can't link clang's thin LTO;
+        // lld can. Rust already links with lld on x86-64 Linux.
+        if target_os == "linux" && std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() != "x86_64" {
+            println!("cargo:rustc-link-arg=-fuse-ld=lld");
+        }
+
         let mut abseil = cmake::Config::new("tests/abseil-cpp");
+        // With the same compiler as the reference.
+        abseil.init_cxx_cfg(build.clone());
         abseil.define("CMAKE_CXX_STANDARD", "17");
         if pthread {
             abseil.cflag("-pthread").cxxflag("-pthread");
