@@ -34,7 +34,7 @@ futures-channel = { version = "0.3.34", optional = true }
 [features]
 # `webgpu::GpuFilter`, a prototype port of the C++ reference's CUDA filter to
 # WebGPU, through `wgpu`.
-webgpu = ["dep:wgpu", "dep:futures-channel", "bytemuck/derive"]
+webgpu = ["dep:wgpu", "dep:futures-channel","bytemuck/derive"]
 
 [dev-dependencies]
 rand = { version = "0.10.4", default-features = false }
@@ -53,6 +53,10 @@ wasm-bindgen-rayon = { version = "1.3.0", features = ["no-bundler"] }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # For `Commit::wait`, which blocks: the browser's main thread can't.
 pollster = { version = "1.0.3", default-features = false }
+[patch.crates-io]
+# rust-lang/cc-rs: runs Emscripten's `emcc.exe` on Windows, where Emscripten 7
+# has no `emcc.bat`, for the C++ reference and the other C dependencies.
+cc = { git = "https://github.com/RReverser/cc-rs", branch = "emscripten-exe" }
 
 [profile.bench]
 debug = "line-tables-only"

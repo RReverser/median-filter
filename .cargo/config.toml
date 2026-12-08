@@ -25,30 +25,14 @@ build-std = ["panic_abort", "std"]
 # Emscripten runs `wasm-bindgen` on the output to bind the JS imports, and
 # runs `main` on a thread of its own so that it can start more on demand.
 #
-# Emscripten's `emrun` opens each binary in Chrome, without a window, through
-# `dev/emrun.html`: cargo runs the tests and benchmarks of
-# `median-filter-dev` in `dev/`. It prints what the page sends back, exits
-# with the page's exit code, and then closes Chrome. It serves the whole
-# filesystem, since cargo passes the binary's JavaScript file by its absolute
-# path, so only to this machine: emrun listens on every interface otherwise.
-# It also sends the headers that threads need. Chrome runs without its
-# sandbox, which can't start as root, as on cloud machines and in
-# containers, and logs only fatal errors, as it otherwise prints dozens
-# among the output, and one more for each line. It keeps one profile in
-# `/tmp` rather than make a new one each run, which it can't delete when
-# emrun closes it, and the benchmarks save Criterion's results in that
-# profile's origin private file system for the next run to compare with.
+# `dev/emrun.mjs` opens each binary in Chrome, through Emscripten's `emrun`:
+# cargo runs the tests and benchmarks of `median-filter-dev` in `dev/`.
 [target.wasm32-unknown-emscripten]
-runner = [
-    "emrun",
-    "--browser=chrome",
-    "--browser-args=--headless --no-sandbox --log-level=3 --user-data-dir=/tmp/median-filter-dev-chrome",
-    "--kill-exit",
-    "--hostname=localhost",
-    "--serve-root=/",
-    "emrun.html",
-    "--",
-]
+# On Windows rustc otherwise links with `emcc.bat`, which Emscripten 7
+# replaced with `emcc.exe`. By name, it finds that there, and the script
+# elsewhere.
+linker = "emcc"
+runner = ["node", "emrun.mjs"]
 # WasmFS, unlike Emscripten's older file system, can keep files in the origin
 # private file system, and the example image the tests and benchmarks open is
 # preloaded into it, from the path relative to the workspace root, where

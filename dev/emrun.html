@@ -3,7 +3,7 @@
 <title>median-filter-dev</title>
 <!--
   The page `emrun` opens for each test or benchmark binary; see
-  `.cargo/config.toml`. emrun puts the binary's JavaScript file, which cargo
+  `emrun.mjs`. emrun puts the binary's JavaScript file, which cargo
   passes it as an absolute path, and the binary's arguments in the query
   string, separated by `&`. The page loads the file and sends its output and
   exit code back to emrun, as Emscripten's `emrun_postjs.js` does, which can't
@@ -12,7 +12,10 @@
 <script>
   var Module;
   {
-    const [file, ...args] = location.search.slice(1).split('&');
+    const [path, ...args] = location.search.slice(1).split('&');
+    // On Windows the path has a drive and backslashes, and emrun serves that
+    // drive's root as `/`.
+    const file = path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
     // Synchronous, so that messages arrive in order and the exit code last.
     const send = (message) => {
       const xhr = new XMLHttpRequest();

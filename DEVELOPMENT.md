@@ -208,9 +208,9 @@ JavaScript bindings that Chrome loads does. That needs nightly Rust with `rust-s
 tools on `PATH`, the `wasm-bindgen` CLI as above, which Emscripten runs on
 the output, and Chrome. Emscripten's `emrun` opens each test binary in
 Chrome through `dev/emrun.html`, prints its output and exits with its exit
-code; see `.cargo/config.toml`. It serves the whole filesystem to this
+code; see `dev/emrun.mjs`. It serves the whole filesystem to this
 machine, on port 6931, while it runs, and Chrome keeps a profile in
-`/tmp/median-filter-dev-chrome`. emrun closes the Chrome it started by its
+`dev/target/chrome`. emrun closes the Chrome it started by its
 process ID. If that process has already exited, as when Chrome hands the
 page to another one running with the same profile, emrun looks with
 [psutil](https://pypi.org/project/psutil/) for the processes of the
@@ -304,7 +304,7 @@ pnpm bench:native --revs main,HEAD --threads 4,20 --kinds rgba8/strips,gray16/st
 
 The benchmarks run in headless Chrome as well, with the C++ reference built
 by Emscripten, as for the tests. Criterion saves its results in the
-browser's origin private file system, in Chrome's profile in `/tmp`, and
+browser's origin private file system, in Chrome's profile in `dev/target`, and
 compares each run with the one before, until that profile is deleted.
 emrun passes the arguments in the page's address, so they can't contain
 `&`, `#` or `%`:

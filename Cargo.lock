@@ -331,9 +331,8 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+version = "1.13.0"
+source = "git+https://github.com/RReverser/cc-rs?branch=emscripten-exe#bc178ba026fbfac18a41b69b2e1a55908b060e6c"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -674,9 +673,8 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+version = "0.1.17"
+source = "git+https://github.com/RReverser/cc-rs?branch=emscripten-exe#bc178ba026fbfac18a41b69b2e1a55908b060e6c"
 
 [[package]]
 name = "flate2"
@@ -2254,7 +2252,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys",
