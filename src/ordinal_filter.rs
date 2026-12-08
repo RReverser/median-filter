@@ -327,19 +327,34 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     fn clipped_rank(&self, Vec2([left, top]): Vec2<usize>, clip: Clip) -> u16 {
         let (Vec2([first_x, first_y]), Vec2([last_x, last_y])) =
             (clip.first.0.to_usize(), clip.last.0.to_usize());
-        // Each row of the window from its top, at the tile's row
-        // `top + offset`, and its span from the window's left, at the tile's
-        // columns `left + start` to `left + end`: the part of each in the
-        // image.
-        let inside: usize = self
-            .kernel
-            .row_spans()
-            .filter(|span| (first_y..=last_y).contains(&(top + span.offset)))
-            .map(|span| {
-                let (start, end) = span.extent.into_inner();
-                (min(left + end, last_x) + 1).saturating_sub(max(left + start, first_x))
-            })
-            .sum();
+        let diameter = self.kernel.diameter();
+        // On each axis, the pixels in the lines of the window before the
+        // image's first and after its last. The window's pixel is in the
+        // image, so these don't overlap.
+        let cut = |start: usize, first: usize, last: usize| {
+            self.kernel.edge_cut(first.saturating_sub(start))
+                + self
+                    .kernel
+                    .edge_cut((start + diameter).saturating_sub(last))
+        };
+        let (cut_x, cut_y) = (cut(left, first_x, last_x), cut(top, first_y, last_y));
+        // A window cut on one axis only, as along an edge, loses only those.
+        // In a corner, the two cuts share pixels, so each row of the window
+        // from its top, at the tile's row `top + offset`, and its span from
+        // the window's left, at the tile's columns `left + start` to
+        // `left + end`, adds the part of it in the image.
+        let inside: usize = if cut_x == 0 || cut_y == 0 {
+            self.kernel.support - cut_x - cut_y
+        } else {
+            self.kernel
+                .row_spans()
+                .filter(|span| (first_y..=last_y).contains(&(top + span.offset)))
+                .map(|span| {
+                    let (start, end) = span.extent.into_inner();
+                    (min(left + end, last_x) + 1).saturating_sub(max(left + start, first_x))
+                })
+                .sum()
+        };
         let outside = self.kernel.support - inside;
         u16::try_from(outside + usize::from(Self::percentile_rank(self.percentile, inside)))
             .expect("a rank within the window's support, which fits 16 bits")
