@@ -407,6 +407,18 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> Finished<'_, P> {
         self.rows.is_empty()
     }
 
+    /// The rows' subpixels as at most two slices, split where the filter's
+    /// buffer wraps around.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn runs(&self) -> impl Iterator<Item = &[P::Subpixel]> {
+        let (filter, first) = (self.filter, self.filter.slot(self.rows.start));
+        let before_end = min(self.len(), filter.driver.buffer_rows() - first);
+        [(first, before_end), (0, self.len() - before_end)]
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(move |(first, count)| filter.driver.rows(first, count))
+    }
+
     /// Each row's subpixels, top to bottom.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[P::Subpixel]> {
         let filter = self.filter;
