@@ -552,8 +552,7 @@ impl Plan {
     ) -> Self {
         let kernel = CircularKernel::new(radius as usize);
         let tile = variant.out_tile;
-        let tile_columns = image_size[0].div_ceil(tile);
-        let tile_rows = image_size[1].div_ceil(tile);
+        let [tile_columns, tile_rows] = image_size.map(|side| side.div_ceil(tile));
         let in_tile = tile + 2 * radius;
 
         // Each window row's inset, top to bottom. The input tile's rows
