@@ -40,6 +40,34 @@ impl<T: Sub<Output = T>> Sub for Vec2<T> {
     }
 }
 
+/// Adds the same number to both axes.
+impl<T: Add<Output = T> + Copy> Add<T> for Vec2<T> {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, other: T) -> Self {
+        self + Self([other; 2])
+    }
+}
+
+/// Subtracts the same number from both axes.
+impl<T: Sub<Output = T> + Copy> Sub<T> for Vec2<T> {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, other: T) -> Self {
+        self - Self([other; 2])
+    }
+}
+
+impl Vec2<u8> {
+    /// Widens both numbers, as `to_bytes` narrows them.
+    #[inline]
+    pub fn to_usize(self) -> Vec2<usize> {
+        self.map(usize::from)
+    }
+}
+
 impl Vec2<usize> {
     /// Narrows both numbers to bytes, which input tile limits keep
     /// tile-local positions within.
@@ -89,20 +117,18 @@ impl<'a> CircularRegion<'a> {
     /// Returns the top left corner of the region's bounding square.
     #[inline]
     fn corner(self) -> Vec2<usize> {
-        self.center
-            .0
-            .map(|axis| usize::from(axis) - self.kernel.radius)
+        self.center.0.to_usize() - self.kernel.radius
     }
 
     /// Returns where in this window the pixel at `coord` is.
     #[inline]
     pub fn offset_of(self, coord: TileCoord) -> PixelOffset {
-        PixelOffset((coord.0.map(usize::from) - self.corner()).to_bytes())
+        PixelOffset((coord.0.to_usize() - self.corner()).to_bytes())
     }
 
     /// Returns the pixel at `offset` in this window.
     #[inline]
     pub fn coord_at(self, offset: PixelOffset) -> TileCoord {
-        TileCoord((self.corner() + offset.0.map(usize::from)).to_bytes())
+        TileCoord((self.corner() + offset.0.to_usize()).to_bytes())
     }
 }

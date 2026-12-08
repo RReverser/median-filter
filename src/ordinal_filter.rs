@@ -216,7 +216,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
             izip!(0.., cardinal_output, offsets).map(|(col, cardinal_output, &offset)| {
                 let region = self.kernel.region_at_output(Vec2([col, 0]));
                 let target = region.coord_at(offset);
-                let Vec2([target_x, target_y]) = target.0.map(usize::from);
+                let Vec2([target_x, target_y]) = target.0.to_usize();
 
                 let SolvedColumn {
                     ordinal: ordinal_output,
