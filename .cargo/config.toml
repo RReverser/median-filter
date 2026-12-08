@@ -21,23 +21,48 @@ rustflags = [
 build-std = ["panic_abort", "std"]
 
 # The tests and benchmarks of `median-filter-dev`, which links the C++
-# reference too, run under Node with `--target wasm32-unknown-emscripten`.
+# reference too, run in Chrome with `--target wasm32-unknown-emscripten`.
 # Emscripten runs `wasm-bindgen` on the output to bind the JS imports, and
 # runs `main` on a thread of its own so that it can start more on demand.
+#
+# Emscripten's `emrun` opens each binary in Chrome, without a window, through
+# `dev/emrun.html`: cargo runs the tests and benchmarks of
+# `median-filter-dev` in `dev/`. It prints what the page sends back, exits
+# with the page's exit code, and then closes Chrome. It serves the whole
+# filesystem, since cargo passes the binary's JavaScript file by its absolute
+# path, so only to this machine: emrun listens on every interface otherwise.
+# It also sends the headers that threads need. Chrome runs without its
+# sandbox, which can't start as root, as on cloud machines and in
+# containers, and logs only fatal errors, as it otherwise prints dozens
+# among the output, and one more for each line. It keeps one profile in
+# `/tmp` rather than make a new one each run, which it can't delete when
+# emrun closes it.
 [target.wasm32-unknown-emscripten]
-runner = "node"
+runner = [
+    "emrun",
+    "--browser=chrome",
+    "--browser-args=--headless --no-sandbox --log-level=3 --user-data-dir=/tmp/median-filter-dev-chrome",
+    "--kill-exit",
+    "--hostname=localhost",
+    "--serve-root=/",
+    "emrun.html",
+    "--",
+]
+# WasmFS, unlike Emscripten's older file system, can keep files in the origin
+# private file system, and the example image the tests and benchmarks open is
+# preloaded into it, from the path relative to the workspace root, where
+# cargo links, to where they look from the root, the page's working directory.
 rustflags = [
     "-C", "target-feature=+atomics,+bulk-memory,+simd128",
     "-C", "link-arg=-sWASM_BINDGEN",
     "-C", "link-arg=-Wno-experimental",
-    "-C", "link-arg=-sEXPORT_ES6",
-    "-C", "link-arg=-sMODULARIZE=instance",
     "-C", "link-arg=-pthread",
     "-C", "link-arg=-sPROXY_TO_PTHREAD",
     "-C", "link-arg=-sEXIT_RUNTIME",
     "-C", "link-arg=-sALLOW_MEMORY_GROWTH",
     "-C", "link-arg=-sMAXIMUM_MEMORY=4GB",
-    "-C", "link-arg=-sNODERAWFS",
+    "-C", "link-arg=-sWASMFS",
+    "-C", "link-arg=--preload-file=dev/examples/rincon.png@/examples/rincon.png",
     "-C", "link-arg=-sSTACK_SIZE=8MB",
 ]
 

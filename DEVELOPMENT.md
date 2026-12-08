@@ -172,11 +172,23 @@ pnpm build
 pnpm test
 ```
 
-The tests also run as WebAssembly under Node, against the C++ reference
-built with [Emscripten](https://emscripten.org), which translates its AVX2
-code to Wasm SIMD. That needs nightly Rust with `rust-src` and the
-`wasm32-unknown-emscripten` target, Emscripten 6.0.10 or newer, and the
-`wasm-bindgen` CLI as above, which Emscripten runs on the output:
+The tests also run as WebAssembly in headless Chrome, against the C++
+reference built with [Emscripten](https://emscripten.org), which translates
+its AVX2 code to Wasm SIMD. That needs nightly Rust with `rust-src` and the
+`wasm32-unknown-emscripten` target, Emscripten 6.0.10 or newer, with its
+tools on `PATH`, the `wasm-bindgen` CLI as above, which Emscripten runs on
+the output, and Chrome. Emscripten's `emrun` opens each test binary in
+Chrome through `dev/emrun.html`, prints its output and exits with its exit
+code; see `.cargo/config.toml`. It serves the whole filesystem to this
+machine, on port 6931, while it runs, and Chrome keeps a profile in
+`/tmp/median-filter-dev-chrome`. emrun closes the Chrome it started by its
+process ID. If that process has already exited, as when Chrome hands the
+page to another one running with the same profile, emrun looks with
+[psutil](https://pypi.org/project/psutil/) for the processes of the
+browser it ran that started since. That needs psutil installed into the
+Python that runs emrun, such as with `pip install psutil`, or Ubuntu's
+`python3-psutil`. Without psutil, or if it finds none, emrun ends every
+process named `chrome`, including any other Chrome:
 
 ```bash
 cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
@@ -219,8 +231,9 @@ runs anything slower than five seconds only once:
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features median-filter-dev/itk -- --quick itk
 ```
 
-The benchmarks run under Node as well, with the C++ reference built by
-Emscripten, as for the tests:
+The benchmarks run in headless Chrome as well, with the C++ reference built
+by Emscripten, as for the tests. emrun passes the arguments in the page's
+address, so they can't contain `&`, `#` or `%`:
 
 ```bash
 cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --bench median_bench -- "rust|cpp"

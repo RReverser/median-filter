@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>median-filter-dev</title>
+<!--
+  The page `emrun` opens for each test or benchmark binary; see
+  `.cargo/config.toml`. emrun puts the binary's JavaScript file, which cargo
+  passes it as an absolute path, and the binary's arguments in the query
+  string, separated by `&`. The page loads the file and sends its output and
+  exit code back to emrun, as Emscripten's `emrun_postjs.js` does, which can't
+  tell its own file from the arguments and never reports an abort.
+-->
+<script>
+  var Module;
+  {
+    const [file, ...args] = location.search.slice(1).split('&');
+    // Synchronous, so that messages arrive in order and the exit code last.
+    const send = (message) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', 'stdio.html', false);
+      xhr.send(message);
+    };
+    // emrun stops listening once it has the exit code, which a thread can
+    // still print after, or the thread `main` ran on report a second time.
+    let exited = false;
+    let seq = 0;
+    const print = (kind, text) => {
+      if (!exited) {
+        send(`^${kind}^${++seq}^${encodeURIComponent(text)}`);
+      }
+    };
+    const exit = (code) => {
+      if (!exited) {
+        exited = true;
+        // emrun shuts down without answering, which fails the request.
+        try {
+          send(`^exit^${code}`);
+        } catch {}
+      }
+    };
+    const fail = (message) => {
+      print('err', message);
+      exit(1);
+    };
+    Module = {
+      arguments: args.map(decodeURIComponent),
+      // The Wasm module, the preloaded files and the threads' script sit next
+      // to the binary's JavaScript file rather than this page.
+      locateFile: (path) => new URL(path, new URL(file, location.href)).href,
+      print: (text) => print('out', text),
+      printErr: (text) => print('err', text),
+      onExit: exit,
+      // With the status of a native process killed by SIGABRT, 128 + 6.
+      onAbort: (what) => {
+        print('err', `Aborted(${what})`);
+        exit(134);
+      },
+    };
+    addEventListener('error', (event) => fail(event.message));
+    addEventListener('unhandledrejection', (event) => fail(String(event.reason)));
+    const script = document.createElement('script');
+    script.src = file;
+    script.onerror = () => fail(`Failed to load ${file}`);
+    document.head.append(script);
+  }
+</script>
