@@ -59,7 +59,10 @@ fn start_scan(lid: u32) {
 // a barrier since `start_scan`.
 fn scan_order(lid: u32) -> u32 {
     var order = lane_order;
-    for (var subgroup = 0u; subgroup < subgroup_index; subgroup++) {
+    for (var subgroup = 0u; subgroup < MAX_SUBGROUPS; subgroup++) {
+        if subgroup >= subgroup_index {
+            break;
+        }
         order += partial_sums[MAX_SUBGROUPS + subgroup];
     }
     return order;
@@ -74,7 +77,10 @@ fn exclusive_scan(lid: u32, value: u32) -> u32 {
         partial_sums[subgroup_index] = total;
     }
     workgroupBarrier();
-    for (var subgroup = 0u; subgroup < subgroup_index; subgroup++) {
+    for (var subgroup = 0u; subgroup < MAX_SUBGROUPS; subgroup++) {
+        if subgroup >= subgroup_index {
+            break;
+        }
         below += partial_sums[subgroup];
     }
     return below;
@@ -97,13 +103,14 @@ fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 
     let down = (*pivot).count >= rank;
     var searching = busy;
     var mask = 0u;
-    loop {
+    // A block per searching thread per round, and a last round with none.
+    for (var round = 0u; round <= MAX_BLOCKS; round++) {
         var pending = subgroupBallot(searching).x;
         if pending == 0u {
             break;
         }
         let wanted = select((*pivot).block, (*pivot).block - 1u, down);
-        loop {
+        for (var lane = 0u; lane < WORD_BITS; lane++) {
             if pending == 0u {
                 break;
             }

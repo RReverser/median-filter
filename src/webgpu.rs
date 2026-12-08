@@ -297,6 +297,7 @@ impl Variant {
             .replace("{{SHIFT}}", &self.shift.to_string())
             .replace("{{SEED_COLUMNS}}", &Self::SEED_COLUMNS.to_string())
             .replace("{{SEED_ROWS}}", &self.seed_rows.to_string())
+            .replace("{{MAX_RADIUS}}", &MAX_RADIUS.to_string())
     }
 }
 

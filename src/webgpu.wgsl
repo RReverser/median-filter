@@ -22,6 +22,13 @@
 // with constants, so that arrays get fixed sizes and loops fixed counts, and
 // adds `webgpu_scan.wgsl` or, where the device has subgroups,
 // `webgpu_scan_subgroups.wgsl`, for the prefix sum and the sweeps' searches.
+//
+// Every loop is a `for` over an index from a start by one to a constant bound,
+// and breaks early where its real count is only known at run time. Chrome's
+// compiler, Tint, gives every other loop a 64-bit counter, so that no loop
+// runs forever: the counter costs registers and a test per iteration, and
+// NVIDIA's D3D12 compiler has stored past a nested loop's range with one.
+// The bounds come from the largest input tile, `MAX_IN_TILE`.
 
 // Threads per workgroup: the most WebGPU promises.
 const WORKGROUP: u32 = {{WORKGROUP}}u;
@@ -58,6 +65,22 @@ const NUM_SEEDS: u32 = SEEDS.x * SEEDS.y;
 const SEED_THREADS: u32 = WORKGROUP / NUM_SEEDS;
 const SPACING: vec2<u32> = OUT_TILE / SEEDS;
 const SEED_OFFSET: vec2<u32> = SPACING / 2u;
+
+// The loops' bounds. The radius isn't a constant, so they're the largest
+// radius's: a window's rows, an input tile's pixels and its omnigram's blocks.
+const MAX_RADIUS: u32 = {{MAX_RADIUS}}u;
+const MAX_DIAMETER: u32 = 2u * MAX_RADIUS + 1u;
+const MAX_IN_TILE: u32 = OUT_TILE + 2u * MAX_RADIUS;
+const MAX_PIXELS: u32 = MAX_IN_TILE * MAX_IN_TILE;
+const MAX_BLOCKS: u32 = (MAX_PIXELS + BLOCK - 1u) / BLOCK;
+// Rounds of the workgroup over an input tile's pixels.
+const PIXEL_ROUNDS: u32 = (MAX_PIXELS + WORKGROUP - 1u) / WORKGROUP;
+// Bins of the table per thread, as rounds of the workgroup or as a run.
+const BINS_PER_THREAD: u32 = (NUM_BINS + WORKGROUP - 1u) / WORKGROUP;
+// Halvings of a word down to a bit.
+const WORD_HALVINGS: u32 = countTrailingZeros(WORD_BITS);
+// Steps a sweep takes, along either axis, from a seed towards the next.
+const MOST_STEPS: vec2<u32> = max(SEED_OFFSET, SPACING - 1u - SEED_OFFSET);
 
 struct Dims {
     // The image's width and height, in pixels.
@@ -185,7 +208,8 @@ fn in_circle(coord: u32, center: vec2<i32>) -> bool {
 fn nth_set_bit(mask: u32, n: u32) -> u32 {
     var position = 0u;
     var k = n;
-    for (var width = WORD_BITS / 2u; width > 0u; width >>= 1u) {
+    for (var halving = 1u; halving <= WORD_HALVINGS; halving++) {
+        let width = WORD_BITS >> halving;
         let lower = countOneBits(extractBits(mask, position, width));
         let above = k > lower;
         position += select(0u, width, above);
@@ -222,9 +246,10 @@ fn mask_ones(mask: BlockMask) -> u32 {
 fn mask_nth_set_bit(mask: BlockMask, n: u32) -> u32 {
     var k = n;
     var word = 0u;
-    for (; word < MASK_WORDS - 1u; word++) {
-        let ones = countOneBits(mask[word]);
-        if k <= ones {
+    for (var w = 0u; w < MASK_WORDS; w++) {
+        let ones = countOneBits(mask[w]);
+        if k <= ones || w == MASK_WORDS - 1u {
+            word = w;
             break;
         }
         k -= ones;
@@ -241,7 +266,7 @@ fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
     let rank = dims.rank;
     var mask: BlockMask;
     if (*pivot).count >= rank {
-        loop {
+        for (var i = 0u; i < MAX_BLOCKS; i++) {
             (*pivot).block -= 1u;
             mask = block_mask((*pivot).block, center);
             (*pivot).count -= mask_ones(mask);
@@ -250,7 +275,7 @@ fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
             }
         }
     } else {
-        loop {
+        for (var i = 0u; i < MAX_BLOCKS; i++) {
             mask = block_mask((*pivot).block, center);
             let ones = mask_ones(mask);
             if (*pivot).count + ones >= rank {
@@ -286,7 +311,11 @@ fn covered(pixel: vec2<u32>) -> bool {
 fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>) {
     let radius = i32(tile.radius);
     let across = abs(step.yx);
-    for (var k = 0; k <= 2 * radius; k++) {
+    for (var row = 0u; row < MAX_DIAMETER; row++) {
+        let k = i32(row);
+        if k > 2 * radius {
+            break;
+        }
         let half_chord = radius - i32(insets[k]);
         let line = origin + across * (k - radius);
         let leading = vec2<u32>(line + step * (half_chord + 1));
@@ -308,10 +337,13 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
 fn sweep(out: vec2<u32>, start: Pivot, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool, busy: bool) {
     let step = vec2<i32>(axis) * select(-1, 1, forwards);
     let steps = dot(select(SEED_OFFSET, SPACING - 1u - SEED_OFFSET, forwards), axis);
-    let most_steps = dot(max(SEED_OFFSET, SPACING - 1u - SEED_OFFSET), axis);
+    let most_steps = dot(MOST_STEPS, axis);
     var pivot = start;
     var center = vec2<i32>(out + tile.radius);
-    for (var i = 0u; i < most_steps; i++) {
+    for (var i = 0u; i < max(MOST_STEPS.x, MOST_STEPS.y); i++) {
+        if i >= most_steps {
+            break;
+        }
         let moving = busy && i < steps;
         if moving {
             update_count(center, step, &pivot);
@@ -372,7 +404,11 @@ fn main(
         thread_lowest = NUM_BINS - 1u;
         thread_highest = 0u;
     }
-    for (var i = lid; i < pixels; i += WORKGROUP) {
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        let i = round * WORKGROUP + lid;
+        if i >= pixels {
+            break;
+        }
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
         if covered(pixel) {
             let value = read_input(pixel);
@@ -397,11 +433,19 @@ fn main(
     let run_start = min(first_bin + scan_order(lid) * per_thread, end_bin);
     let run_end = min(run_start + per_thread, end_bin);
     var run_sum = 0u;
-    for (var bin = run_start; bin < run_end; bin++) {
+    for (var j = 0u; j < BINS_PER_THREAD; j++) {
+        let bin = run_start + j;
+        if bin >= run_end {
+            break;
+        }
         run_sum += atomicLoad(&counts[bin]);
     }
     var position = exclusive_scan(lid, run_sum);
-    for (var bin = run_start; bin < run_end; bin++) {
+    for (var j = 0u; j < BINS_PER_THREAD; j++) {
+        let bin = run_start + j;
+        if bin >= run_end {
+            break;
+        }
         let n = atomicLoad(&counts[bin]);
         atomicStore(&counts[bin], position);
         position += n;
@@ -415,7 +459,11 @@ fn main(
     // CUDA code clamps blocks to the 256 around those that can hold results,
     // to fit bytes, but a word per pixel holds any. Pixels outside every
     // window are left as they are, since nothing reads them.
-    for (var i = lid; i < pixels; i += WORKGROUP) {
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        let i = round * WORKGROUP + lid;
+        if i >= pixels {
+            break;
+        }
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
         if covered(pixel) {
             let value = read_input(pixel);
@@ -427,8 +475,12 @@ fn main(
         }
     }
     // As in the crate, the last block is padded with the tile's corner, which
-    // no window covers.
-    for (var at = dims.elements + lid; at < num_blocks * BLOCK; at += WORKGROUP) {
+    // no window covers: fewer than a block's pixels.
+    for (var round = 0u; round < (BLOCK + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let at = dims.elements + round * WORKGROUP + lid;
+        if at >= num_blocks * BLOCK {
+            break;
+        }
         omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
     }
     storageBarrier();
@@ -436,7 +488,11 @@ fn main(
     // Clears a buffer's table for the next tile; workgroup memory starts each
     // workgroup as zeros.
     if !TABLE_ON_CHIP {
-        for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
+        for (var round = 0u; round < BINS_PER_THREAD; round++) {
+            let bin = first_bin + round * WORKGROUP + lid;
+            if bin >= end_bin {
+                break;
+            }
             atomicStore(&counts[bin], 0u);
         }
     }
@@ -446,14 +502,22 @@ fn main(
     // the window. The histograms are all zeros on the way in, as the table
     // is.
     let diameter = 2u * radius + 1u;
-    for (var item = lid; item < NUM_SEEDS * diameter; item += WORKGROUP) {
+    for (var round = 0u; round < (NUM_SEEDS * MAX_DIAMETER + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let item = round * WORKGROUP + lid;
+        if item >= NUM_SEEDS * diameter {
+            break;
+        }
         let seed = item % NUM_SEEDS;
         let k = item / NUM_SEEDS;
         // Window row `k`, inset as the window's, from the window's bounding
         // square at the seed, which starts at the seed's output pixel.
         let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
         let inset = insets[k];
-        for (var x = row.x + inset; x < row.x + diameter - inset; x++) {
+        for (var j = 0u; j < MAX_DIAMETER; j++) {
+            let x = row.x + inset + j;
+            if x >= row.x + diameter - inset {
+                break;
+            }
             let block = ordinal[ordinal_index(vec2<u32>(x, row.y))];
             atomicAdd(&histograms[tile.first_block + block][seed], 1u);
         }
@@ -469,19 +533,27 @@ fn main(
     let per_part = (num_blocks + SEED_THREADS - 1u) / SEED_THREADS;
     let part_start = min(part * per_part, num_blocks);
     let part_end = min(part_start + per_part, num_blocks);
+    const MAX_PER_PART: u32 = (MAX_BLOCKS + SEED_THREADS - 1u) / SEED_THREADS;
     var part_sum = 0u;
-    for (var block = part_start; block < part_end; block++) {
+    for (var j = 0u; j < MAX_PER_PART; j++) {
+        let block = part_start + j;
+        if block >= part_end {
+            break;
+        }
         part_sum += atomicLoad(&histograms[tile.first_block + block][seed_index]);
     }
     partial_sums[lid] = part_sum;
     workgroupBarrier();
     var below = 0u;
-    for (var other = lid - part; other < lid; other++) {
-        below += partial_sums[other];
+    for (var j = 0u; j < SEED_THREADS; j++) {
+        if j >= part {
+            break;
+        }
+        below += partial_sums[lid - part + j];
     }
     if below < rank && rank <= below + part_sum {
         var pivot = Pivot(part_start, below);
-        loop {
+        for (var j = 0u; j < MAX_PER_PART; j++) {
             let n = atomicLoad(&histograms[tile.first_block + pivot.block][seed_index]);
             if pivot.count + n >= rank {
                 break;
@@ -497,7 +569,11 @@ fn main(
     }
     // Clears the thread's part of the histogram for the next tile, now that
     // the thread is done with it.
-    for (var block = part_start; block < part_end; block++) {
+    for (var j = 0u; j < MAX_PER_PART; j++) {
+        let block = part_start + j;
+        if block >= part_end {
+            break;
+        }
         atomicStore(&histograms[tile.first_block + block][seed_index], 0u);
     }
     workgroupBarrier();

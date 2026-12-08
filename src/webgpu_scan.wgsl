@@ -31,7 +31,10 @@ fn scan_order(lid: u32) -> u32 {
 fn exclusive_scan(lid: u32, value: u32) -> u32 {
     partial_sums[lid] = value;
     workgroupBarrier();
-    for (var step = 1u; step < WORKGROUP; step <<= 1u) {
+    // Doublings of the step up to the workgroup's size.
+    const DOUBLINGS: u32 = 32u - countLeadingZeros(WORKGROUP - 1u);
+    for (var doubling = 0u; doubling < DOUBLINGS; doubling++) {
+        let step = 1u << doubling;
         var addend = 0u;
         if lid >= step {
             addend = partial_sums[lid - step];
