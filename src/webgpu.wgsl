@@ -19,8 +19,7 @@
 // One workgroup filters one channel of one output tile, from the input tile
 // around it, a radius wider on each side. `src/webgpu.rs` describes how this
 // differs from the CUDA code. The host replaces the `{{...}}` placeholders
-// with constants, so that workgroup arrays get fixed sizes and loops fixed
-// counts.
+// with constants, so that arrays get fixed sizes and loops fixed counts.
 
 // Threads per workgroup: the most WebGPU promises.
 const WORKGROUP: u32 = {{WORKGROUP}}u;
@@ -65,9 +64,8 @@ struct Dims {
     in_tile: u32,
     // Pixels of an input tile that some window covers: the omnigram's length.
     elements: u32,
-    // `elements` rounded up to whole blocks, a tile's stride in `values` and
-    // `omnigram`.
-    stride: u32,
+    // Omnigram blocks per tile, the last padded.
+    num_blocks: u32,
     // Output tiles in a row of the image.
     tile_columns: u32,
     // The first tile of this dispatch: workgroup (i, c) filters channel c of
@@ -78,10 +76,6 @@ struct Dims {
     threshold: i32,
     // One-based rank of the result within a window.
     rank: u32,
-    // Omnigram blocks, rounded up.
-    num_blocks: u32,
-    // A tile's stride in `scratch`.
-    scratch_stride: u32,
 }
 
 @group(0) @binding(0) var<uniform> dims: Dims;
@@ -91,14 +85,18 @@ struct Dims {
 @group(0) @binding(2) var<storage, read> input: array<u32>;
 // The filtered samples, one per word, where the image's are.
 @group(0) @binding(3) var<storage, read_write> output: array<u32>;
-// Per tile: the counting sort's table, then the seed pixels' histograms.
-@group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
-// Per tile: the sorted values, the reverse map from ordinals to values.
-@group(0) @binding(5) var<storage, read_write> values: array<u32>;
-// Per tile: the sorted pixels' coordinates.
-@group(0) @binding(6) var<storage, read_write> omnigram: array<u32>;
-// Per tile: the ordinal block of each input tile pixel.
-@group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
+// Per slot: the counting sort's table.
+@group(0) @binding(4) var<storage, read_write> table: array<array<atomic<u32>, NUM_BINS>>;
+// Per omnigram block of each slot: the seed pixels' windows' pixels in it.
+@group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS>>;
+// Per omnigram block of each slot: the sorted values, the reverse map from
+// ordinals to values.
+@group(0) @binding(6) var<storage, read_write> values: array<array<u32, BLOCK>>;
+// Per omnigram block of each slot: the sorted pixels' coordinates.
+@group(0) @binding(7) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
+// Per slot: the ordinal block of each input tile pixel, in rows of the
+// radius's input tile.
+@group(0) @binding(8) var<storage, read_write> ordinal: array<u32>;
 
 // A window's pivot, as the crate's `Pivot`: the omnigram block its search
 // starts from, and how many of its pixels are in the blocks below.
@@ -114,11 +112,11 @@ struct Tile {
     in_origin: vec2<i32>,
     channel: u32,
     radius: u32,
-    // Where the tile's part of `scratch`, of `values` and `omnigram`, and of
-    // `ordinal` start.
-    scratch_base: u32,
-    base: u32,
-    ordinal_base: u32,
+    // Its slot in `table`, and where its blocks of `histograms`, `values` and
+    // `omnigram` and its pixels of `ordinal` start.
+    slot: u32,
+    first_block: u32,
+    first_pixel: u32,
 }
 
 var<private> tile: Tile;
@@ -139,6 +137,20 @@ fn read_input(pixel: vec2<u32>) -> u32 {
     }
     let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + tile.channel;
     return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * SAMPLE_BITS, SAMPLE_BITS);
+}
+
+fn write_output(out: vec2<u32>, value: u32) {
+    let at = tile.origin + out;
+    if all(at < dims.image_size) {
+        output[(at.y * dims.image_size.x + at.x) * dims.channels + tile.channel] = value;
+    }
+}
+
+// Where input tile pixel `pixel` is in `ordinal`. Rows of the input tile have
+// the radius's length, which the shader isn't specialized for, so they aren't
+// arrays of their own.
+fn ordinal_index(pixel: vec2<u32>) -> u32 {
+    return tile.first_pixel + pixel.y * dims.in_tile + pixel.x;
 }
 
 fn pack_coord(pixel: vec2<u32>) -> u32 {
@@ -171,14 +183,18 @@ fn nth_set_bit(mask: u32, n: u32) -> u32 {
     return position;
 }
 
-// Which pixels of omnigram block `block` are in window `center`.
+// Which pixels of the tile's omnigram block `block` are in window `center`.
 fn block_mask(block: u32, center: vec2<i32>) -> BlockMask {
+    let coords = &omnigram[tile.first_block + block];
     var mask: BlockMask;
-    let start = tile.base + (block << SHIFT);
+    // A word at a time: a mask built a bit at a time, by a single loop over
+    // the block, runs three times slower on lavapipe.
     for (var w = 0u; w < MASK_WORDS; w++) {
+        var word = 0u;
         for (var b = 0u; b < WORD_BITS; b++) {
-            mask[w] |= u32(in_circle(omnigram[start + w * WORD_BITS + b], center)) << b;
+            word |= u32(in_circle((*coords)[w * WORD_BITS + b], center)) << b;
         }
+        mask[w] = word;
     }
     return mask;
 }
@@ -233,14 +249,7 @@ fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
             (*pivot).block += 1u;
         }
     }
-    return values[tile.base + ((*pivot).block << SHIFT) + mask_nth_set_bit(mask, rank - (*pivot).count)];
-}
-
-fn write_output(out: vec2<u32>, value: u32) {
-    let at = tile.origin + out;
-    if all(at < dims.image_size) {
-        output[(at.y * dims.image_size.x + at.x) * dims.channels + tile.channel] = value;
-    }
+    return values[tile.first_block + (*pivot).block][mask_nth_set_bit(mask, rank - (*pivot).count)];
 }
 
 // Where seed number `seed` is on the seed grid.
@@ -266,16 +275,13 @@ fn covered(pixel: vec2<u32>) -> bool {
 fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>) {
     let radius = i32(tile.radius);
     let across = abs(step.yx);
-    let in_tile = i32(dims.in_tile);
     for (var k = 0; k <= 2 * radius; k++) {
         let half_chord = radius - insets[k];
         let line = origin + across * (k - radius);
-        let leading = line + step * (half_chord + 1);
-        let trailing = line - step * half_chord;
-        let lead = ordinal[tile.ordinal_base + u32(leading.y * in_tile + leading.x)];
-        let trail = ordinal[tile.ordinal_base + u32(trailing.y * in_tile + trailing.x)];
-        (*pivot).count += u32(lead < (*pivot).block);
-        (*pivot).count -= u32(trail < (*pivot).block);
+        let leading = vec2<u32>(line + step * (half_chord + 1));
+        let trailing = vec2<u32>(line - step * half_chord);
+        (*pivot).count += u32(ordinal[ordinal_index(leading)] < (*pivot).block);
+        (*pivot).count -= u32(ordinal[ordinal_index(trailing)] < (*pivot).block);
     }
 }
 
@@ -311,18 +317,17 @@ fn main(
     let in_tile = dims.in_tile;
     let pixels = in_tile * in_tile;
     let radius = (in_tile - OUT_TILE) / 2u;
+    let num_blocks = dims.num_blocks;
     let origin = vec2<u32>(index % dims.tile_columns, index / dims.tile_columns) * OUT_TILE;
     tile = Tile(
         origin,
         vec2<i32>(origin) - i32(radius),
         workgroup.y,
         radius,
-        slot * dims.scratch_stride,
-        slot * dims.stride,
+        slot,
+        slot * num_blocks,
         slot * pixels,
     );
-    let scratch_base = tile.scratch_base;
-    let base = tile.base;
     let rank = dims.rank;
 
     // Sorts the tile's pixels by value, with their coordinates, which the CUDA
@@ -332,6 +337,7 @@ fn main(
     // the crate's `sort_in_one`, where the table is larger than a pass over it
     // costs, only its entries from the tile's lowest value to its highest are
     // used.
+    let counts = &table[slot];
     if lid == 0u {
         atomicStore(&lowest, NUM_BINS - 1u);
         atomicStore(&highest, 0u);
@@ -354,28 +360,28 @@ fn main(
     atomicMin(&lowest, thread_lowest);
     atomicMax(&highest, thread_highest);
     workgroupBarrier();
-    let first_bin = scratch_base + atomicLoad(&lowest);
-    let bins = atomicLoad(&highest) + 1u - atomicLoad(&lowest);
-    for (var i = lid; i < bins; i += WORKGROUP) {
-        atomicStore(&scratch[first_bin + i], 0u);
+    let first_bin = atomicLoad(&lowest);
+    let end_bin = atomicLoad(&highest) + 1u;
+    for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
+        atomicStore(&counts[bin], 0u);
     }
     storageBarrier();
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
         if covered(pixel) {
-            atomicAdd(&scratch[scratch_base + read_input(pixel)], 1u);
+            atomicAdd(&counts[read_input(pixel)], 1u);
         }
     }
     storageBarrier();
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
-    let per_thread = (bins + WORKGROUP - 1u) / WORKGROUP;
-    let run_start = first_bin + min(lid * per_thread, bins);
-    let run_len = min(per_thread, first_bin + bins - run_start);
+    let per_thread = (end_bin - first_bin + WORKGROUP - 1u) / WORKGROUP;
+    let run_start = min(first_bin + lid * per_thread, end_bin);
+    let run_end = min(run_start + per_thread, end_bin);
     var run_sum = 0u;
-    for (var i = 0u; i < run_len; i++) {
-        run_sum += atomicLoad(&scratch[run_start + i]);
+    for (var bin = run_start; bin < run_end; bin++) {
+        run_sum += atomicLoad(&counts[bin]);
     }
     partial_sums[lid] = run_sum;
     workgroupBarrier();
@@ -389,9 +395,9 @@ fn main(
         workgroupBarrier();
     }
     var position = partial_sums[lid] - run_sum;
-    for (var i = 0u; i < run_len; i++) {
-        let n = atomicLoad(&scratch[run_start + i]);
-        atomicStore(&scratch[run_start + i], position);
+    for (var bin = run_start; bin < run_end; bin++) {
+        let n = atomicLoad(&counts[bin]);
+        atomicStore(&counts[bin], position);
         position += n;
     }
     storageBarrier();
@@ -400,15 +406,16 @@ fn main(
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
         if covered(pixel) {
             let value = read_input(pixel);
-            let at = base + atomicAdd(&scratch[scratch_base + value], 1u);
-            omnigram[at] = pack_coord(pixel);
-            values[at] = value;
+            let at = atomicAdd(&counts[value], 1u);
+            let block = tile.first_block + (at >> SHIFT);
+            omnigram[block][at % BLOCK] = pack_coord(pixel);
+            values[block][at % BLOCK] = value;
         }
     }
     // As in the crate, the last block is padded with the tile's corner, which
     // no window covers.
-    for (var i = dims.elements + lid; i < dims.stride; i += WORKGROUP) {
-        omnigram[base + i] = pack_coord(vec2<u32>(0u));
+    for (var at = dims.elements + lid; at < num_blocks * BLOCK; at += WORKGROUP) {
+        omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
     }
     storageBarrier();
 
@@ -416,15 +423,16 @@ fn main(
     // in the crate: the CUDA code clamps blocks to the 256 around those that
     // can hold results, to fit bytes, but a word per pixel holds any. Pixels
     // outside every window are left as they are, since nothing reads them.
-    for (var i = lid; i < dims.elements; i += WORKGROUP) {
-        let pixel = unpack_coord(omnigram[base + i]);
-        ordinal[tile.ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
+    for (var at = lid; at < dims.elements; at += WORKGROUP) {
+        let block = at >> SHIFT;
+        ordinal[ordinal_index(unpack_coord(omnigram[tile.first_block + block][at % BLOCK]))] = block;
     }
-    // Each seed pixel's histogram over the omnigram's blocks goes in the
-    // sort's table, which is no longer needed.
-    let num_blocks = dims.num_blocks;
-    for (var i = lid; i < NUM_SEEDS * num_blocks; i += WORKGROUP) {
-        atomicStore(&scratch[scratch_base + i], 0u);
+    // Each seed's histogram over the omnigram's blocks, its window's pixels in
+    // each.
+    for (var block = lid; block < num_blocks; block += WORKGROUP) {
+        for (var seed = 0u; seed < NUM_SEEDS; seed++) {
+            atomicStore(&histograms[tile.first_block + block][seed], 0u);
+        }
     }
     storageBarrier();
 
@@ -440,19 +448,18 @@ fn main(
         // square at the seed, which starts at the seed's output pixel.
         let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
         let inset = u32(insets[k]);
-        let histogram = scratch_base + seed * num_blocks;
         for (var x = row.x + inset; x < row.x + diameter - inset; x++) {
-            atomicAdd(&scratch[histogram + ordinal[tile.ordinal_base + row.y * in_tile + x]], 1u);
+            let block = ordinal[ordinal_index(vec2<u32>(x, row.y))];
+            atomicAdd(&histograms[tile.first_block + block][seed], 1u);
         }
     }
     storageBarrier();
 
     // Finds the block with each seed's result, then the result in it.
     if lid < NUM_SEEDS {
-        let histogram = scratch_base + lid * num_blocks;
         var pivot = Pivot(0u, 0u);
         loop {
-            let n = atomicLoad(&scratch[histogram + pivot.block]);
+            let n = atomicLoad(&histograms[tile.first_block + pivot.block][lid]);
             if pivot.count + n >= rank || pivot.block + 1u >= num_blocks {
                 break;
             }
@@ -462,8 +469,7 @@ fn main(
         let seed = seed_at(lid);
         let out = seed_output(seed);
         let mask = block_mask(pivot.block, vec2<i32>(out + radius));
-        let found = (pivot.block << SHIFT) + mask_nth_set_bit(mask, rank - pivot.count);
-        write_output(out, values[base + found]);
+        write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
         seed_rows[seed.y][out.x] = pivot;
     }
     // For the seeds' pivots.

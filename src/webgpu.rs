@@ -186,14 +186,11 @@ struct Dims {
     channels: u32,
     in_tile: u32,
     elements: u32,
-    stride: u32,
+    num_blocks: u32,
     tile_columns: u32,
     tile_base: u32,
     threshold: i32,
     rank: u32,
-    num_blocks: u32,
-    scratch_stride: u32,
-    _pad: [u32; 4],
 }
 
 /// A percentile filter on a GPU device.
@@ -271,6 +268,7 @@ impl GpuFilter {
                 storage(5, false),
                 storage(6, false),
                 storage(7, false),
+                storage(8, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -459,8 +457,11 @@ impl GpuFilter {
                     contents: bytemuck::bytes_of(&dims),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-                let [a, b, c, d] = &scratch;
-                let group = self.bind_group(&[&uniform, &insets, &input, &output, a, b, c, d]);
+                let buffers: Vec<_> = [&uniform, &insets, &input, &output]
+                    .into_iter()
+                    .chain(&scratch)
+                    .collect();
+                let group = self.bind_group(&buffers);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
             }
@@ -568,7 +569,6 @@ impl Plan {
         let rank = u32::from(rank);
         let block = 1 << variant.shift;
         let num_blocks = elements.div_ceil(block);
-        let seeds = variant.seeds();
         Self {
             variant,
             num_tiles: tile_columns * tile_rows,
@@ -577,26 +577,26 @@ impl Plan {
                 channels,
                 in_tile,
                 elements,
-                stride: num_blocks * block,
+                num_blocks,
                 tile_columns,
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
                 rank,
-                num_blocks,
-                scratch_stride: (1u32 << variant.sample_bits).max(seeds * num_blocks),
-                _pad: [0; 4],
             },
             insets,
         }
     }
 
-    /// Words per tile of `scratch`, `values`, `omnigram` and `ordinal`.
-    fn scratch_words_per_tile(&self) -> [u64; 4] {
-        let stride = u64::from(self.dims.stride);
+    /// Words per tile of `table`, `histograms`, `values`, `omnigram` and
+    /// `ordinal`.
+    fn scratch_words_per_tile(&self) -> [u64; 5] {
+        let blocks = u64::from(self.dims.num_blocks);
+        let block = 1 << self.variant.shift;
         [
-            u64::from(self.dims.scratch_stride),
-            stride,
-            stride,
+            1 << self.variant.sample_bits,
+            blocks * u64::from(self.variant.seeds()),
+            blocks * block,
+            blocks * block,
             u64::from(self.dims.in_tile).pow(2),
         ]
     }
