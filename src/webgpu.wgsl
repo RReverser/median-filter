@@ -124,9 +124,10 @@ var<private> tile: Tile;
 // Each seed row's pivots.
 var<workgroup> seed_rows: array<array<Pivot, OUT_TILE>, SEEDS.y>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
-// The tile's lowest and highest values.
-var<workgroup> lowest: atomic<u32>;
+// The tile's highest value, and how far below the highest possible its lowest
+// is, so that both start at zero, as workgroup memory does.
 var<workgroup> highest: atomic<u32>;
+var<workgroup> lowest_below_top: atomic<u32>;
 
 // The tile's sample at input tile pixel `pixel`, or zero beyond the image's
 // edges, which the image isn't padded with.
@@ -288,12 +289,12 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
 // `HorizontalSweep` and `VerticalSweep`: moves the window of output pixel
 // `out`, in seed row `seed_row`, along `axis`, forwards or backwards, through
 // its share of the gap to the next seed or seed row, filtering each pixel it
-// reaches. It starts from the pivot the seed row has for `out`, and with
-// `record`, keeps each pixel's pivot there in turn.
-fn sweep(out: vec2<u32>, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool) {
+// reaches. It starts from `out`'s pivot, `start`, and with `record`, keeps
+// each pixel's pivot in the seed row in turn.
+fn sweep(out: vec2<u32>, start: Pivot, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool) {
     let step = vec2<i32>(axis) * select(-1, 1, forwards);
     let steps = dot(select(SEED_OFFSET, SPACING - 1u - SEED_OFFSET, forwards), axis);
-    var pivot = seed_rows[seed_row][out.x];
+    var pivot = start;
     var center = vec2<i32>(out + tile.radius);
     for (var i = 0u; i < steps; i++) {
         update_count(center, step, &pivot);
@@ -337,42 +338,34 @@ fn main(
     // the crate's `sort_in_one`, where the table is larger than a pass over it
     // costs, only its entries from the tile's lowest value to its highest are
     // used.
+    //
+    // The table is all zeros on the way in, as buffers start and as the
+    // seeds' counts below leave it for the next tile, so it needs no pass to
+    // clear it first, and the range is found while counting.
     let counts = &table[slot];
-    if lid == 0u {
-        atomicStore(&lowest, NUM_BINS - 1u);
-        atomicStore(&highest, 0u);
-    }
-    workgroupBarrier();
     var thread_lowest = 0u;
     var thread_highest = NUM_BINS - 1u;
     if TRACK_RANGE {
         thread_lowest = NUM_BINS - 1u;
         thread_highest = 0u;
-        for (var i = lid; i < pixels; i += WORKGROUP) {
-            let pixel = vec2<u32>(i % in_tile, i / in_tile);
-            if covered(pixel) {
-                let value = read_input(pixel);
+    }
+    for (var i = lid; i < pixels; i += WORKGROUP) {
+        let pixel = vec2<u32>(i % in_tile, i / in_tile);
+        if covered(pixel) {
+            let value = read_input(pixel);
+            atomicAdd(&counts[value], 1u);
+            if TRACK_RANGE {
                 thread_lowest = min(thread_lowest, value);
                 thread_highest = max(thread_highest, value);
             }
         }
     }
-    atomicMin(&lowest, thread_lowest);
     atomicMax(&highest, thread_highest);
+    atomicMax(&lowest_below_top, NUM_BINS - 1u - thread_lowest);
     workgroupBarrier();
-    let first_bin = atomicLoad(&lowest);
+    storageBarrier();
+    let first_bin = NUM_BINS - 1u - atomicLoad(&lowest_below_top);
     let end_bin = atomicLoad(&highest) + 1u;
-    for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
-        atomicStore(&counts[bin], 0u);
-    }
-    storageBarrier();
-    for (var i = lid; i < pixels; i += WORKGROUP) {
-        let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel) {
-            atomicAdd(&counts[read_input(pixel)], 1u);
-        }
-    }
-    storageBarrier();
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
@@ -402,14 +395,20 @@ fn main(
     }
     storageBarrier();
 
+    // Places each pixel, and writes its block to the ordinal image as it goes:
+    // each pixel's block in the omnigram, unquantized, as in the crate. The
+    // CUDA code clamps blocks to the 256 around those that can hold results,
+    // to fit bytes, but a word per pixel holds any. Pixels outside every
+    // window are left as they are, since nothing reads them.
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
         if covered(pixel) {
             let value = read_input(pixel);
             let at = atomicAdd(&counts[value], 1u);
-            let block = tile.first_block + (at >> SHIFT);
-            omnigram[block][at % BLOCK] = pack_coord(pixel);
-            values[block][at % BLOCK] = value;
+            let block = at >> SHIFT;
+            omnigram[tile.first_block + block][at % BLOCK] = pack_coord(pixel);
+            values[tile.first_block + block][at % BLOCK] = value;
+            ordinal[ordinal_index(pixel)] = block;
         }
     }
     // As in the crate, the last block is padded with the tile's corner, which
@@ -419,27 +418,15 @@ fn main(
     }
     storageBarrier();
 
-    // The ordinal image: each pixel's block in the omnigram, unquantized, as
-    // in the crate: the CUDA code clamps blocks to the 256 around those that
-    // can hold results, to fit bytes, but a word per pixel holds any. Pixels
-    // outside every window are left as they are, since nothing reads them.
-    for (var at = lid; at < dims.elements; at += WORKGROUP) {
-        let block = at >> SHIFT;
-        ordinal[ordinal_index(unpack_coord(omnigram[tile.first_block + block][at % BLOCK]))] = block;
+    // Clears the sort's table for the next tile.
+    for (var bin = first_bin + lid; bin < end_bin; bin += WORKGROUP) {
+        atomicStore(&counts[bin], 0u);
     }
-    // Each seed's histogram over the omnigram's blocks, its window's pixels in
-    // each.
-    for (var block = lid; block < num_blocks; block += WORKGROUP) {
-        for (var seed = 0u; seed < NUM_SEEDS; seed++) {
-            atomicStore(&histograms[tile.first_block + block][seed], 0u);
-        }
-    }
-    storageBarrier();
-
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
     // their blocks in the ordinal image, a row of a window at a time, where
     // the CUDA code's `SolveSeedPixels` tests every pixel of the tile against
-    // the window.
+    // the window. The histograms are all zeros on the way in, as the table
+    // is.
     let diameter = 2u * radius + 1u;
     for (var item = lid; item < NUM_SEEDS * diameter; item += WORKGROUP) {
         let seed = item % NUM_SEEDS;
@@ -455,38 +442,45 @@ fn main(
     }
     storageBarrier();
 
-    // Finds the block with each seed's result, then the result in it.
-    if lid < NUM_SEEDS {
+    // From each seed, moves the window left and right to fill in the seed
+    // rows. Each of the seed's two threads finds the block with the seed's
+    // result in its histogram, rather than one finding it for both, which
+    // would take a barrier between them; the one going right solves the seed
+    // itself.
+    if lid < 2u * NUM_SEEDS {
+        let index = lid % NUM_SEEDS;
         var pivot = Pivot(0u, 0u);
         loop {
-            let n = atomicLoad(&histograms[tile.first_block + pivot.block][lid]);
+            let n = atomicLoad(&histograms[tile.first_block + pivot.block][index]);
             if pivot.count + n >= rank || pivot.block + 1u >= num_blocks {
                 break;
             }
             pivot.count += n;
             pivot.block++;
         }
-        let seed = seed_at(lid);
+        let seed = seed_at(index);
         let out = seed_output(seed);
-        let mask = block_mask(pivot.block, vec2<i32>(out + radius));
-        write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
-        seed_rows[seed.y][out.x] = pivot;
-    }
-    // For the seeds' pivots.
-    workgroupBarrier();
-
-    // From each seed, moves the window left and right to fill in the seed
-    // rows.
-    if lid < 2u * NUM_SEEDS {
-        let seed = seed_at(lid % NUM_SEEDS);
-        sweep(seed_output(seed), seed.y, vec2<u32>(1u, 0u), lid >= NUM_SEEDS, true);
+        let right = lid >= NUM_SEEDS;
+        if right {
+            let mask = block_mask(pivot.block, vec2<i32>(out + radius));
+            write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
+            seed_rows[seed.y][out.x] = pivot;
+        }
+        sweep(out, pivot, seed.y, vec2<u32>(1u, 0u), right, true);
     }
     workgroupBarrier();
 
+    // Clears the histograms for the next tile, now that the seeds' threads
+    // have read them.
+    for (var block = lid; block < num_blocks; block += WORKGROUP) {
+        for (var seed = 0u; seed < NUM_SEEDS; seed++) {
+            atomicStore(&histograms[tile.first_block + block][seed], 0u);
+        }
+    }
     // From each seed row, moves the windows up and down to fill in the tile.
     for (var item = lid; item < 2u * SEEDS.y * OUT_TILE; item += WORKGROUP) {
         let seed_row = item / OUT_TILE % SEEDS.y;
         let out = vec2<u32>(item % OUT_TILE, seed_output(vec2<u32>(0u, seed_row)).y);
-        sweep(out, seed_row, vec2<u32>(0u, 1u), item >= SEEDS.y * OUT_TILE, false);
+        sweep(out, seed_rows[seed_row][out.x], seed_row, vec2<u32>(0u, 1u), item >= SEEDS.y * OUT_TILE, false);
     }
 }
