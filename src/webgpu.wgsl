@@ -100,22 +100,44 @@ struct Dims {
 // Per tile: the ordinal block of each input tile pixel.
 @group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
 
-// The seed rows' pivots and counts.
-var<workgroup> row_pivots: array<u32, SEEDS.y * OUT_TILE>;
-var<workgroup> row_counts: array<u32, SEEDS.y * OUT_TILE>;
+// A window's pivot, as the crate's `Pivot`: the omnigram block its search
+// starts from, and how many of its pixels are in the blocks below.
+struct Pivot {
+    block: u32,
+    count: u32,
+}
+
+// What a workgroup filters, as `main` finds it.
+struct Tile {
+    // The output tile's top left in the image, and its input tile's.
+    origin: vec2<u32>,
+    in_origin: vec2<i32>,
+    channel: u32,
+    radius: u32,
+    // Where the tile's part of `scratch`, of `values` and `omnigram`, and of
+    // `ordinal` start.
+    scratch_base: u32,
+    base: u32,
+    ordinal_base: u32,
+}
+
+var<private> tile: Tile;
+
+// Each seed row's pivots.
+var<workgroup> seed_rows: array<array<Pivot, OUT_TILE>, SEEDS.y>;
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 // The tile's lowest and highest values.
 var<workgroup> lowest: atomic<u32>;
 var<workgroup> highest: atomic<u32>;
 
-// The sample of input tile pixel `pixel` in channel `channel`, or zero beyond
-// the image's edges, which the image isn't padded with.
-fn read_input(in_origin: vec2<i32>, pixel: vec2<u32>, channel: u32) -> u32 {
-    let at = in_origin + vec2<i32>(pixel);
+// The tile's sample at input tile pixel `pixel`, or zero beyond the image's
+// edges, which the image isn't padded with.
+fn read_input(pixel: vec2<u32>) -> u32 {
+    let at = tile.in_origin + vec2<i32>(pixel);
     if any(at < vec2<i32>(0)) || any(vec2<u32>(at) >= dims.image_size) {
         return 0u;
     }
-    let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + channel;
+    let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + tile.channel;
     return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * SAMPLE_BITS, SAMPLE_BITS);
 }
 
@@ -150,9 +172,9 @@ fn nth_set_bit(mask: u32, n: u32) -> u32 {
 }
 
 // Which pixels of omnigram block `block` are in window `center`.
-fn block_mask(base: u32, block: u32, center: vec2<i32>) -> BlockMask {
+fn block_mask(block: u32, center: vec2<i32>) -> BlockMask {
     var mask: BlockMask;
-    let start = base + (block << SHIFT);
+    let start = tile.base + (block << SHIFT);
     for (var w = 0u; w < MASK_WORDS; w++) {
         for (var b = 0u; b < WORD_BITS; b++) {
             mask[w] |= u32(in_circle(omnigram[start + w * WORD_BITS + b], center)) << b;
@@ -183,60 +205,66 @@ fn mask_nth_set_bit(mask: BlockMask, n: u32) -> u32 {
     return word * WORD_BITS + nth_set_bit(mask[word], k);
 }
 
-// The crate's `search_up_down`: after a window moves and `count` holds how
-// many of its pixels are in blocks below `pivot`, scans the omnigram's blocks
-// from the pivot towards the one with the result, and returns the result's
-// value. Leaves the pivot at that block and the count at the window's pixels
-// below it, so the next window's search takes that block first if it goes
-// up, and the one below if it goes down.
-fn solve(base: u32, center: vec2<i32>, pivot: ptr<function, u32>, count: ptr<function, u32>) -> u32 {
+// The crate's `search_up_down`: after a window moves and `pivot`'s count is
+// up to date, scans the omnigram's blocks from the pivot's towards the one
+// with the result, and returns the result's value. Leaves the pivot at that
+// block, so the next window's search takes that block first if it goes up,
+// and the one below if it goes down.
+fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
     let rank = dims.rank;
     var mask: BlockMask;
-    if *count >= rank {
+    if (*pivot).count >= rank {
         loop {
-            *pivot -= 1u;
-            mask = block_mask(base, *pivot, center);
-            *count -= mask_ones(mask);
-            if *count < rank {
+            (*pivot).block -= 1u;
+            mask = block_mask((*pivot).block, center);
+            (*pivot).count -= mask_ones(mask);
+            if (*pivot).count < rank {
                 break;
             }
         }
     } else {
         loop {
-            mask = block_mask(base, *pivot, center);
+            mask = block_mask((*pivot).block, center);
             let ones = mask_ones(mask);
-            if *count + ones >= rank {
+            if (*pivot).count + ones >= rank {
                 break;
             }
-            *count += ones;
-            *pivot += 1u;
+            (*pivot).count += ones;
+            (*pivot).block += 1u;
         }
     }
-    return values[base + (*pivot << SHIFT) + mask_nth_set_bit(mask, rank - *count)];
+    return values[tile.base + ((*pivot).block << SHIFT) + mask_nth_set_bit(mask, rank - (*pivot).count)];
 }
 
-fn write_output(tile_origin: vec2<u32>, out: vec2<u32>, channel: u32, value: u32) {
-    let at = tile_origin + out;
+fn write_output(out: vec2<u32>, value: u32) {
+    let at = tile.origin + out;
     if all(at < dims.image_size) {
-        output[(at.y * dims.image_size.x + at.x) * dims.channels + channel] = value;
+        output[(at.y * dims.image_size.x + at.x) * dims.channels + tile.channel] = value;
     }
 }
 
-fn seed_output(seed: u32) -> vec2<u32> {
-    return SEED_OFFSET + vec2<u32>(seed % SEEDS.x, seed / SEEDS.x) * SPACING;
+// Where seed number `seed` is on the seed grid.
+fn seed_at(seed: u32) -> vec2<u32> {
+    return vec2<u32>(seed % SEEDS.x, seed / SEEDS.x);
+}
+
+// The output pixel of the seed at `seed` on the seed grid.
+fn seed_output(seed: vec2<u32>) -> vec2<u32> {
+    return SEED_OFFSET + seed * SPACING;
 }
 
 // Whether input tile pixel `pixel` is in some window: the tile's rows nearer
 // its edges than the radius are inset as the window's are.
-fn covered(pixel: vec2<u32>, radius: u32) -> bool {
+fn covered(pixel: vec2<u32>) -> bool {
     let edge = min(pixel, dims.in_tile - 1u - pixel);
-    return edge.y >= radius || edge.x >= u32(insets[edge.y]);
+    return edge.y >= tile.radius || edge.x >= u32(insets[edge.y]);
 }
 
-// Moves a window one pixel, by `step`, from center `origin`, keeping `count` the
-// number of its pixels with ordinals below `pivot`: adds those of the pixels
-// it gains, past its leading edge, and subtracts those it loses.
-fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i32, pivot: u32, count: ptr<function, u32>) {
+// Moves a window one pixel, by `step`, from center `origin`, keeping `pivot`'s
+// count: adds the pixels it gains past its leading edge in blocks below the
+// pivot's, and subtracts those it loses.
+fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>) {
+    let radius = i32(tile.radius);
     let across = abs(step.yx);
     let in_tile = i32(dims.in_tile);
     for (var k = 0; k <= 2 * radius; k++) {
@@ -244,32 +272,30 @@ fn update_count(ordinal_base: u32, origin: vec2<i32>, step: vec2<i32>, radius: i
         let line = origin + across * (k - radius);
         let leading = line + step * (half_chord + 1);
         let trailing = line - step * half_chord;
-        let lead = ordinal[ordinal_base + u32(leading.y * in_tile + leading.x)];
-        let trail = ordinal[ordinal_base + u32(trailing.y * in_tile + trailing.x)];
-        *count += u32(lead < pivot);
-        *count -= u32(trail < pivot);
+        let lead = ordinal[tile.ordinal_base + u32(leading.y * in_tile + leading.x)];
+        let trail = ordinal[tile.ordinal_base + u32(trailing.y * in_tile + trailing.x)];
+        (*pivot).count += u32(lead < (*pivot).block);
+        (*pivot).count -= u32(trail < (*pivot).block);
     }
 }
 
-// Moves the window of output pixel `out`, with `pivot` and `count`, `steps`
-// times by `step`, filtering each pixel it reaches. If `seed_row` isn't
-// negative, records each pixel's pivot and count in that seed row.
-fn sweep(
-    base: u32, ordinal_base: u32, tile_origin: vec2<u32>, channel: u32, radius: u32,
-    start: vec2<u32>, step: vec2<i32>, steps: u32, start_pivot: u32, start_count: u32,
-    seed_row: i32,
-) {
-    var pivot = start_pivot;
-    var count = start_count;
-    var center = vec2<i32>(start + radius);
+// `HorizontalSweep` and `VerticalSweep`: moves the window of output pixel
+// `out`, in seed row `seed_row`, along `axis`, forwards or backwards, through
+// its share of the gap to the next seed or seed row, filtering each pixel it
+// reaches. It starts from the pivot the seed row has for `out`, and with
+// `record`, keeps each pixel's pivot there in turn.
+fn sweep(out: vec2<u32>, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool) {
+    let step = vec2<i32>(axis) * select(-1, 1, forwards);
+    let steps = dot(select(SEED_OFFSET, SPACING - 1u - SEED_OFFSET, forwards), axis);
+    var pivot = seed_rows[seed_row][out.x];
+    var center = vec2<i32>(out + tile.radius);
     for (var i = 0u; i < steps; i++) {
-        update_count(ordinal_base, center, step, i32(radius), pivot, &count);
+        update_count(center, step, &pivot);
         center += step;
-        let out = vec2<u32>(center) - radius;
-        write_output(tile_origin, out, channel, solve(base, center, &pivot, &count));
-        if seed_row >= 0 {
-            row_pivots[u32(seed_row) * OUT_TILE + out.x] = pivot;
-            row_counts[u32(seed_row) * OUT_TILE + out.x] = count;
+        let at = vec2<u32>(center) - tile.radius;
+        write_output(at, solve(center, &pivot));
+        if record {
+            seed_rows[seed_row][at.x] = pivot;
         }
     }
 }
@@ -280,18 +306,23 @@ fn main(
     @builtin(num_workgroups) workgroups: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let tile = dims.tile_base + workgroup.x;
-    let channel = workgroup.y;
-    let slot = channel * workgroups.x + workgroup.x;
+    let index = dims.tile_base + workgroup.x;
+    let slot = workgroup.y * workgroups.x + workgroup.x;
     let in_tile = dims.in_tile;
-    let radius = (in_tile - OUT_TILE) / 2u;
-    // The output tile's top left in the image, and its input tile's.
-    let tile_origin = vec2<u32>(tile % dims.tile_columns, tile / dims.tile_columns) * OUT_TILE;
-    let in_origin = vec2<i32>(tile_origin) - i32(radius);
     let pixels = in_tile * in_tile;
-    let scratch_base = slot * dims.scratch_stride;
-    let base = slot * dims.stride;
-    let ordinal_base = slot * pixels;
+    let radius = (in_tile - OUT_TILE) / 2u;
+    let origin = vec2<u32>(index % dims.tile_columns, index / dims.tile_columns) * OUT_TILE;
+    tile = Tile(
+        origin,
+        vec2<i32>(origin) - i32(radius),
+        workgroup.y,
+        radius,
+        slot * dims.scratch_stride,
+        slot * dims.stride,
+        slot * pixels,
+    );
+    let scratch_base = tile.scratch_base;
+    let base = tile.base;
     let rank = dims.rank;
 
     // Sorts the tile's pixels by value, with their coordinates, which the CUDA
@@ -313,8 +344,8 @@ fn main(
         thread_highest = 0u;
         for (var i = lid; i < pixels; i += WORKGROUP) {
             let pixel = vec2<u32>(i % in_tile, i / in_tile);
-            if covered(pixel, radius) {
-                let value = read_input(in_origin, pixel, channel);
+            if covered(pixel) {
+                let value = read_input(pixel);
                 thread_lowest = min(thread_lowest, value);
                 thread_highest = max(thread_highest, value);
             }
@@ -331,8 +362,8 @@ fn main(
     storageBarrier();
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel, radius) {
-            atomicAdd(&scratch[scratch_base + read_input(in_origin, pixel, channel)], 1u);
+        if covered(pixel) {
+            atomicAdd(&scratch[scratch_base + read_input(pixel)], 1u);
         }
     }
     storageBarrier();
@@ -367,8 +398,8 @@ fn main(
 
     for (var i = lid; i < pixels; i += WORKGROUP) {
         let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel, radius) {
-            let value = read_input(in_origin, pixel, channel);
+        if covered(pixel) {
+            let value = read_input(pixel);
             let at = base + atomicAdd(&scratch[scratch_base + value], 1u);
             omnigram[at] = pack_coord(pixel);
             values[at] = value;
@@ -387,7 +418,7 @@ fn main(
     // outside every window are left as they are, since nothing reads them.
     for (var i = lid; i < dims.elements; i += WORKGROUP) {
         let pixel = unpack_coord(omnigram[base + i]);
-        ordinal[ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
+        ordinal[tile.ordinal_base + pixel.y * in_tile + pixel.x] = i >> SHIFT;
     }
     // Each seed pixel's histogram over the omnigram's blocks goes in the
     // sort's table, which is no longer needed.
@@ -407,11 +438,11 @@ fn main(
         let k = item / NUM_SEEDS;
         // Window row `k`, inset as the window's, from the window's bounding
         // square at the seed, which starts at the seed's output pixel.
-        let row = seed_output(seed) + vec2<u32>(0u, k);
+        let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
         let inset = u32(insets[k]);
         let histogram = scratch_base + seed * num_blocks;
         for (var x = row.x + inset; x < row.x + diameter - inset; x++) {
-            atomicAdd(&scratch[histogram + ordinal[ordinal_base + row.y * in_tile + x]], 1u);
+            atomicAdd(&scratch[histogram + ordinal[tile.ordinal_base + row.y * in_tile + x]], 1u);
         }
     }
     storageBarrier();
@@ -419,50 +450,37 @@ fn main(
     // Finds the block with each seed's result, then the result in it.
     if lid < NUM_SEEDS {
         let histogram = scratch_base + lid * num_blocks;
-        var block = 0u;
-        var count = 0u;
+        var pivot = Pivot(0u, 0u);
         loop {
-            let n = atomicLoad(&scratch[histogram + block]);
-            if count + n >= rank || block + 1u >= num_blocks {
+            let n = atomicLoad(&scratch[histogram + pivot.block]);
+            if pivot.count + n >= rank || pivot.block + 1u >= num_blocks {
                 break;
             }
-            count += n;
-            block++;
+            pivot.count += n;
+            pivot.block++;
         }
-        let out = seed_output(lid);
-        let center = vec2<i32>(out + radius);
-        let found = (block << SHIFT) + mask_nth_set_bit(block_mask(base, block, center), rank - count);
-        write_output(tile_origin, out, channel, values[base + found]);
-        let row = lid / SEEDS.x * OUT_TILE + out.x;
-        row_pivots[row] = block;
-        row_counts[row] = count;
-    }
-    // For the seeds' pivots and counts.
-    workgroupBarrier();
-
-    // `HorizontalSweep`: from each seed, moves the window left and right to
-    // fill in the seed rows.
-    if lid < 2u * NUM_SEEDS {
-        let seed = lid % NUM_SEEDS;
+        let seed = seed_at(lid);
         let out = seed_output(seed);
-        let seed_row = seed / SEEDS.x;
-        let at = seed_row * OUT_TILE + out.x;
-        let right = lid >= NUM_SEEDS;
-        let step = select(vec2<i32>(-1, 0), vec2<i32>(1, 0), right);
-        let steps = select(SEED_OFFSET.x, SPACING.x - 1u - SEED_OFFSET.x, right);
-        sweep(base, ordinal_base, tile_origin, channel, radius, out, step, steps, row_pivots[at], row_counts[at], i32(seed_row));
+        let mask = block_mask(pivot.block, vec2<i32>(out + radius));
+        let found = (pivot.block << SHIFT) + mask_nth_set_bit(mask, rank - pivot.count);
+        write_output(out, values[base + found]);
+        seed_rows[seed.y][out.x] = pivot;
+    }
+    // For the seeds' pivots.
+    workgroupBarrier();
+
+    // From each seed, moves the window left and right to fill in the seed
+    // rows.
+    if lid < 2u * NUM_SEEDS {
+        let seed = seed_at(lid % NUM_SEEDS);
+        sweep(seed_output(seed), seed.y, vec2<u32>(1u, 0u), lid >= NUM_SEEDS, true);
     }
     workgroupBarrier();
 
-    // `VerticalSweep`: from each seed row, moves the windows up and down to
-    // fill in the tile.
-    for (var item = lid; item < OUT_TILE * 2u * SEEDS.y; item += WORKGROUP) {
+    // From each seed row, moves the windows up and down to fill in the tile.
+    for (var item = lid; item < 2u * SEEDS.y * OUT_TILE; item += WORKGROUP) {
         let seed_row = item / OUT_TILE % SEEDS.y;
-        let out = vec2<u32>(item % OUT_TILE, SEED_OFFSET.y + seed_row * SPACING.y);
-        let at = seed_row * OUT_TILE + out.x;
-        let down = item >= OUT_TILE * SEEDS.y;
-        let step = select(vec2<i32>(0, -1), vec2<i32>(0, 1), down);
-        let steps = select(SEED_OFFSET.y, SPACING.y - 1u - SEED_OFFSET.y, down);
-        sweep(base, ordinal_base, tile_origin, channel, radius, out, step, steps, row_pivots[at], row_counts[at], -1);
+        let out = vec2<u32>(item % OUT_TILE, seed_output(vec2<u32>(0u, seed_row)).y);
+        sweep(out, seed_row, vec2<u32>(0u, 1u), item >= SEEDS.y * OUT_TILE, false);
     }
 }
