@@ -52,8 +52,8 @@ macro_rules! check {
     }};
 }
 
-/// Radii on both sides of the change in block size, at the smallest tiles
-/// and beyond, and the extremes.
+/// Radii across the tile sizes and seed rows the filter picks, from the
+/// smallest tiles up, and the extremes.
 const RADII: [u32; 10] = [1, 2, 7, 15, 16, 30, 48, 49, 90, 124];
 
 #[test]
@@ -77,6 +77,17 @@ fn random_16_bit() {
         for percentile in [0.0, 0.7, 0.5, 1.0] {
             check!(image.clone(), radius, percentile);
         }
+    }
+}
+
+/// An image of more tiles than a batch holds, so that tiles reuse the
+/// scratch of those before them, which they rely on to be left cleared.
+#[test]
+fn several_batches() {
+    let photo = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/rincon.png")).unwrap();
+    let crop = photo.crop_imm(600, 600, 800, 800);
+    for radius in [3, 30] {
+        check!(crop.to_rgb16(), radius, 0.5);
     }
 }
 
