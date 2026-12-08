@@ -7,7 +7,7 @@
 <script type="module">
   // Filters `dev/examples/rincon.png` through the public wrapper at radius 50
   // and counts the samples that differ by more than 1 from `rincon.out.png`,
-  // which `dev/examples/rincon.rs` wrote natively; see `run.cjs`. Browsers
+  // which `dev/examples/rincon.rs` wrote natively; see `run.js`. Browsers
   // decode the 16-bit input to 8 bits by keeping the high byte, where `image`
   // rounds, so input samples differ by up to 1. Both are monotonic, and a
   // median commutes with those, so the outputs differ by up to 1 as well.
