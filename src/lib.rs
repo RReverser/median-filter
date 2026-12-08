@@ -64,6 +64,8 @@
 //!
 //! [`percentile_filter`] also takes a percentile and picks that value of each
 //! window instead of the median: 0.0 for the smallest, 1.0 for the largest.
+//! [`percentile_filter_with_edges`] also takes [`Edges::Clip`], so that each
+//! window holds only the image's own pixels instead of zeros beyond its edges.
 //!
 //! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 //! another target CPU to use its instructions. The only check at run time is for
@@ -142,6 +144,18 @@ impl fmt::Display for FilterError {
 
 impl Error for FilterError {}
 
+/// What the windows of pixels near an image's edges hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Edges {
+    /// Pixels beyond the edges count as zero, so a window that reaches past
+    /// them selects from its pixels in the image and those zeros.
+    #[default]
+    Zero,
+    /// A window holds only its pixels in the image, and the percentile is
+    /// taken of those, fewer near the edges.
+    Clip,
+}
+
 /// Applies a circular-window median filter with zero padding at image edges,
 /// in place.
 ///
@@ -191,6 +205,29 @@ where
     P: Pixel<Subpixel: OrdinalType>,
     Container: DerefMut<Target = [P::Subpixel]>,
 {
+    percentile_filter_with_edges(img, radius, percentile, Edges::Zero)
+}
+
+/// A [`percentile_filter`] whose windows near the image's edges hold what
+/// `edges` says.
+///
+/// With [`Edges::Clip`], each window holds only its pixels in the image, and
+/// the value at `percentile` is taken of those. With [`Edges::Zero`], it is
+/// [`percentile_filter`].
+///
+/// # Errors
+///
+/// The same as [`percentile_filter`].
+pub fn percentile_filter_with_edges<P, Container>(
+    img: &mut ImageBuffer<P, Container>,
+    radius: u32,
+    percentile: f32,
+    edges: Edges,
+) -> Result<(), FilterError>
+where
+    P: Pixel<Subpixel: OrdinalType>,
+    Container: DerefMut<Target = [P::Subpixel]>,
+{
     if radius > MAX_RADIUS {
         return Err(FilterError::RadiusTooLarge);
     }
@@ -198,7 +235,7 @@ where
         return Err(FilterError::InvalidPercentile);
     }
     if radius > 0 {
-        MedianFilter::new(radius as usize, percentile).apply(img);
+        MedianFilter::new(radius as usize, percentile, edges).apply(img);
     }
     Ok(())
 }

@@ -9,16 +9,16 @@ use std::{array, mem};
 
 use image::{ImageBuffer, Pixel};
 
-use crate::MAX_RADIUS;
 use crate::arch::{self, Arch, Native};
-use crate::geometry::PixelOffset;
+use crate::geometry::{PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
 use crate::omnigram::Omnigram;
 use crate::ordinal::OrdinalType;
-use crate::ordinal_filter::OrdinalFilter;
+use crate::ordinal_filter::{Clip, OrdinalFilter};
 use crate::pivot::COUNT_LANES;
 use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_TILE_SIDE};
 use crate::view::{PaddedView, Shared, View, ViewMut};
+use crate::{Edges, MAX_RADIUS};
 
 /// Applies the median filter using shared circular-kernel geometry.
 pub struct MedianFilter {
@@ -26,6 +26,8 @@ pub struct MedianFilter {
     /// Which of each window's values to select, from 0 for the smallest to 1
     /// for the largest.
     percentile: f32,
+    /// What the windows of pixels near the image's edges hold.
+    edges: Edges,
 }
 
 impl MedianFilter {
@@ -56,12 +58,35 @@ impl MedianFilter {
     pub const MAX_OUTPUT_TILE_COLS: usize =
         (MAX_TILE_SIDE - 2) / Self::TILE_SIDE_ALIGNMENT * Self::TILE_SIDE_ALIGNMENT;
 
-    /// Creates a filter configured for `radius` and `percentile`.
-    pub fn new(radius: usize, percentile: f32) -> Self {
+    /// Creates a filter configured for `radius`, `percentile` and `edges`.
+    pub fn new(radius: usize, percentile: f32, edges: Edges) -> Self {
         Self {
             kernel: CircularKernel::new(radius),
             percentile,
+            edges,
         }
+    }
+
+    /// Which of `tile`'s input pixels are in an image of `width` by `height`,
+    /// if the windows leave out the pixels beyond the image's edges.
+    fn clip<C>(&self, tile: &Tile<'_, C>, Vec2([width, height]): Vec2<usize>) -> Option<Clip> {
+        let radius = self.kernel.radius;
+        // On an axis where the tile's output starts at the image's `start`,
+        // and its input holds `outputs` windows, which count the row it
+        // forwards to the next tile: the image's first and last pixel within
+        // the input, whose pixel `p` is the image's `p + start - radius`.
+        let axis = |start: usize, outputs: usize, size: usize| {
+            let input_last = outputs + self.kernel.diameter() - 1;
+            let first = radius.saturating_sub(start);
+            let last = min(size - 1 + radius - start, input_last);
+            (first, last)
+        };
+        let (first_x, last_x) = axis(tile.left, tile.cols, width);
+        let (first_y, last_y) = axis(tile.top, tile.rows + usize::from(tile.has_next), height);
+        (self.edges == Edges::Clip).then(|| Clip {
+            first: TileCoord(Vec2([first_x, first_y]).to_bytes()),
+            last: TileCoord(Vec2([last_x, last_y]).to_bytes()),
+        })
     }
 
     /// Selects the output tiles' side for ordinal type `O` and pixel type `C`.
@@ -232,10 +257,11 @@ impl MedianFilter {
             tile.left..tile.left + tile.cols + diameter,
         );
         let (has_previous_tile, has_next_tile) = (tile.top > 0, tile.has_next);
+        let clip = self.clip(tile, Vec2([width, height]));
         let (output, forwarded) = tile.channel(0);
         mem::swap(&mut scratch.filter.forwarded, forwarded);
         let ordinal = Omnigram::transform(input_tile, &mut scratch.tile, arch);
-        OrdinalFilter::new(&self.kernel, self.percentile, &ordinal.omnigram, arch)
+        OrdinalFilter::new(&self.kernel, self.percentile, clip, &ordinal.omnigram, arch)
             .apply::<O, P::Subpixel>(
                 ordinal.image,
                 has_previous_tile,
@@ -332,18 +358,19 @@ impl MedianFilter {
                 radius - before..radius - before + tile_cols.len(),
             );
             let (has_previous_tile, has_next_tile) = (tile.top > 0, tile.has_next);
+            let clip = self.clip(tile, Vec2([width, height]));
             let (output, forwarded) = tile.channel(first + k);
             // Each channel forwards its own row from tile to tile.
             mem::swap(&mut scratch.filter.forwarded, forwarded);
             let ordinal = Omnigram::transform(input_tile, &mut scratch.tile, arch);
-            OrdinalFilter::new(&self.kernel, self.percentile, &ordinal.omnigram, arch)
+            OrdinalFilter::new(&self.kernel, self.percentile, clip, &ordinal.omnigram, arch)
                 .apply::<O, P::Subpixel>(
-                    ordinal.image,
-                    has_previous_tile,
-                    has_next_tile,
-                    output,
-                    &mut scratch.filter,
-                );
+                ordinal.image,
+                has_previous_tile,
+                has_next_tile,
+                output,
+                &mut scratch.filter,
+            );
             mem::swap(&mut scratch.filter.forwarded, forwarded);
         }
     }

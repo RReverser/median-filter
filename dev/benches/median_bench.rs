@@ -1,7 +1,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group};
 #[cfg(feature = "itk")]
 use image::{ImageBuffer, Luma};
-use median_filter::median_filter;
+use median_filter::{Edges, median_filter, percentile_filter_with_edges};
 use median_filter_dev::ffi;
 use mimalloc::MiMalloc;
 use std::hint::black_box;
@@ -54,6 +54,18 @@ fn bench_median(c: &mut Criterion) {
         bench("rust_u16", None, &|| {
             let mut image = img_u16.clone();
             Box::new(move || median_filter(black_box(&mut image), r).unwrap())
+        });
+        bench("clip", None, &|| {
+            let mut image = img_u8.clone();
+            Box::new(move || {
+                percentile_filter_with_edges(black_box(&mut image), r, 0.5, Edges::Clip).unwrap();
+            })
+        });
+        bench("clip_u16", None, &|| {
+            let mut image = img_u16.clone();
+            Box::new(move || {
+                percentile_filter_with_edges(black_box(&mut image), r, 0.5, Edges::Clip).unwrap();
+            })
         });
         #[cfg(feature = "itk")]
         bench(
