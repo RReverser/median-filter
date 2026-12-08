@@ -50,12 +50,10 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
 use std::ops::DerefMut;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Mutex, PoisonError};
 
+use futures_channel::oneshot;
 use image::{ImageBuffer, Pixel};
 use wgpu::util::DeviceExt;
 
@@ -507,19 +505,20 @@ impl GpuFilter {
         encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
         self.queue.submit([encoder.finish()]);
 
-        let mapped = MapFuture::default();
-        let state = mapped.0.clone();
+        let (sender, mapped) = oneshot::channel();
         readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = Some(result);
-            if let Some(waker) = state.1.take() {
-                waker.wake();
-            }
+            // Nothing's left to tell if the receiver's gone.
+            let _ = sender.send(result);
         });
         // Native backends call back only when polled; on the web, this does
         // nothing and the browser calls back.
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        mapped.await.map_err(GpuError::Readback)?;
+        // A callback dropped uncalled, as when the device is lost, fails the
+        // mapping too.
+        mapped
+            .await
+            .unwrap_or(Err(wgpu::BufferAsyncError))
+            .map_err(GpuError::Readback)?;
 
         let words = bytemuck::cast_slice(
             &readback
@@ -608,25 +607,4 @@ fn pack<S: OrdinalType>(samples: &[S]) -> Vec<u32> {
             })
         })
         .collect()
-}
-
-/// Resolves when a buffer mapping's callback runs.
-#[derive(Default)]
-struct MapFuture(Arc<Mutex<MapState>>);
-
-type MapState = (Option<Result<(), wgpu::BufferAsyncError>>, Option<Waker>);
-
-impl Future for MapFuture {
-    type Output = Result<(), wgpu::BufferAsyncError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.0.take().map_or_else(
-            || {
-                state.1 = Some(cx.waker().clone());
-                Poll::Pending
-            },
-            Poll::Ready,
-        )
-    }
 }
