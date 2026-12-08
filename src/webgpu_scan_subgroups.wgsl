@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// `webgpu.wgsl`'s prefix sum on a device with subgroups: each subgroup
-// scans its threads' values in hardware, and each thread adds the totals of
-// the subgroups before its own, after a single barrier. The functions are
-// `webgpu_scan.wgsl`'s.
+// `webgpu.wgsl`'s prefix sum and search on a device with subgroups: each
+// subgroup scans its threads' values in hardware, and each thread adds the
+// totals of the subgroups before its own, after a single barrier, and a
+// subgroup of a block's size searches its windows' blocks together. The
+// functions are `webgpu_scan.wgsl`'s.
 //
 // WGSL promises neither that subgroups take consecutive threads nor that
 // they're full, so the scan's order is the subgroups', and their active
@@ -34,11 +35,16 @@ var<workgroup> subgroups_seen: atomic<u32>;
 // active threads.
 var<private> subgroup_index: u32;
 var<private> lane_order: u32;
+// Whether the thread's subgroup searches its windows' blocks together, in
+// `solve_any`: with exactly a block's threads, all active, so that the
+// `n`th tests the block's `n`th pixel and the ballot is the block's mask.
+var<private> cooperative: bool;
 
 // Called by every thread first.
 fn start_scan(lid: u32) {
     lane_order = subgroupExclusiveAdd(1u);
     let lanes = subgroupAdd(1u);
+    cooperative = BLOCK == WORD_BITS && all(subgroupBallot(true) == vec4<u32>(~0u, 0u, 0u, 0u));
     // The first active thread numbers the subgroup: `subgroupElect` would
     // pick the same one, but wgpu's compiler doesn't have it yet.
     var index = 0u;
@@ -72,4 +78,64 @@ fn exclusive_scan(lid: u32, value: u32) -> u32 {
         below += partial_sums[subgroup];
     }
     return below;
+}
+
+// Called by every thread of the subgroup together: `solve` for each thread
+// that's `busy`, returning its result. As the CUDA code's sweeps do with a
+// warp, while any thread still needs a block, the whole subgroup tests each
+// such thread's next block for that thread's window, a pixel per thread, and
+// the ballot gives the thread the block's mask: the block's pixels are read
+// side by side, once per window, and no thread waits on another's search.
+fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 {
+    if !cooperative {
+        if busy {
+            return solve(center, pivot);
+        }
+        return 0u;
+    }
+    let rank = dims.rank;
+    let down = (*pivot).count >= rank;
+    var searching = busy;
+    var mask = 0u;
+    loop {
+        var pending = subgroupBallot(searching).x;
+        if pending == 0u {
+            break;
+        }
+        let wanted = select((*pivot).block, (*pivot).block - 1u, down);
+        loop {
+            if pending == 0u {
+                break;
+            }
+            // `firstTrailingBit(pending)`, which Chrome's compiler builds
+            // from shifts and selects rather than a single instruction.
+            let thread = countOneBits(~pending & (pending - 1u));
+            pending &= pending - 1u;
+            let block = subgroupShuffle(wanted, thread);
+            let window = subgroupShuffle(center, thread);
+            let inside = in_circle(omnigram[tile.first_block + block][lane_order], window);
+            let bits = subgroupBallot(inside).x;
+            if lane_order == thread {
+                mask = bits;
+            }
+        }
+        // As `solve` steps, from the block just tested.
+        if searching {
+            let ones = countOneBits(mask);
+            if down {
+                (*pivot).block -= 1u;
+                (*pivot).count -= ones;
+                searching = (*pivot).count >= rank;
+            } else if (*pivot).count + ones >= rank {
+                searching = false;
+            } else {
+                (*pivot).count += ones;
+                (*pivot).block += 1u;
+            }
+        }
+    }
+    if !busy {
+        return 0u;
+    }
+    return values[tile.first_block + (*pivot).block][nth_set_bit(mask, rank - (*pivot).count)];
 }

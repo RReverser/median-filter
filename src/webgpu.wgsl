@@ -21,7 +21,7 @@
 // differs from the CUDA code. The host replaces the `{{...}}` placeholders
 // with constants, so that arrays get fixed sizes and loops fixed counts, and
 // adds `webgpu_scan.wgsl` or, where the device has subgroups,
-// `webgpu_scan_subgroups.wgsl`, for the prefix sum.
+// `webgpu_scan_subgroups.wgsl`, for the prefix sum and the sweeps' searches.
 
 // Threads per workgroup: the most WebGPU promises.
 const WORKGROUP: u32 = {{WORKGROUP}}u;
@@ -298,18 +298,29 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
 // its share of the gap to the next seed or seed row, filtering each pixel it
 // reaches. It starts from `out`'s pivot, `start`, and with `record`, keeps
 // each pixel's pivot in the seed row in turn.
-fn sweep(out: vec2<u32>, start: Pivot, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool) {
+//
+// Called by every thread, the same number of steps along `axis` whichever
+// way it goes, so that `solve_any` has all of a subgroup's threads; those
+// that aren't `busy`, or are past their share, only take part in it.
+fn sweep(out: vec2<u32>, start: Pivot, seed_row: u32, axis: vec2<u32>, forwards: bool, record: bool, busy: bool) {
     let step = vec2<i32>(axis) * select(-1, 1, forwards);
     let steps = dot(select(SEED_OFFSET, SPACING - 1u - SEED_OFFSET, forwards), axis);
+    let most_steps = dot(max(SEED_OFFSET, SPACING - 1u - SEED_OFFSET), axis);
     var pivot = start;
     var center = vec2<i32>(out + tile.radius);
-    for (var i = 0u; i < steps; i++) {
-        update_count(center, step, &pivot);
-        center += step;
-        let at = vec2<u32>(center) - tile.radius;
-        write_output(at, solve(center, &pivot));
-        if record {
-            seed_rows[seed_row][at.x] = pivot;
+    for (var i = 0u; i < most_steps; i++) {
+        let moving = busy && i < steps;
+        if moving {
+            update_count(center, step, &pivot);
+            center += step;
+        }
+        let value = solve_any(center, &pivot, moving);
+        if moving {
+            let at = vec2<u32>(center) - tile.radius;
+            write_output(at, value);
+            if record {
+                seed_rows[seed_row][at.x] = pivot;
+            }
         }
     }
 }
@@ -483,18 +494,21 @@ fn main(
     workgroupBarrier();
 
     // From each seed, moves the window left and right to fill in the seed
-    // rows.
-    if lid < 2u * NUM_SEEDS {
+    // rows, on the first threads, with the rest taking part.
+    {
         let seed = seed_at(lid % NUM_SEEDS);
         let out = seed_output(seed);
-        sweep(out, seed_rows[seed.y][out.x], seed.y, vec2<u32>(1u, 0u), lid >= NUM_SEEDS, true);
+        sweep(out, seed_rows[seed.y][out.x], seed.y, vec2<u32>(1u, 0u), lid >= NUM_SEEDS, true, lid < 2u * NUM_SEEDS);
     }
     workgroupBarrier();
 
-    // From each seed row, moves the windows up and down to fill in the tile.
-    for (var item = lid; item < 2u * SEEDS.y * OUT_TILE; item += WORKGROUP) {
+    // From each seed row, moves the windows up and down to fill in the tile,
+    // in the same number of rounds on every thread.
+    const COLUMNS: u32 = 2u * SEEDS.y * OUT_TILE;
+    for (var round = 0u; round < (COLUMNS + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let item = round * WORKGROUP + lid;
         let seed_row = item / OUT_TILE % SEEDS.y;
         let out = vec2<u32>(item % OUT_TILE, seed_output(vec2<u32>(0u, seed_row)).y);
-        sweep(out, seed_rows[seed_row][out.x], seed_row, vec2<u32>(0u, 1u), item >= SEEDS.y * OUT_TILE, false);
+        sweep(out, seed_rows[seed_row][out.x], seed_row, vec2<u32>(0u, 1u), item % COLUMNS >= SEEDS.y * OUT_TILE, false, item < COLUMNS);
     }
 }

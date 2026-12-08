@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// `webgpu.wgsl`'s prefix sum on a device without subgroups: a Hillis–Steele
-// scan over every thread's value, a pair of barriers per doubling step.
+// `webgpu.wgsl`'s prefix sum and search on a device without subgroups: a
+// Hillis–Steele scan over every thread's value, a pair of barriers per
+// doubling step, and each window searched on its own thread.
 // `webgpu_scan_subgroups.wgsl` has the same functions with subgroups.
 
 // Called by every thread first.
@@ -40,4 +41,13 @@ fn exclusive_scan(lid: u32, value: u32) -> u32 {
         workgroupBarrier();
     }
     return partial_sums[lid] - value;
+}
+
+// Called by every thread together: `solve` for each thread that's `busy`,
+// returning its result. Without subgroups, each thread searches alone.
+fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 {
+    if busy {
+        return solve(center, pivot);
+    }
+    return 0u;
 }

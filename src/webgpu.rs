@@ -4,12 +4,14 @@
 //! It follows the reference's `fast_isotropic_median_filter_cuda.cu`, a
 //! workgroup per output tile, with the changes WebGPU needs:
 //!
-//! - **No warp intrinsics.** The CUDA code has 32 threads scan the same
-//!   omnigram block for 32 windows, two coordinates per thread, and
-//!   transposes the resulting bits back with shuffles. WGSL's subgroups are
-//!   optional and of no fixed size, so each window scans its blocks on its
-//!   own thread. Where the device has them, only the sort's prefix sum
-//!   uses them.
+//! - **Subgroups where the device has them, of a block's size.** The CUDA
+//!   code has 32 threads scan the same omnigram block for 32 windows, two
+//!   coordinates per thread, and transposes the resulting bits back with
+//!   shuffles. WGSL's subgroups are optional and of no fixed size, so a
+//!   subgroup of exactly a block's 32 threads scans each of its windows'
+//!   blocks together, a coordinate per thread, and a ballot gives the
+//!   window its block's bits; any other searches each window on its own
+//!   thread. The sort's prefix sum uses subgroups too.
 //! - **A counting sort instead of CUB's segmented radix sort**, within the
 //!   same workgroup: 8- or 16-bit values fit a table indexed by value.
 //! - **Global memory instead of shared memory** for the ordinal image and the
@@ -241,8 +243,11 @@ impl Variant {
         // A browser takes the WGSL as it is, and needs subgroups enabled in
         // it. wgpu's own compiler enables them with the device's feature,
         // and refuses the `enable` (https://github.com/gfx-rs/wgpu/issues/5555).
+        // A browser's compiler also checks that subgroup operations are
+        // reached by the whole subgroup, which it can't tell of `solve_any`'s
+        // sweeps, whose subgroups all reach it together; wgpu's doesn't.
         let enable = if subgroups && cfg!(target_arch = "wasm32") {
-            "enable subgroups;\n"
+            "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n"
         } else {
             ""
         };
