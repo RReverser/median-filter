@@ -51,11 +51,13 @@ const BLOCK: u32 = 1u << SHIFT;
 // `CoordBlock::cmp` gives them.
 const MASK_WORDS: u32 = BLOCK / WORD_BITS;
 alias BlockMask = array<u32, MASK_WORDS>;
-// Bits of each of an omnigram coordinate's halves, `y` above `x`. They're
-// positions in an input tile, not samples, so they don't follow `SAMPLE_BITS`:
-// the largest input tile needs more than 8, and as a coordinate takes a word
-// either way, half a word each costs nothing more.
-const COORD_BITS: u32 = WORD_BITS / 2u;
+// A pixel's block, and a block's count of a window's pixels, fit 16 bits:
+// the largest input tile has fewer than 2^16 blocks, and the largest window
+// fewer than 2^16 pixels.
+const HALF_BITS: u32 = WORD_BITS / 2u;
+// Bits of each of an omnigram coordinate's halves, `y` above `x`: the
+// largest input tile needs more than 8.
+const COORD_BITS: u32 = HALF_BITS;
 // Seed pixels, solved from scratch, on a grid, from which windows move left and
 // right to fill in the seed rows, then up and down. As tiles grow, so do the
 // gaps between seeds, and the seed rows are fewer.
@@ -67,14 +69,17 @@ const SPACING: vec2<u32> = OUT_TILE / SEEDS;
 const SEED_OFFSET: vec2<u32> = SPACING / 2u;
 
 // The loops' bounds. The radius isn't a constant, so they're the largest
-// radius's: a window's rows, an input tile's pixels and its omnigram's blocks.
+// radius's and input tile's: a window's rows, an input tile's pixels and its
+// omnigram's blocks.
 const MAX_RADIUS: u32 = {{MAX_RADIUS}}u;
 const MAX_DIAMETER: u32 = 2u * MAX_RADIUS + 1u;
 const MAX_IN_TILE: u32 = OUT_TILE + 2u * MAX_RADIUS;
 const MAX_PIXELS: u32 = MAX_IN_TILE * MAX_IN_TILE;
 const MAX_BLOCKS: u32 = (MAX_PIXELS + BLOCK - 1u) / BLOCK;
-// Rounds of the workgroup over an input tile's pixels.
+// Rounds of the workgroup over an input tile's pixels, and over its pairs of
+// pixels side by side, as rows have an even length.
 const PIXEL_ROUNDS: u32 = (MAX_PIXELS + WORKGROUP - 1u) / WORKGROUP;
+const PAIR_ROUNDS: u32 = (MAX_PIXELS / 2u + WORKGROUP - 1u) / WORKGROUP;
 // Bins of the table per thread, as rounds of the workgroup or as a run.
 const BINS_PER_THREAD: u32 = (NUM_BINS + WORKGROUP - 1u) / WORKGROUP;
 // Halvings of a word down to a bit.
@@ -118,16 +123,16 @@ struct Dims {
 // WebGPU promises a workgroup, in a storage buffer with a slot per tile.
 {{TABLE}}
 const TABLE_ON_CHIP: bool = {{TABLE_ON_CHIP}};
-// Per omnigram block of each slot: the seed pixels' windows' pixels in it.
-@group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS>>;
-// Per omnigram block of each slot: the sorted values, the reverse map from
-// ordinals to values.
-@group(0) @binding(6) var<storage, read_write> values: array<array<u32, BLOCK>>;
-// Per omnigram block of each slot: the sorted pixels' coordinates.
-@group(0) @binding(7) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
+// Per omnigram block of each slot: the seed pixels' windows' pixels in it, as
+// 16-bit counts, two seeds' to a word, the even seed's in the low half.
+@group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS / 2u>>;
+// Per omnigram block of each slot: the sorted pixels' coordinates. A result's
+// value is read back from the input at its pixel, rather than kept here.
+@group(0) @binding(6) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
 // Per slot: the ordinal block of each input tile pixel, in rows of the
-// radius's input tile.
-@group(0) @binding(8) var<storage, read_write> ordinal: array<u32>;
+// radius's input tile, 16 bits each, two pixels side by side to a word, the
+// left one's in the low half.
+@group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
 
 // A window's pivot, as the crate's `Pivot`: the omnigram block its search
 // starts from, and how many of its pixels are in the blocks below.
@@ -143,7 +148,7 @@ struct Tile {
     in_origin: vec2<i32>,
     channel: u32,
     radius: u32,
-    // Its slot in `table`, and where its blocks of `histograms`, `values` and
+    // Its slot in `table`, and where its blocks of `histograms` and
     // `omnigram` and its pixels of `ordinal` start.
     slot: u32,
     first_block: u32,
@@ -187,8 +192,24 @@ fn ordinal_index(pixel: vec2<u32>) -> u32 {
     return tile.first_pixel + pixel.y * dims.in_tile + pixel.x;
 }
 
+// The ordinal block of input tile pixel `pixel`.
+fn read_ordinal(pixel: vec2<u32>) -> u32 {
+    let index = ordinal_index(pixel);
+    return extractBits(ordinal[index / 2u], index % 2u * HALF_BITS, HALF_BITS);
+}
+
 fn pack_coord(pixel: vec2<u32>) -> u32 {
     return insertBits(pixel.x, pixel.y, COORD_BITS, COORD_BITS);
+}
+
+// The value of the pixel of an `omnigram` entry.
+fn entry_value(entry: u32) -> u32 {
+    return read_input(unpack_coord(entry));
+}
+
+// Seed `seed`'s count in a word of `histograms`.
+fn seed_count(word: u32, seed: u32) -> u32 {
+    return extractBits(word, seed % 2u * HALF_BITS, HALF_BITS);
 }
 
 fn unpack_coord(coord: u32) -> vec2<u32> {
@@ -285,7 +306,7 @@ fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
             (*pivot).block += 1u;
         }
     }
-    return values[tile.first_block + (*pivot).block][mask_nth_set_bit(mask, rank - (*pivot).count)];
+    return entry_value(omnigram[tile.first_block + (*pivot).block][mask_nth_set_bit(mask, rank - (*pivot).count)]);
 }
 
 // Where seed number `seed` is on the seed grid.
@@ -320,8 +341,8 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
         let line = origin + across * (k - radius);
         let leading = vec2<u32>(line + step * (half_chord + 1));
         let trailing = vec2<u32>(line - step * half_chord);
-        (*pivot).count += u32(ordinal[ordinal_index(leading)] < (*pivot).block);
-        (*pivot).count -= u32(ordinal[ordinal_index(trailing)] < (*pivot).block);
+        (*pivot).count += u32(read_ordinal(leading) < (*pivot).block);
+        (*pivot).count -= u32(read_ordinal(trailing) < (*pivot).block);
     }
 }
 
@@ -457,22 +478,27 @@ fn main(
     // Places each pixel, and writes its block to the ordinal image as it goes:
     // each pixel's block in the omnigram, unquantized, as in the crate. The
     // CUDA code clamps blocks to the 256 around those that can hold results,
-    // to fit bytes, but a word per pixel holds any. Pixels outside every
-    // window are left as they are, since nothing reads them.
-    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
-        let i = round * WORKGROUP + lid;
-        if i >= pixels {
+    // to fit bytes, but 16 bits hold any. A thread places a pair of pixels
+    // side by side, and writes their word of the ordinal image whole. Pixels
+    // outside every window get block 0, since nothing reads them.
+    for (var round = 0u; round < PAIR_ROUNDS; round++) {
+        let pair = round * WORKGROUP + lid;
+        if pair >= pixels / 2u {
             break;
         }
-        let pixel = vec2<u32>(i % in_tile, i / in_tile);
-        if covered(pixel) {
-            let value = read_input(pixel);
-            let at = atomicAdd(&counts[value], 1u);
-            let block = at >> SHIFT;
-            omnigram[tile.first_block + block][at % BLOCK] = pack_coord(pixel);
-            values[tile.first_block + block][at % BLOCK] = value;
-            ordinal[ordinal_index(pixel)] = block;
+        var blocks = 0u;
+        for (var half = 0u; half < 2u; half++) {
+            let i = 2u * pair + half;
+            let pixel = vec2<u32>(i % in_tile, i / in_tile);
+            if covered(pixel) {
+                let value = read_input(pixel);
+                let at = atomicAdd(&counts[value], 1u);
+                let block = at >> SHIFT;
+                omnigram[tile.first_block + block][at % BLOCK] = pack_coord(pixel);
+                blocks |= block << (half * HALF_BITS);
+            }
         }
+        ordinal[(tile.first_pixel + 2u * pair) / 2u] = blocks;
     }
     // As in the crate, the last block is padded with the tile's corner, which
     // no window covers: fewer than a block's pixels.
@@ -518,8 +544,8 @@ fn main(
             if x >= row.x + diameter - inset {
                 break;
             }
-            let block = ordinal[ordinal_index(vec2<u32>(x, row.y))];
-            atomicAdd(&histograms[tile.first_block + block][seed], 1u);
+            let block = read_ordinal(vec2<u32>(x, row.y));
+            atomicAdd(&histograms[tile.first_block + block][seed / 2u], 1u << (seed % 2u * HALF_BITS));
         }
     }
     storageBarrier();
@@ -540,7 +566,7 @@ fn main(
         if block >= part_end {
             break;
         }
-        part_sum += atomicLoad(&histograms[tile.first_block + block][seed_index]);
+        part_sum += seed_count(atomicLoad(&histograms[tile.first_block + block][seed_index / 2u]), seed_index);
     }
     partial_sums[lid] = part_sum;
     workgroupBarrier();
@@ -554,7 +580,7 @@ fn main(
     if below < rank && rank <= below + part_sum {
         var pivot = Pivot(part_start, below);
         for (var j = 0u; j < MAX_PER_PART; j++) {
-            let n = atomicLoad(&histograms[tile.first_block + pivot.block][seed_index]);
+            let n = seed_count(atomicLoad(&histograms[tile.first_block + pivot.block][seed_index / 2u]), seed_index);
             if pivot.count + n >= rank {
                 break;
             }
@@ -564,17 +590,22 @@ fn main(
         let seed = seed_at(seed_index);
         let out = seed_output(seed);
         let mask = block_mask(pivot.block, vec2<i32>(out + radius));
-        write_output(out, values[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]);
+        write_output(out, entry_value(omnigram[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]));
         seed_rows[seed.y][out.x] = pivot;
     }
-    // Clears the thread's part of the histogram for the next tile, now that
-    // the thread is done with it.
-    for (var j = 0u; j < MAX_PER_PART; j++) {
-        let block = part_start + j;
-        if block >= part_end {
-            break;
+    // Clears the thread's part of the histogram for the next tile, once every
+    // thread is done with it: the even seed's threads clear the word their
+    // seed shares with the next.
+    workgroupBarrier();
+    storageBarrier();
+    if seed_index % 2u == 0u {
+        for (var j = 0u; j < MAX_PER_PART; j++) {
+            let block = part_start + j;
+            if block >= part_end {
+                break;
+            }
+            atomicStore(&histograms[tile.first_block + block][seed_index / 2u], 0u);
         }
-        atomicStore(&histograms[tile.first_block + block][seed_index], 0u);
     }
     workgroupBarrier();
 

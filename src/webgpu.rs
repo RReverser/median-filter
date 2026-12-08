@@ -17,16 +17,19 @@
 //! - **Global memory instead of shared memory** for the ordinal image, the
 //!   seed pixels' histograms and the 16-bit sort's table. WebGPU only
 //!   promises 16 KiB of workgroup memory, and an input tile's ordinal image
-//!   takes up to 64 KiB. Workgroup memory also limits how many workgroups a
+//!   takes more at most radii. Workgroup memory also limits how many workgroups a
 //!   GPU keeps resident: the histograms, which fit at small radii, cut that
 //!   by half or more and cost more than they save, in Chrome and natively.
 //!   The 8-bit table, of 1 KiB, stays in workgroup memory.
 //! - **256 threads per workgroup**, the most WebGPU promises, each taking
 //!   several of the CUDA code's threads' windows in turn.
-//! - **No 8- or 16-bit storage**, so values, coordinates and ordinals take a
-//!   32-bit word each. The image's samples stay packed into words as its
-//!   bytes are, both ways, so the shader unpacks them and ORs its results
-//!   in.
+//! - **No 8- or 16-bit storage**, so the shader packs 16-bit fields into
+//!   words itself: two pixels' ordinals, and two seeds' counts in the seeds'
+//!   histograms. That halves their scratch memory, and so the reads from the
+//!   GPU's memory that bound the filter at large radii. The sorted
+//!   pixels keep only their coordinates, and a result's value is read back
+//!   from the image. The image's samples stay packed into words as its bytes
+//!   are, both ways, so the shader unpacks them and ORs its results in.
 //!
 //! It also takes those of the crate's changes to the reference that GPUs
 //! benefit from, as `DEVELOPMENT.md` lists them:
@@ -83,7 +86,6 @@ use crate::MAX_RADIUS;
 use crate::filter::MedianFilter;
 use crate::kernel::CircularKernel;
 use crate::ordinal::OrdinalType;
-
 /// The most memory a scratch buffer is given, whatever the device allows.
 const SCRATCH_BUDGET: u64 = 128 << 20;
 
@@ -397,7 +399,6 @@ impl GpuFilter {
                 storage(5, false),
                 storage(6, false),
                 storage(7, false),
-                storage(8, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -794,9 +795,10 @@ impl Plan {
         }
     }
 
-    /// Words per tile of `table`, `histograms`, `values`, `omnigram` and
-    /// `ordinal`: none of `table` where it's in workgroup memory.
-    fn scratch_words_per_tile(&self) -> [u64; 5] {
+    /// Words per tile of `table`, `histograms`, `omnigram` and `ordinal`:
+    /// none of `table` where it's in workgroup memory, and two seeds' counts
+    /// or two pixels' ordinals to a word.
+    fn scratch_words_per_tile(&self) -> [u64; 4] {
         let blocks = u64::from(self.dims.num_blocks);
         let block = 1 << self.variant.shift;
         let sample_bits = self.variant.sample_bits;
@@ -806,10 +808,9 @@ impl Plan {
             } else {
                 1 << sample_bits
             },
-            blocks * u64::from(self.variant.seeds()),
+            blocks * u64::from(self.variant.seeds()) / 2,
             blocks * block,
-            blocks * block,
-            u64::from(self.dims.in_tile).pow(2),
+            u64::from(self.dims.in_tile).pow(2) / 2,
         ]
     }
 }

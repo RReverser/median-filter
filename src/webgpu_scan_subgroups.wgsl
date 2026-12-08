@@ -144,5 +144,5 @@ fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 
     if !busy {
         return 0u;
     }
-    return values[tile.first_block + (*pivot).block][nth_set_bit(mask, rank - (*pivot).count)];
+    return entry_value(omnigram[tile.first_block + (*pivot).block][nth_set_bit(mask, rank - (*pivot).count)]);
 }
