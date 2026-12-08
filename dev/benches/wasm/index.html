@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Median filter: JavaScript benchmark</title>
+<script type="importmap">
+  { "imports": { "wasm-feature-detect": "/node_modules/wasm-feature-detect/dist/esm/index.js" } }
+</script>
+<script type="module">
+  // Times `percentileFilter` from the `js/index.js` under `?root=` on
+  // `dev/examples/rincon.png`, as RGBA `ImageData`, `?runs=` times after one
+  // to warm up at each radius in `?radii=`, the same way a page calls it:
+  // through its worker, the image copied there and the result back. A page
+  // times one build, so that no other build's thread pool competes for the
+  // processor; see `run.js`.
+  try {
+    const params = new URLSearchParams(location.search);
+    const radii = params.get('radii').split(',').map(Number);
+    const runs = Number(params.get('runs'));
+    const { default: percentileFilter } = await import(`${params.get('root')}js/index.js`);
+
+    const bitmap = await createImageBitmap(await (await fetch('/dev/examples/rincon.png')).blob());
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    const image = context.getImageData(0, 0, bitmap.width, bitmap.height);
+
+    const lines = [];
+    for (const radius of radii) {
+      // The warm-up's output, hashed (FNV-1a), to compare builds by.
+      let hash = 0x811c9dc5;
+      for (const value of (await percentileFilter(image, radius)).data) {
+        hash = Math.imul(hash ^ value, 0x01000193);
+      }
+      const times = [];
+      for (let run = 0; run < runs; run++) {
+        const start = performance.now();
+        await percentileFilter(image, radius);
+        times.push(performance.now() - start);
+      }
+      lines.push({ radius, times, hash: hash >>> 0 });
+    }
+
+    // What the workers hold, the filter's and its thread pool's, with the
+    // module's memory, which only grows, so is the most it used.
+    const { breakdown } = await performance.measureUserAgentSpecificMemory();
+    const memory = breakdown
+      .filter(({ attribution }) => attribution.some(({ scope }) => scope !== 'Window'))
+      .reduce((sum, { bytes }) => sum + bytes, 0);
+    window.results = {
+      threads: navigator.hardwareConcurrency,
+      size: [image.width, image.height],
+      lines,
+      memory,
+    };
+  } catch (error) {
+    window.results = { error: String(error?.stack ?? error) };
+  }
+</script>
