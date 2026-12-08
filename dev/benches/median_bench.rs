@@ -1,4 +1,4 @@
-use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group};
 #[cfg(feature = "itk")]
 use image::{ImageBuffer, Luma};
 use median_filter::median_filter;
@@ -200,5 +200,32 @@ fn itk_median<P: ItkPixel>(image: &ImageBuffer<Luma<P>, Vec<P>>, radius: u32) ->
     out
 }
 
+/// Under Emscripten, mounts the browser's origin private file system where
+/// Criterion saves its results, `target/criterion` from the root, which
+/// otherwise only lasts as long as the page, for the next run to compare with.
+/// The `runner` in `.cargo/config.toml` keeps Chrome's profile between runs.
+#[cfg(target_os = "emscripten")]
+fn keep_results() {
+    unsafe extern "C" {
+        fn wasmfs_create_opfs_backend() -> *mut std::ffi::c_void;
+        fn wasmfs_create_directory(
+            path: *const std::ffi::c_char,
+            mode: u32,
+            backend: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    // SAFETY: a C string, and a backend the call before makes.
+    let status = unsafe {
+        wasmfs_create_directory(c"/target".as_ptr(), 0o777, wasmfs_create_opfs_backend())
+    };
+    assert_eq!(status, 0, "failed to mount the origin private file system");
+}
+
+fn main() {
+    #[cfg(target_os = "emscripten")]
+    keep_results();
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
+
 criterion_group!(benches, bench_median);
-criterion_main!(benches);
