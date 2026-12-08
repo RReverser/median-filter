@@ -289,7 +289,9 @@ impl GpuFilter {
     /// Returns [`GpuError::Adapter`] or [`GpuError::Device`] if there's no
     /// suitable GPU.
     pub async fn new() -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // With wgpu's environment variables, such as `WGPU_BACKEND`, to pick a backend.
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -364,6 +366,12 @@ impl GpuFilter {
             pipeline_layout,
             pipelines: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The device the filter runs on.
+    #[must_use]
+    pub const fn device(&self) -> &wgpu::Device {
+        &self.device
     }
 
     fn pipeline(&self, variant: Variant) -> wgpu::ComputePipeline {

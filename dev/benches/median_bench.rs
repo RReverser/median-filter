@@ -10,10 +10,59 @@ use std::hint::black_box;
 static ALLOC: MiMalloc = MiMalloc;
 
 #[cfg(feature = "webgpu")]
-static GPU: std::sync::LazyLock<median_filter::webgpu::GpuFilter> =
-    std::sync::LazyLock::new(|| {
-        pollster::block_on(median_filter::webgpu::GpuFilter::new()).expect("a GPU adapter")
-    });
+thread_local! {
+    /// The device, on the thread that times it: a browser's WebGPU objects
+    /// stay on the thread that made them.
+    static GPU: &'static median_filter::webgpu::GpuFilter = {
+        let gpu = block_on(median_filter::webgpu::GpuFilter::new()).expect("a GPU adapter");
+        // Which GPU, or software renderer, the times are of, and what it
+        // granted, which sizes the filter's batches and picks its scan.
+        let device = gpu.device();
+        let limits = device.limits();
+        eprintln!(
+            "WebGPU adapter: {:?}\nWebGPU features: {:?}, storage binding {} B, buffer {} B",
+            device.adapter_info(),
+            device.features(),
+            limits.max_storage_buffer_binding_size,
+            limits.max_buffer_size,
+        );
+        Box::leak(Box::new(gpu))
+    };
+}
+
+#[cfg(all(feature = "webgpu", not(target_os = "emscripten")))]
+use pollster::block_on;
+
+/// Waits for `future`. In a browser, WebGPU's results arrive on this
+/// thread's event loop, which `pollster` would never let run, so this
+/// suspends the Wasm instead, with JSPI, until the future's waker runs; see
+/// `jspi.js`.
+#[cfg(all(feature = "webgpu", target_os = "emscripten"))]
+fn block_on<F: Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    unsafe extern "C" {
+        fn median_bench_wait();
+        fn median_bench_wake();
+    }
+    struct JsWaker;
+    impl Wake for JsWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            // SAFETY: a function of `jspi.js`, with no arguments.
+            unsafe { median_bench_wake() }
+        }
+    }
+    let waker = Waker::from(std::sync::Arc::new(JsWaker));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        // SAFETY: as above.
+        unsafe { median_bench_wait() }
+    }
+}
 
 fn bench_median(c: &mut Criterion) {
     // Load fixed example image from repository
@@ -70,33 +119,50 @@ fn bench_median(c: &mut Criterion) {
             let (mut image, clip) = (img_u16.clone(), clip.clone());
             Box::new(move || clip.apply(black_box(&mut image)))
         });
-        // The WebGPU prototype, with its uploads and readback.
+        // The WebGPU prototype, with its uploads and readback, checked against
+        // this crate's output first, as on the device it's timed on.
         #[cfg(feature = "webgpu")]
-        bench("webgpu", None, &|| {
+        let check_gpu_u8 = || {
+            let (mut ours, mut gpu_out) = (img_u8.clone(), img_u8.clone());
+            median_filter(&mut ours, r).unwrap();
+            block_on(GPU.with(|gpu| *gpu).median_filter(&mut gpu_out, r)).unwrap();
+            assert!(gpu_out == ours, "WebGPU, 8 bits, r={r}");
+        };
+        #[cfg(feature = "webgpu")]
+        let check_gpu_u16 = || {
+            let (mut ours, mut gpu_out) = (img_u16.clone(), img_u16.clone());
+            median_filter(&mut ours, r).unwrap();
+            block_on(GPU.with(|gpu| *gpu).median_filter(&mut gpu_out, r)).unwrap();
+            assert!(gpu_out == ours, "WebGPU, 16 bits, r={r}");
+        };
+        #[cfg(feature = "webgpu")]
+        bench("webgpu", Some(&check_gpu_u8), &|| {
             let mut image = img_u8.clone();
             Box::new(move || {
-                pollster::block_on(GPU.median_filter(black_box(&mut image), r)).unwrap();
+                let gpu = GPU.with(|gpu| *gpu);
+                block_on(gpu.median_filter(black_box(&mut image), r)).unwrap();
             })
         });
         #[cfg(feature = "webgpu")]
-        bench("webgpu_u16", None, &|| {
+        bench("webgpu_u16", Some(&check_gpu_u16), &|| {
             let mut image = img_u16.clone();
             Box::new(move || {
-                pollster::block_on(GPU.median_filter(black_box(&mut image), r)).unwrap();
+                let gpu = GPU.with(|gpu| *gpu);
+                block_on(gpu.median_filter(black_box(&mut image), r)).unwrap();
             })
         });
         #[cfg(feature = "itk")]
-    bench(
-        "itk",
-        Some(&|| {
-            check_u8.call_once(|| {
-                let mut ours = img_u8.clone();
-                median_filter(&mut ours, r).unwrap();
-                check(img_u8, &ours, r);
-            })
-        }),
-        &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
-    );
+        bench(
+            "itk",
+            Some(&|| {
+                check_u8.call_once(|| {
+                    let mut ours = img_u8.clone();
+                    median_filter(&mut ours, r).unwrap();
+                    check(img_u8, &ours, r);
+                })
+            }),
+            &|| Box::new(move || drop(black_box(itk_median(img_u8, r)))),
+        );
         #[cfg(feature = "itk")]
         bench(
             "itk_u16",

@@ -10,6 +10,20 @@ fn main() {
         println!("cargo:rerun-if-changed=benches/itk");
     }
 
+    // The benchmark waits for WebGPU in a browser by suspending with JSPI;
+    // see `benches/jspi.js`.
+    #[cfg(feature = "webgpu")]
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "emscripten" {
+        let library = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("benches/jspi.js");
+        println!("cargo:rustc-link-arg-benches=-sJSPI");
+        println!(
+            "cargo:rustc-link-arg-benches=--js-library={}",
+            library.display()
+        );
+        println!("cargo:rerun-if-changed=benches/jspi.js");
+    }
+
     {
         // Checkouts that don't populate submodules (e.g. `git worktree add`) lack the C++ sources.
         if !std::path::Path::new("tests/abseil-cpp/CMakeLists.txt").exists() {
