@@ -1,11 +1,12 @@
 use std::any::type_name;
+use std::cmp::{max, min};
 use std::iter::{once, zip};
 
 use itertools::izip;
 
 use crate::arch::Arch;
 use crate::filter::MedianFilter;
-use crate::geometry::{PixelOffset, Vec2};
+use crate::geometry::{CircularRegion, PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
 use crate::omnigram::Omnigram;
 use crate::ordinal::OrdinalType;
@@ -22,10 +23,29 @@ pub struct OrdinalFilter<'a, A: Arch> {
     kernel: &'a CircularKernel,
     /// One-based position of the requested value within the window support.
     rank: u16,
+    /// Which of each window's values to select, from 0 for the smallest to 1
+    /// for the largest.
+    percentile: f32,
+    /// Where the tile lies in the image, if windows leave out the pixels
+    /// beyond its edges.
+    clip: Option<Clip>,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
     omnigram: &'a Omnigram<'a>,
     /// The processor's own ways of doing some steps.
     arch: A,
+}
+
+/// Which of a tile's input pixels are in an image whose windows hold only its
+/// own pixels: those from `first` to `last` on both axes. The rest are the
+/// tile's zero padding.
+#[derive(Debug, Clone, Copy)]
+pub struct Clip {
+    /// The image's first pixel, or the tile's first where the image starts
+    /// before the tile.
+    pub first: TileCoord,
+    /// The image's last pixel, or the tile's last where the image ends after
+    /// the tile.
+    pub last: TileCoord,
 }
 
 impl<'a, A: Arch> OrdinalFilter<'a, A> {
@@ -161,7 +181,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
             pivot: mut cur_pivot,
         } = O::solve_first_pixel(
             ordinal_input,
-            self.rank,
+            self.rank_at(first_region),
             self.omnigram,
             first_region,
             first_window,
@@ -188,7 +208,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
                 let ordinal_output = cur_pivot.as_mut().search_up_down(
                     region.kernel,
                     region.center,
-                    self.rank,
+                    self.rank_at(region),
                     self.omnigram,
                     self.arch,
                 );
@@ -224,7 +244,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
                 } = O::incorporate_forwarded_solution(
                     O::load(ordinal_input.row(target_y)[target_x]),
                     target,
-                    self.rank,
+                    self.rank_at(region),
                     self.omnigram,
                     region,
                     self.arch,
@@ -238,30 +258,91 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
         pivots.store(resumed);
     }
 
-    /// Creates scan state for the requested percentile of the kernel support.
+    /// Creates scan state for the requested percentile of the kernel support,
+    /// for a tile that lies in the image as `clip` says if its windows leave
+    /// out the pixels beyond the image's edges.
     ///
     /// Converts the percentile into a one-based rank within the circular window.
     pub fn new(
         kernel: &'a CircularKernel,
         percentile: f32,
+        clip: Option<Clip>,
         omnigram: &'a Omnigram,
         arch: A,
     ) -> Self {
         debug_assert!((0.0..=1.0).contains(&percentile));
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let rank = percentile.mul_add((kernel.support - 1) as f32, 1.5) as u16;
-
         Self {
             kernel,
-            rank,
+            rank: Self::percentile_rank(percentile, kernel.support),
+            percentile,
+            clip,
             omnigram,
             arch,
         }
+    }
+
+    /// The one-based rank of `percentile` among `count` values.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    const fn percentile_rank(percentile: f32, count: usize) -> u16 {
+        percentile.mul_add((count - 1) as f32, 1.5) as u16
+    }
+
+    /// The one-based rank to select in `region`'s window.
+    ///
+    /// A window that reaches past the edges of an image clipped to its own
+    /// pixels still holds the tile's zero padding there. Every padded zero
+    /// sorts at or below every pixel of the image, so the value at the
+    /// percentile of the `inside` pixels in the image is the item of rank
+    /// `outside + percentile_rank(inside)` of the whole window. The rank is
+    /// that of the whole support for a window inside the image.
+    ///
+    /// Inlined, with the windows across an edge left to
+    /// [`Self::clipped_rank`], so that every other pixel pays only for the
+    /// checks rather than for a call.
+    #[expect(clippy::inline_always, reason = "called for every output pixel")]
+    #[inline(always)]
+    fn rank_at(&self, region: CircularRegion) -> u16 {
+        let Some(clip) = self.clip else {
+            return self.rank;
+        };
+        let corner = region.corner();
+        if corner >= clip.first.0.to_usize()
+            && corner + self.kernel.diameter() <= clip.last.0.to_usize()
+        {
+            return self.rank;
+        }
+        self.clipped_rank(corner, clip)
+    }
+
+    /// The rank to select in the window whose bounding square's top left
+    /// corner is `corner`, which reaches past the image's edges, as
+    /// [`Self::rank_at`] says.
+    #[cold]
+    #[inline(never)]
+    fn clipped_rank(&self, Vec2([left, top]): Vec2<usize>, clip: Clip) -> u16 {
+        let (Vec2([first_x, first_y]), Vec2([last_x, last_y])) =
+            (clip.first.0.to_usize(), clip.last.0.to_usize());
+        // Each row of the window from its top, at the tile's row
+        // `top + offset`, and its span from the window's left, at the tile's
+        // columns `left + start` to `left + end`: the part of each in the
+        // image.
+        let inside: usize = self
+            .kernel
+            .row_spans()
+            .filter(|span| (first_y..=last_y).contains(&(top + span.offset)))
+            .map(|span| {
+                let (start, end) = span.extent.into_inner();
+                (min(left + end, last_x) + 1).saturating_sub(max(left + start, first_x))
+            })
+            .sum();
+        let outside = self.kernel.support - inside;
+        u16::try_from(outside + usize::from(Self::percentile_rank(self.percentile, inside)))
+            .expect("a rank within the window's support, which fits 16 bits")
     }
 
     /// Produces cardinal values for an ordinal tile and maintains its edge offsets.
@@ -393,7 +474,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
                 ordinal: pivot.search_up_down(
                     region.kernel,
                     region.center,
-                    self.rank,
+                    self.rank_at(region),
                     self.omnigram,
                     self.arch,
                 ),

@@ -131,7 +131,7 @@ impl Vec2<usize> {
 }
 
 /// The position of a pixel within its input tile.
-#[derive(Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Zeroable, Pod)]
 #[repr(transparent)]
 pub struct TileCoord(pub Vec2<u8>);
 
@@ -165,7 +165,7 @@ impl<'a> CircularRegion<'a> {
 
     /// Returns the top left corner of the region's bounding square.
     #[inline]
-    fn corner(self) -> Vec2<usize> {
+    pub fn corner(self) -> Vec2<usize> {
         self.center.0.to_usize() - self.kernel.radius
     }
 

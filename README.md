@@ -43,6 +43,8 @@ beyond the edges count as zero. It runs on Rayon's thread pool.
 
 `percentile_filter` also takes a percentile and picks that value of each
 window instead of the median: 0.0 for the smallest, 1.0 for the largest.
+`percentile_filter_with_edges` also takes `Edges::Clip`, so that each window
+holds only the image's own pixels instead of zeros beyond its edges.
 
 SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 another target CPU to use its instructions. The only check at run time is for
