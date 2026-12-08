@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::iter::zip;
 use std::ops::{Add, Sub};
@@ -17,6 +18,54 @@ impl<T> Vec2<T> {
     #[inline]
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Vec2<U> {
         Vec2(self.0.map(f))
+    }
+}
+
+/// Orders pairs along both axes at once, unlike arrays' lexicographic order:
+/// a pair is less than another if neither of its numbers is greater, and they
+/// aren't equal, and the two are unordered if their axes disagree. So `<=`
+/// and `>=` hold if they do on both axes, but `<` and `>` only need to hold on
+/// one of them.
+//
+// The operators compare the axes directly, rather than through `partial_cmp`,
+// whose orderings take branches to combine, and with `&`, which leaves the
+// compiler one branch per comparison where `&&` gets it to carry some of
+// them in flags to test later.
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "`&` compiles to less code here; see above"
+)]
+impl<T: PartialOrd> PartialOrd for Vec2<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let Self([x, y]) = self;
+        let Self([other_x, other_y]) = other;
+        match (x.partial_cmp(other_x)?, y.partial_cmp(other_y)?) {
+            (Ordering::Equal, ordering) | (ordering, Ordering::Equal) => Some(ordering),
+            (x, y) => (x == y).then_some(x),
+        }
+    }
+
+    #[inline]
+    fn le(&self, other: &Self) -> bool {
+        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
+        (x <= other_x) & (y <= other_y)
+    }
+
+    #[inline]
+    fn ge(&self, other: &Self) -> bool {
+        let (Self([x, y]), Self([other_x, other_y])) = (self, other);
+        (x >= other_x) & (y >= other_y)
+    }
+
+    #[inline]
+    fn lt(&self, other: &Self) -> bool {
+        self.le(other) & (self != other)
+    }
+
+    #[inline]
+    fn gt(&self, other: &Self) -> bool {
+        self.ge(other) & (self != other)
     }
 }
 
@@ -130,5 +179,45 @@ impl<'a> CircularRegion<'a> {
     #[inline]
     pub fn coord_at(self, offset: PixelOffset) -> TileCoord {
         TileCoord((self.corner() + offset.0.to_usize()).to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use super::Vec2;
+
+    #[test]
+    fn orders_both_axes() {
+        let cases = [
+            ([1, 2], [1, 2], Some(Ordering::Equal)),
+            ([1, 2], [2, 3], Some(Ordering::Less)),
+            ([1, 2], [1, 3], Some(Ordering::Less)),
+            ([2, 3], [1, 3], Some(Ordering::Greater)),
+            ([0, 9], [1, 0], None),
+            ([1, 0], [0, 9], None),
+            // `>=` and `<=` hold only on both axes, as the clip checks need.
+            ([4, 6], [5, 5], None),
+            ([3, 6], [3, 5], Some(Ordering::Greater)),
+        ];
+        for (a, b, ordering) in cases {
+            let (a, b) = (Vec2(a), Vec2(b));
+            assert_eq!(a.partial_cmp(&b), ordering, "{a:?} against {b:?}");
+            // The operators, which compare the axes directly, agree.
+            let is = |orderings: &[Ordering]| ordering.is_some_and(|o| orderings.contains(&o));
+            assert_eq!(a < b, is(&[Ordering::Less]), "{a:?} < {b:?}");
+            assert_eq!(
+                a <= b,
+                is(&[Ordering::Less, Ordering::Equal]),
+                "{a:?} <= {b:?}"
+            );
+            assert_eq!(a > b, is(&[Ordering::Greater]), "{a:?} > {b:?}");
+            assert_eq!(
+                a >= b,
+                is(&[Ordering::Greater, Ordering::Equal]),
+                "{a:?} >= {b:?}"
+            );
+        }
     }
 }
