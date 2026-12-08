@@ -50,6 +50,13 @@
 //!
 //! Tiles are filtered in batches whose scratch memory fits the device's
 //! limits. The output matches [`crate::percentile_filter`]'s.
+#![cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        clippy::future_not_send,
+        reason = "a browser's WebGPU objects stay on the thread that made them"
+    )
+)]
 
 use std::collections::HashMap;
 use std::error::Error;

@@ -28,7 +28,10 @@ itertools = "0.15.0"
 tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
 atomic-waker = "1.1.2"
-wgpu = { version = "31.0.1", optional = true }
+# gfx-rs/wgpu#10515, which gives Emscripten builds the WebGPU backend, with
+# its callbacks built for Emscripten's unwinding panics. Without `gles`, a
+# default that still asks for `wgpu-core` under Emscripten.
+wgpu = { git = "https://github.com/RReverser/wgpu", branch = "emscripten", optional = true, default-features = false, features = ["std", "wgsl", "webgpu", "dx12", "metal", "vulkan"] }
 futures-channel = { version = "0.3.34", optional = true }
 
 [features]

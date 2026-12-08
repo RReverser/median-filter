@@ -4,7 +4,12 @@
 //! ```bash
 //! cargo test --release -p median-filter-dev --features webgpu --test webgpu
 //! ```
-#![cfg(feature = "webgpu")]
+//!
+//! Not under Emscripten: the tests block on `pollster`, which never lets the
+//! browser's event loop deliver WebGPU's results, and share one device across
+//! threads, which a browser's isn't. The benchmark checks the output there
+//! instead, before timing.
+#![cfg(all(feature = "webgpu", not(target_os = "emscripten")))]
 
 use image::{ImageBuffer, Luma, Pixel, Primitive, Rgba};
 use median_filter::percentile_filter;
