@@ -383,7 +383,12 @@ impl GpuFilter {
         let filtered = filtered as usize;
         for (i, (sample, &value)) in samples.iter_mut().zip(&result).enumerate() {
             if i % channels < filtered {
-                *sample = from_u32(value);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the shader writes the image's own samples"
+                )]
+                let value = value as u16;
+                *sample = P::Subpixel::from_pixel_value(value);
             }
         }
         Ok(())
@@ -603,16 +608,6 @@ fn pack<S: OrdinalType>(samples: &[S]) -> Vec<u32> {
             })
         })
         .collect()
-}
-
-/// A sample from the shader's word, which holds one of `S`'s width.
-#[expect(clippy::cast_possible_truncation)]
-fn from_u32<S: OrdinalType>(value: u32) -> S {
-    if size_of::<S>() == 1 {
-        bytemuck::cast_slice::<u8, S>(&[value as u8])[0]
-    } else {
-        bytemuck::cast_slice::<u16, S>(&[value as u16])[0]
-    }
 }
 
 /// Resolves when a buffer mapping's callback runs.
