@@ -24,13 +24,16 @@
 //! benefit from, as `DEVELOPMENT.md` lists them:
 //!
 //! - **Tile size from the crate's cost model**, rather than the CUDA code's
-//!   32 or 64 pixels, with a grid of seed pixels that spreads out, and has
-//!   fewer rows, as tiles grow. Coordinates of 16 bits leave the input tile
-//!   no 256-pixel limit, so the radius goes up to the crate's
-//!   [`MAX_RADIUS`].
+//!   32 or 64 pixels, with seed rows and omnigram blocks picked for the
+//!   least work on a workgroup's busiest thread. Coordinates of 16 bits
+//!   leave the input tile no 256-pixel limit, so the radius goes up to the
+//!   crate's [`MAX_RADIUS`].
 //! - **A 16-bit sort over the tile's value range** alone, not every value's
 //!   entry in the table.
-//! - **Unquantized ordinals**, where the CUDA code clamps them to bytes.
+//! - **Unquantized ordinals**, where the CUDA code clamps them to bytes, so
+//!   blocks needn't grow to keep a tile within 256 of them: a thread tests a
+//!   block's pixels one by one, so they're as small as a word of the
+//!   windows' bitmasks.
 //! - **Seeds solved from their windows' pixels** in the ordinal image,
 //!   rather than from every pixel of the tile.
 //! - **Searches as the crate's**, in one direction per window.
