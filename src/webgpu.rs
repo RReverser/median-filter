@@ -119,8 +119,9 @@ impl Variant {
     #[expect(clippy::cast_possible_truncation, reason = "it's 8")]
     const SEED_COLUMNS: u32 = MedianFilter::TILE_SIDE_ALIGNMENT as u32;
 
-    /// Bytes of workgroup memory the shader's `row_pivots` and `row_counts`
-    /// take per column of a seed row, and its other workgroup arrays take.
+    /// Bytes of workgroup memory the shader's `seed_rows` take per column of
+    /// a seed row, a `Pivot` of two words, and its other workgroup arrays
+    /// take.
     const ROW_BYTES: u32 = 2 * 4;
     const FIXED_BYTES: u32 = Self::workgroup() * 4;
 
