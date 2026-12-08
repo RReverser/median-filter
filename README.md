@@ -102,8 +102,8 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ### Performance
 
-The same benchmarks, built for WebAssembly with SIMD and threads and run
-in headless Chrome 158 on the same machine. The C++ code is built with
+The same benchmarks, built for WebAssembly with relaxed SIMD and threads and
+run in headless Chrome 158 on the same machine. The C++ code is built with
 [Emscripten](https://emscripten.org), which translates its AVX2 intrinsics
 to WebAssembly SIMD:
 
@@ -118,10 +118,10 @@ config:
 xychart
   x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
   y-axis "Time (ms)" 0 --> 250
-  line "median-filter, 8-bit" [50.4, 47.7, 53.8, 71.6, 91.0, 158.8]
-  line "C++, 8-bit" [58.0, 50.8, 57.0, 62.2, 104.5, 178.5]
-  line "median-filter, 16-bit" [64.3, 57.7, 60.9, 70.2, 102.5, 172.4]
-  line "C++, 16-bit" [79.9, 68.4, 74.4, 82.4, 111.2, 219.3]
+  line "median-filter, 8-bit" [39.9, 39.8, 46.9, 52.1, 69.9, 133.4]
+  line "C++, 8-bit" [50.0, 48.8, 55.6, 62.7, 99.0, 164.9]
+  line "median-filter, 16-bit" [49.7, 46.3, 48.5, 57.3, 72.6, 144.8]
+  line "C++, 16-bit" [67.7, 66.4, 64.8, 69.7, 111.5, 206.2]
 ```
 
 ## How it works
