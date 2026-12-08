@@ -232,8 +232,11 @@ RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features med
 ```
 
 The benchmarks run in headless Chrome as well, with the C++ reference built
-by Emscripten, as for the tests. emrun passes the arguments in the page's
-address, so they can't contain `&`, `#` or `%`:
+by Emscripten, as for the tests. Criterion saves its results in the
+browser's origin private file system, in Chrome's profile in `/tmp`, and
+compares each run with the one before, until that profile is deleted.
+emrun passes the arguments in the page's address, so they can't contain
+`&`, `#` or `%`:
 
 ```bash
 cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --bench median_bench -- "rust|cpp"

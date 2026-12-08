@@ -36,7 +36,8 @@ build-std = ["panic_abort", "std"]
 # containers, and logs only fatal errors, as it otherwise prints dozens
 # among the output, and one more for each line. It keeps one profile in
 # `/tmp` rather than make a new one each run, which it can't delete when
-# emrun closes it.
+# emrun closes it, and the benchmarks save Criterion's results in that
+# profile's origin private file system for the next run to compare with.
 [target.wasm32-unknown-emscripten]
 runner = [
     "emrun",
