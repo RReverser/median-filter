@@ -13,7 +13,12 @@
 //!   window its block's bits; any other searches each window on its own
 //!   thread. The sort's prefix sum uses subgroups too.
 //! - **A counting sort instead of CUB's segmented radix sort**, within the
-//!   same workgroup: 8- or 16-bit values fit a table indexed by value.
+//!   same workgroup: 8- or 16-bit values fit a table indexed by value. A
+//!   16-bit tile of fewer pixels than half the table's entries is sorted a
+//!   byte at a time instead, in two stable passes whose table of a byte's
+//!   values stays in workgroup memory, with subgroups ranking each round's
+//!   pixels where the device has them: two more passes over the pixels cost
+//!   less there than a walk over every 16-bit value.
 //! - **Global memory instead of shared memory** for the ordinal image, the
 //!   seed pixels' histograms and the 16-bit sort's table. WebGPU only
 //!   promises 16 KiB of workgroup memory, and an input tile's ordinal image
@@ -132,6 +137,9 @@ impl Error for GpuError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Variant {
     sample_bits: u32,
+    /// Whether tiles are sorted a byte at a time, in two passes, as
+    /// `Variant::radix` picks.
+    radix: bool,
     out_tile: u32,
     shift: u32,
     seed_rows: u32,
@@ -148,21 +156,46 @@ impl Variant {
     /// take.
     const ROW_BYTES: u32 = 2 * 4;
     /// `partial_sums`, a word per thread, and the words of `highest`,
-    /// `lowest_below_top` and the subgroup scan's `subgroups_seen`.
-    const FIXED_BYTES: u32 = Self::workgroup() * 4 + 3 * 4;
+    /// `lowest_below_top` and the subgroup scan's `subgroups_seen`,
+    /// `full_subgroups` and `all_full`.
+    const FIXED_BYTES: u32 = Self::workgroup() * 4 + 5 * 4;
 
-    /// Whether the counting sort's table for `sample_bits`, a word per value,
-    /// goes in workgroup memory: where it fits what WebGPU promises beside
-    /// the other workgroup arrays, as the 8-bit one's 1 KiB does and the
-    /// 16-bit one's 256 KiB doesn't. Its atomics then stay on chip, and so
-    /// does each workgroup, which a larger array would keep fewer of resident.
-    const fn table_on_chip(sample_bits: u32) -> bool {
-        Self::table_bytes(sample_bits) + Self::FIXED_BYTES
+    /// Whether a tile of `elements` sorted pixels of `sample_bits` is sorted a
+    /// byte at a time, in two stable passes, rather than by one pass over a
+    /// table of every value. Both sorts count and place the tile's pixels,
+    /// a round of the workgroup per `WORKGROUP` of them; the byte at a time
+    /// takes two such passes more, and the table a walk over all its entries
+    /// to sum, fill and clear them, a round per `WORKGROUP` of them. With a
+    /// round costing either sort about the same, a memory access per thread,
+    /// the passes cost less while `2 * elements` is below the table's
+    /// entries, whatever the workgroup's size. A table of a byte's values is
+    /// no larger than the workgroup, so 8-bit samples take the one pass.
+    const fn radix(sample_bits: u32, elements: u32) -> bool {
+        sample_bits > 8 && 2 * elements < 1 << sample_bits
+    }
+
+    /// Whether the counting sort's table, a word per value, goes in workgroup
+    /// memory: where it fits what WebGPU promises beside the other workgroup
+    /// arrays, as the 8-bit one's 1 KiB and the two-pass sort's byte's table
+    /// do. Its atomics then stay on chip, and so does each workgroup, which a
+    /// larger array would keep fewer of resident.
+    const fn table_on_chip(sample_bits: u32, radix: bool) -> bool {
+        Self::table_bytes(sample_bits, radix) + Self::FIXED_BYTES
             <= wgpu::Limits::defaults().max_compute_workgroup_storage_size
     }
 
-    const fn table_bytes(sample_bits: u32) -> u32 {
-        4 << sample_bits
+    const fn table_bytes(sample_bits: u32, radix: bool) -> u32 {
+        if radix { 4 << 8 } else { 4 << sample_bits }
+    }
+
+    /// Bytes of the two-pass sort's `round_digits`, a word per thread, and
+    /// `round_counts`, two words per digit value: a word each without it.
+    const fn radix_bytes(radix: bool) -> u32 {
+        if radix {
+            Self::workgroup() * 4 + (4 << 8) * 2
+        } else {
+            2 * 4
+        }
     }
 
     /// Bytes of the shader's `occupied`, a bit per group of the table: groups
@@ -176,13 +209,25 @@ impl Variant {
 
     /// Bytes of workgroup memory besides the seed rows, with the table where
     /// it's on chip.
-    const fn fixed_bytes(sample_bits: u32) -> u32 {
-        let fixed = Self::FIXED_BYTES + Self::occupied_bytes(sample_bits);
-        if Self::table_on_chip(sample_bits) {
-            fixed + Self::table_bytes(sample_bits)
+    const fn fixed_bytes(sample_bits: u32, radix: bool) -> u32 {
+        let fixed =
+            Self::FIXED_BYTES + Self::occupied_bytes(sample_bits) + Self::radix_bytes(radix);
+        if Self::table_on_chip(sample_bits, radix) {
+            fixed + Self::table_bytes(sample_bits, radix)
         } else {
             fixed
         }
+    }
+
+    /// Pixels of an input tile of side `in_tile` that some window of `kernel`
+    /// covers: the omnigram's length. The rows nearer its edges than the
+    /// radius are inset as the window's are, so it loses what the window's
+    /// bounding square does around the window.
+    fn elements(in_tile: u32, kernel: &CircularKernel) -> u32 {
+        let window = (kernel.diameter() + 1).pow(2);
+        in_tile * in_tile
+            - u32::try_from(window - kernel.support)
+                .expect("a window's corners are fewer than an input tile's pixels")
     }
 
     /// The shader's `WORKGROUP`: the most threads WebGPU promises.
@@ -201,17 +246,22 @@ impl Variant {
         let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
         let sample_bits = 8 * size_of::<C>() as u32;
         // As large as a seed row's pivots and counts leave room for in the
-        // workgroup memory WebGPU promises.
-        let largest = (wgpu::Limits::defaults().max_compute_workgroup_storage_size
-            - Self::fixed_bytes(sample_bits))
+        // workgroup memory WebGPU promises, with the sort that takes the most.
+        let most_fixed =
+            Self::fixed_bytes(sample_bits, false).max(Self::fixed_bytes(sample_bits, true));
+        let largest = (wgpu::Limits::defaults().max_compute_workgroup_storage_size - most_fixed)
             / Self::ROW_BYTES;
         let side = (balanced.round() as u32)
             .max(C::MIN_TILE_SIDE as u32)
             .min(largest);
         let out_tile = side - side % Self::SEED_COLUMNS;
-        let (seed_rows, shift) = Self::layout(out_tile, radius, sample_bits);
+        let kernel = CircularKernel::new(radius as usize);
+        let radix = Self::radix(sample_bits, Self::elements(out_tile + 2 * radius, &kernel));
+        let (seed_rows, shift) =
+            Self::layout(out_tile, radius, Self::fixed_bytes(sample_bits, radix));
         Self {
             sample_bits,
+            radix,
             out_tile,
             shift,
             seed_rows,
@@ -247,14 +297,12 @@ impl Variant {
     /// search, but lengthen the seeds'. Blocks are whole words of the
     /// windows' bitmasks, and rows powers of two, which divide every tile,
     /// that fit the workgroup memory left.
-    fn layout(out_tile: u32, radius: u32, sample_bits: u32) -> (u32, u32) {
+    fn layout(out_tile: u32, radius: u32, fixed_bytes: u32) -> (u32, u32) {
         let kernel = CircularKernel::new(radius as usize);
         let window_rows = 2 * radius + 1;
         let support = u32::try_from(kernel.support).unwrap_or(u32::MAX);
-        let in_tile = out_tile + 2 * radius;
-        let elements = in_tile.pow(2) - (window_rows.pow(2) - support);
-        let fits = (wgpu::Limits::defaults().max_compute_workgroup_storage_size
-            - Self::fixed_bytes(sample_bits))
+        let elements = Self::elements(out_tile + 2 * radius, &kernel);
+        let fits = (wgpu::Limits::defaults().max_compute_workgroup_storage_size - fixed_bytes)
             / (Self::ROW_BYTES * out_tile);
         let rounds = |items: u32| items.div_ceil(Self::workgroup());
         let cost = |(rows, shift): (u32, u32)| {
@@ -295,8 +343,10 @@ impl Variant {
             ""
         };
         let scan = if subgroups { SCAN_SUBGROUPS } else { SCAN };
-        let on_chip = Self::table_on_chip(self.sample_bits);
-        let table = if on_chip {
+        let on_chip = Self::table_on_chip(self.sample_bits, self.radix);
+        let table = if self.radix {
+            "var<workgroup> table: array<array<atomic<u32>, TABLE_BINS>, 1>;"
+        } else if on_chip {
             "var<workgroup> table: array<array<atomic<u32>, NUM_BINS>, 1>;"
         } else {
             "@group(0) @binding(4) var<storage, read_write> table: array<array<atomic<u32>, NUM_BINS>>;"
@@ -305,6 +355,7 @@ impl Variant {
             .concat()
             .replace("{{TABLE}}", table)
             .replace("{{TABLE_ON_CHIP}}", &on_chip.to_string())
+            .replace("{{RADIX}}", &self.radix.to_string())
             .replace("{{WORKGROUP}}", &Self::workgroup().to_string())
             .replace("{{SAMPLE_BITS}}", &self.sample_bits.to_string())
             .replace("{{OUT_TILE}}", &self.out_tile.to_string())
@@ -411,6 +462,7 @@ impl GpuFilter {
                 storage(5, false),
                 storage(6, false),
                 storage(7, false),
+                storage(8, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -660,13 +712,13 @@ impl GpuFilter {
         slots.resize_with(words.len(), || None);
         let scratch = zip(slots, words)
             .map(|(slot, words)| {
-                // A word at least: the layout binds every buffer, and a
-                // binding can't be empty.
+                // An element of `pairs`, two words, at least: the layout binds
+                // every buffer, and a binding can't be smaller than one.
                 reuse(
                     &self.device,
                     slot,
                     "median-filter scratch",
-                    (words * 4 * u64::from(batch) * u64::from(filtered)).max(4),
+                    (words * 4 * u64::from(batch) * u64::from(filtered)).max(8),
                     wgpu::BufferUsages::STORAGE,
                 )
             })
@@ -782,11 +834,7 @@ impl Plan {
         let [tile_columns, tile_rows] = image_size.map(|side| side.div_ceil(tile));
         let in_tile = tile + 2 * radius;
 
-        // The input tile's rows nearer its edges than the radius are inset as
-        // the window's are, so it loses what the window's bounding square
-        // does around the window.
-        let window = (kernel.diameter() + 1).pow(2);
-        let elements = in_tile * in_tile - (window - kernel.support) as u32;
+        let elements = Variant::elements(in_tile, &kernel);
         let block = 1 << variant.shift;
         let num_blocks = elements.div_ceil(block);
         Self {
@@ -807,22 +855,29 @@ impl Plan {
         }
     }
 
-    /// Words per tile of `table`, `histograms`, `omnigram` and `ordinal`:
-    /// none of `table` where it's in workgroup memory, and two seeds' counts
-    /// or two pixels' ordinals to a word.
-    fn scratch_words_per_tile(&self) -> [u64; 4] {
+    /// Words per tile of `table`, `histograms`, `omnigram`, `ordinal` and
+    /// `pairs`: none of `table` where it's in workgroup memory, two seeds'
+    /// counts or two pixels' ordinals to a word, and `pairs` only for the
+    /// two-pass sort, two words per sorted pixel and per input tile pixel.
+    fn scratch_words_per_tile(&self) -> [u64; 5] {
         let blocks = u64::from(self.dims.num_blocks);
         let block = 1 << self.variant.shift;
         let sample_bits = self.variant.sample_bits;
+        let pixels = u64::from(self.dims.in_tile).pow(2);
         [
-            if Variant::table_on_chip(sample_bits) {
+            if Variant::table_on_chip(sample_bits, self.variant.radix) {
                 0
             } else {
                 1 << sample_bits
             },
             blocks * u64::from(self.variant.seeds()) / 2,
             blocks * block,
-            u64::from(self.dims.in_tile).pow(2) / 2,
+            pixels / 2,
+            if self.variant.radix {
+                2 * (blocks * block + pixels)
+            } else {
+                0
+            },
         ]
     }
 }

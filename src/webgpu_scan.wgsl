@@ -46,6 +46,17 @@ fn exclusive_scan(lid: u32, value: u32) -> u32 {
     return partial_sums[lid] - value;
 }
 
+// Called by every thread: whether the 16-bit sort's rounds are ranked by
+// subgroups, which needs them.
+fn uses_ballot_ranks(lid: u32) -> bool {
+    return false;
+}
+
+// Never called without subgroups.
+fn ballot_place(lid: u32, digit: u32) -> u32 {
+    return 0u;
+}
+
 // Called by every thread together: `solve` for each thread that's `busy`,
 // returning its result. Without subgroups, each thread searches alone.
 fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 {

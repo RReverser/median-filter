@@ -50,6 +50,16 @@ const TRACK_RANGE: bool = NUM_BINS > WORKGROUP;
 const GROUP_BINS: u32 = select(1u, 32u, TRACK_RANGE);
 const NUM_GROUPS: u32 = NUM_BINS / GROUP_BINS;
 const OCCUPIED_WORDS: u32 = (NUM_GROUPS + 31u) / 32u;
+// Whether the tile is sorted a byte at a time instead, the low byte first,
+// each pass stable, so that the table holds a byte's values and stays in
+// workgroup memory: the host's choice for 16-bit tiles small enough that
+// two more passes over their pixels cost less than the table's walk.
+const RADIX: bool = {{RADIX}};
+const DIGIT_BITS: u32 = 8u;
+const TABLE_BINS: u32 = 1u << DIGIT_BITS;
+// A table entry per thread, for the prefix sum over it, and for each thread
+// to add up one digit's items after a round.
+const_assert TABLE_BINS == WORKGROUP;
 // Side of an output tile, a multiple of the seed grid's.
 const OUT_TILE: u32 = {{OUT_TILE}}u;
 // log2 of the pixels in an omnigram block, the unit a pivot steps by.
@@ -133,6 +143,11 @@ struct Dims {
 // WebGPU promises a workgroup, in a storage buffer with a slot per tile.
 {{TABLE}}
 const TABLE_ON_CHIP: bool = {{TABLE_ON_CHIP}};
+// Per slot, for the two-pass sort: its pixels' pairs of value and coordinate,
+// in order of their low bytes, between its passes, then each input tile
+// pixel's block, in `x`. A binding of its own, rather than the table's,
+// which must start each tile as zeros after a call with the other sort.
+@group(0) @binding(8) var<storage, read_write> pairs: array<vec2<u32>>;
 // Per omnigram block of each slot: the seed pixels' windows' pixels in it, as
 // 16-bit counts, two seeds' to a word, the even seed's in the low half.
 @group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS / 2u>>;
@@ -175,6 +190,9 @@ var<workgroup> partial_sums: array<u32, WORKGROUP>;
 // is, so that both start at zero, as workgroup memory does.
 var<workgroup> highest: atomic<u32>;
 var<workgroup> lowest_below_top: atomic<u32>;
+// Each item's digit in a round of the 16-bit sort's stable placement, by its
+// place in the round, `TABLE_BINS` for none, where subgroups don't rank them.
+var<workgroup> round_digits: array<u32, select(1u, WORKGROUP, RADIX)>;
 // A bit per group of the table, set where the tile has a value in it.
 var<workgroup> occupied: array<atomic<u32>, OCCUPIED_WORDS>;
 
@@ -364,6 +382,146 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
     }
 }
 
+// Called by every thread: turns the table's counts, complete after a barrier,
+// into each digit's first position, an entry per thread in the scan's order.
+fn digit_starts(lid: u32) {
+    let counts = &table[0];
+    let bin = scan_order(lid);
+    let start = exclusive_scan(lid, atomicLoad(&counts[bin]));
+    atomicStore(&counts[bin], start);
+    workgroupBarrier();
+}
+
+// Called by every thread, with its item of the round, `order`th in it, with
+// `digit`, `TABLE_BINS` for none: the item's position, after the items of
+// earlier rounds: the digit's next position plus the items with the same
+// digit before it in the round, so that each digit's items keep their order.
+// Subgroups rank them where `ballot_ranks` says they can; otherwise each item
+// counts the round's digits before its own.
+fn place_in_round(lid: u32, order: u32, digit: u32, ballot_ranks: bool) -> u32 {
+    if ballot_ranks {
+        return ballot_place(lid, digit);
+    }
+    let counts = &table[0];
+    round_digits[order] = digit;
+    workgroupBarrier();
+    var at = 0u;
+    if digit < TABLE_BINS {
+        at = atomicLoad(&counts[digit]);
+        for (var other = 0u; other < WORKGROUP; other++) {
+            if other >= order {
+                break;
+            }
+            at += u32(round_digits[other] == digit);
+        }
+    }
+    workgroupBarrier();
+    if digit < TABLE_BINS {
+        atomicAdd(&counts[digit], 1u);
+    }
+    workgroupBarrier();
+    return at;
+}
+
+// Called by every thread: the 16-bit sort, a stable counting sort by each
+// byte in turn, which places each pixel as the one-pass sort does. Each round
+// deals the workgroup's items out in the scan's order, so that subgroups can
+// rank them. The low byte's pass takes the pixels in order into `pairs`; the
+// high byte's takes `pairs` in that order, and keeps each pixel's block in
+// `pairs` past the tile's sorted pairs, from which a last pass writes the
+// ordinal image a pair of pixels at a time.
+fn radix_sort(lid: u32, pixels: u32, in_tile: u32) {
+    let counts = &table[0];
+    let elements = dims.elements;
+    let first_pair = tile.slot * (dims.num_blocks * BLOCK + pixels);
+    let first_block_of_pixel = first_pair + dims.num_blocks * BLOCK;
+    let low = TABLE_BINS - 1u;
+
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        let i = round * WORKGROUP + lid;
+        if i >= pixels {
+            break;
+        }
+        let pixel = vec2<u32>(i % in_tile, i / in_tile);
+        if covered(pixel) {
+            atomicAdd(&counts[read_input(pixel) & low], 1u);
+        }
+    }
+    workgroupBarrier();
+    // Both need a barrier since `start_scan`.
+    let order = scan_order(lid);
+    let ballot_ranks = uses_ballot_ranks(lid);
+    digit_starts(lid);
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        if round * WORKGROUP >= pixels {
+            break;
+        }
+        let i = round * WORKGROUP + order;
+        let pixel = vec2<u32>(i % in_tile, i / in_tile);
+        var value = 0u;
+        var digit = TABLE_BINS;
+        if i < pixels && covered(pixel) {
+            value = read_input(pixel);
+            digit = value & low;
+        }
+        let at = place_in_round(lid, order, digit, ballot_ranks);
+        if digit < TABLE_BINS {
+            pairs[first_pair + at] = vec2<u32>(value, pack_coord(pixel));
+        }
+    }
+    storageBarrier();
+
+    atomicStore(&counts[lid], 0u);
+    workgroupBarrier();
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        let k = round * WORKGROUP + lid;
+        if k >= elements {
+            break;
+        }
+        atomicAdd(&counts[pairs[first_pair + k].x >> DIGIT_BITS], 1u);
+    }
+    workgroupBarrier();
+    digit_starts(lid);
+    for (var round = 0u; round < PIXEL_ROUNDS; round++) {
+        if round * WORKGROUP >= elements {
+            break;
+        }
+        let k = round * WORKGROUP + order;
+        var pair = vec2<u32>(0u);
+        var digit = TABLE_BINS;
+        if k < elements {
+            pair = pairs[first_pair + k];
+            digit = pair.x >> DIGIT_BITS;
+        }
+        let at = place_in_round(lid, order, digit, ballot_ranks);
+        if digit < TABLE_BINS {
+            let block = at >> SHIFT;
+            omnigram[tile.first_block + block][at % BLOCK] = pair.y;
+            let pixel = unpack_coord(pair.y);
+            pairs[first_block_of_pixel + pixel.y * in_tile + pixel.x].x = block;
+        }
+    }
+    // Both, as before the seeds' searches: the last pass reads blocks that
+    // other threads wrote.
+    storageBarrier();
+    workgroupBarrier();
+
+    for (var round = 0u; round < PAIR_ROUNDS; round++) {
+        let pair_index = round * WORKGROUP + lid;
+        if pair_index >= pixels / 2u {
+            break;
+        }
+        var blocks = 0u;
+        for (var half = 0u; half < 2u; half++) {
+            let i = 2u * pair_index + half;
+            if covered(vec2<u32>(i % in_tile, i / in_tile)) {
+                blocks |= pairs[first_block_of_pixel + i].x << (half * HALF_BITS);
+            }
+        }
+        ordinal[(tile.first_pixel + 2u * pair_index) / 2u] = blocks;
+    }
+}
+
 // `HorizontalSweep` and `VerticalSweep`: moves the window of output pixel
 // `out`, in seed row `seed_row`, along `axis`, forwards or backwards, through
 // its share of the gap to the next seed or seed row, filtering each pixel it
@@ -399,19 +557,14 @@ fn sweep(out: vec2<u32>, start: Pivot, seed_row: u32, axis: vec2<u32>, forwards:
     }
 }
 
-@compute @workgroup_size(WORKGROUP)
-fn main(
-    @builtin(workgroup_id) workgroup: vec3<u32>,
-    @builtin(num_workgroups) workgroups: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
+// Called by every thread first: what workgroup `workgroup` of the dispatch
+// filters, into `tile`.
+fn start_tile(workgroup: vec3<u32>, workgroups: vec3<u32>, lid: u32) {
     start_scan(lid);
     let index = dims.tile_base + workgroup.x;
     let slot = workgroup.y * workgroups.x + workgroup.x;
     let in_tile = dims.in_tile;
-    let pixels = in_tile * in_tile;
     let radius = (in_tile - OUT_TILE) / 2u;
-    let num_blocks = dims.num_blocks;
     let origin = vec2<u32>(index % dims.tile_columns, index / dims.tile_columns) * OUT_TILE;
     tile = Tile(
         origin,
@@ -419,10 +572,18 @@ fn main(
         workgroup.y,
         radius,
         slot,
-        slot * num_blocks,
-        slot * pixels,
+        slot * dims.num_blocks,
+        slot * in_tile * in_tile,
     );
-    let rank = dims.rank;
+}
+
+// The tile's sort: sorts its pixels into its omnigram, and writes its ordinal
+// image, for `filter_tile`.
+fn sort_tile(lid: u32) {
+    let slot = tile.slot;
+    let in_tile = dims.in_tile;
+    let pixels = in_tile * in_tile;
+    let num_blocks = dims.num_blocks;
 
     // Sorts the tile's pixels by value, with their coordinates, which the CUDA
     // code packs and hands to CUB's segmented radix sort. A counting sort
@@ -436,6 +597,9 @@ fn main(
     // start and as the seeds' counts below leave a buffer's for the next
     // tile, so it needs no pass to clear it first, and the range is found
     // while counting.
+    if RADIX {
+        radix_sort(lid, pixels, in_tile);
+    } else {
     let counts = &table[select(slot, 0u, TABLE_ON_CHIP)];
     var thread_lowest = 0u;
     var thread_highest = NUM_BINS - 1u;
@@ -533,20 +697,12 @@ fn main(
         }
         ordinal[(tile.first_pixel + 2u * pair) / 2u] = blocks;
     }
-    // As in the crate, the last block is padded with the tile's corner, which
-    // no window covers: fewer than a block's pixels.
-    for (var round = 0u; round < (BLOCK + WORKGROUP - 1u) / WORKGROUP; round++) {
-        let at = dims.elements + round * WORKGROUP + lid;
-        if at >= num_blocks * BLOCK {
-            break;
-        }
-        omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
-    }
-    storageBarrier();
 
-    // Clears a buffer's table for the next tile; workgroup memory starts each
-    // workgroup as zeros.
+    // Clears a buffer's table for the next tile, once every thread is done
+    // placing; workgroup memory starts each workgroup as zeros.
     if !TABLE_ON_CHIP {
+        storageBarrier();
+        workgroupBarrier();
         for (var round = 0u; round < BINS_PER_THREAD; round++) {
             let bin = first_group * GROUP_BINS + round * WORKGROUP + lid;
             if bin >= end_group * GROUP_BINS {
@@ -557,6 +713,26 @@ fn main(
             }
         }
     }
+    }
+    // As in the crate, the last block is padded with the tile's corner, which
+    // no window covers: fewer than a block's pixels.
+    for (var round = 0u; round < (BLOCK + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let at = dims.elements + round * WORKGROUP + lid;
+        if at >= num_blocks * BLOCK {
+            break;
+        }
+        omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
+    }
+    storageBarrier();
+}
+
+// The tile's filtering, once `sort_tile` has filled its omnigram and ordinal
+// image: solves the seeds and sweeps the windows.
+fn filter_tile(lid: u32) {
+    let radius = tile.radius;
+    let num_blocks = dims.num_blocks;
+    let rank = dims.rank;
+
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
     // their blocks in the ordinal image, a row of a window at a time, where
     // the CUDA code's `SolveSeedPixels` tests every pixel of the tile against
@@ -662,4 +838,17 @@ fn main(
         let out = vec2<u32>(item % OUT_TILE, seed_output(vec2<u32>(0u, seed_row)).y);
         sweep(out, seed_rows[seed_row][out.x], seed_row, vec2<u32>(0u, 1u), item % COLUMNS >= SEEDS.y * OUT_TILE, false, item < COLUMNS);
     }
+}
+
+// Sorts and filters each tile in one kernel, so that a GPU overlaps one
+// tile's sort with another's sweeps, whichever sort the tile takes.
+@compute @workgroup_size(WORKGROUP)
+fn main(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(num_workgroups) workgroups: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    start_tile(workgroup, workgroups, lid);
+    sort_tile(lid);
+    filter_tile(lid);
 }

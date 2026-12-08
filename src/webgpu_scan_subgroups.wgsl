@@ -40,19 +40,96 @@ var<private> lane_order: u32;
 // `n`th tests the block's `n`th pixel and the ballot is the block's mask.
 var<private> cooperative: bool;
 
+// Subgroups of a word's threads, all active.
+var<workgroup> full_subgroups: atomic<u32>;
+// Whether every subgroup is of a word's threads, all active, as
+// `uses_ballot_ranks` finds it.
+var<workgroup> all_full: u32;
+// The 16-bit sort's count of each digit's items in a round per subgroup, a
+// byte each, four subgroups to a word: with every subgroup full, the
+// workgroup has `WORKGROUP / WORD_BITS` of them, and each has at most a
+// word's items of a digit.
+const SUBGROUP_WORDS: u32 = WORKGROUP / WORD_BITS / 4u;
+var<workgroup> round_counts: array<atomic<u32>, select(1u, TABLE_BINS * SUBGROUP_WORDS, RADIX)>;
+
 // Called by every thread first.
 fn start_scan(lid: u32) {
     lane_order = subgroupExclusiveAdd(1u);
     let lanes = subgroupAdd(1u);
-    cooperative = BLOCK == WORD_BITS && all(subgroupBallot(true) == vec4<u32>(~0u, 0u, 0u, 0u));
+    let full = all(subgroupBallot(true) == vec4<u32>(~0u, 0u, 0u, 0u));
+    cooperative = BLOCK == WORD_BITS && full;
     // The first active thread numbers the subgroup: `subgroupElect` would
     // pick the same one, but wgpu's compiler doesn't have it yet.
     var index = 0u;
     if lane_order == 0u {
         index = atomicAdd(&subgroups_seen, 1u);
         partial_sums[MAX_SUBGROUPS + index] = lanes;
+        if full {
+            atomicAdd(&full_subgroups, 1u);
+        }
     }
     subgroup_index = subgroupMax(index);
+}
+
+// Called by every thread, after a barrier since `start_scan`: whether the
+// 16-bit sort's rounds are ranked by `ballot_place`, which needs every
+// subgroup full, of a word's threads.
+fn uses_ballot_ranks(lid: u32) -> bool {
+    if lid == 0u {
+        all_full = u32(atomicLoad(&full_subgroups) == WORKGROUP / WORD_BITS);
+    }
+    return workgroupUniformLoad(&all_full) != 0u;
+}
+
+// Sum of a word's four bytes, each at most a word's items, so that the sum
+// fits the top byte.
+fn byte_sum(word: u32) -> u32 {
+    return (word * 0x01010101u) >> 24u;
+}
+
+// Called by every thread, as `place_in_round`, with every subgroup full and
+// a round's items dealt out in the scan's order. Each subgroup finds the
+// threads with the thread's digit from a ballot per bit of it, and the
+// thread's rank among them; the first of them adds their count to the
+// subgroup's byte for the digit, and the thread's position follows the
+// digit's items in the subgroups before its own. Then each thread adds one
+// digit's round's items to its entry of the table, and clears its bytes.
+fn ballot_place(lid: u32, digit: u32) -> u32 {
+    let counts = &table[0];
+    let valid = digit < TABLE_BINS;
+    var same = subgroupBallot(valid).x;
+    for (var bit = 0u; bit < DIGIT_BITS; bit++) {
+        let one = extractBits(digit, bit, 1u) != 0u;
+        let ones = subgroupBallot(one).x;
+        same &= select(~ones, ones, one);
+    }
+    let rank = countOneBits(same & ((1u << lane_order) - 1u));
+    let word = subgroup_index / 4u;
+    let shift = subgroup_index % 4u * 8u;
+    if valid && rank == 0u {
+        atomicAdd(&round_counts[digit * SUBGROUP_WORDS + word], countOneBits(same) << shift);
+    }
+    workgroupBarrier();
+    var at = 0u;
+    if valid {
+        at = atomicLoad(&counts[digit]) + rank;
+        for (var w = 0u; w < SUBGROUP_WORDS; w++) {
+            let bytes = atomicLoad(&round_counts[digit * SUBGROUP_WORDS + w]);
+            if w < word {
+                at += byte_sum(bytes);
+            } else if w == word {
+                at += byte_sum(bytes & ((1u << shift) - 1u));
+            }
+        }
+    }
+    workgroupBarrier();
+    var total = 0u;
+    for (var w = 0u; w < SUBGROUP_WORDS; w++) {
+        total += byte_sum(atomicExchange(&round_counts[lid * SUBGROUP_WORDS + w], 0u));
+    }
+    atomicAdd(&counts[lid], total);
+    workgroupBarrier();
+    return at;
 }
 
 // The thread's place in the scan's order, from 0 to `WORKGROUP - 1`, after
