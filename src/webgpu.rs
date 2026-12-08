@@ -17,9 +17,10 @@
 //!   memory, and an input tile's ordinal image takes up to 64 KiB.
 //! - **256 threads per workgroup**, the most WebGPU promises, each taking
 //!   several of the CUDA code's threads' windows in turn.
-//! - **No 8- or 16-bit storage**, so values, coordinates, ordinals and
-//!   results take a 32-bit word each, and the input is unpacked in the
-//!   shader.
+//! - **No 8- or 16-bit storage**, so values, coordinates and ordinals take a
+//!   32-bit word each. The image's samples stay packed into words as its
+//!   bytes are, both ways, so the shader unpacks them and ORs its results
+//!   in.
 //!
 //! It also takes those of the crate's changes to the reference that GPUs
 //! benefit from, as `DEVELOPMENT.md` lists them:
@@ -61,6 +62,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::iter::zip;
 use std::ops::DerefMut;
 use std::sync::{Mutex, PoisonError};
 
@@ -278,6 +280,7 @@ pub struct GpuFilter {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
+    buffers: Mutex<Buffers>,
 }
 
 impl GpuFilter {
@@ -365,6 +368,7 @@ impl GpuFilter {
             layout,
             pipeline_layout,
             pipelines: Mutex::new(HashMap::new()),
+            buffers: Mutex::default(),
         }
     }
 
@@ -462,28 +466,14 @@ impl GpuFilter {
             channels,
         );
         let len = width as usize * height as usize * channels as usize;
-        // The output takes a word per sample, the most of any buffer.
-        if len as u64 * 4 > self.binding_limit() {
+        if (size_of_val(&(**img)[..len]) as u64).next_multiple_of(4) > self.binding_limit() {
             return Err(GpuError::ImageTooLarge);
         }
 
         // The image is read where it is, as the crate does, without a padded
         // copy, and all its channels in one dispatch.
-        let samples = &mut (**img)[..len];
-        let result = self.filter_samples(&plan, &pack(samples), filtered).await?;
-        let channels = channels as usize;
-        let filtered = filtered as usize;
-        for (i, (sample, &value)) in samples.iter_mut().zip(&result).enumerate() {
-            if i % channels < filtered {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the shader writes the image's own samples"
-                )]
-                let value = value as u16;
-                *sample = P::Subpixel::from_pixel_value(value);
-            }
-        }
-        Ok(())
+        self.filter_samples(&plan, &mut (**img)[..len], filtered)
+            .await
     }
 
     fn binding_limit(&self) -> u64 {
@@ -493,55 +483,66 @@ impl GpuFilter {
             .min(limits.max_buffer_size)
     }
 
-    /// Filters the first `filtered` channels of the image's packed samples,
-    /// and returns a word per sample, with those channels' results.
-    async fn filter_samples(
+    /// Filters the first `filtered` channels of `samples` in place.
+    async fn filter_samples<S: OrdinalType>(
         &self,
         plan: &Plan,
-        packed: &[u32],
+        samples: &mut [S],
         filtered: u32,
-    ) -> Result<Vec<u32>, GpuError> {
+    ) -> Result<(), GpuError> {
         let device = &self.device;
         let storage = wgpu::BufferUsages::STORAGE;
+        // Taken for this call, and put back once it succeeds. A call made
+        // meanwhile makes buffers of its own.
+        let mut buffers =
+            std::mem::take(&mut *self.buffers.lock().unwrap_or_else(PoisonError::into_inner));
+
         let insets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("median-filter insets"),
             contents: bytemuck::cast_slice(&plan.insets),
             usage: storage,
         });
-        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("median-filter input"),
-            contents: bytemuck::cast_slice(packed),
-            usage: storage,
-        });
-        let [width, height] = plan.dims.image_size;
-        let output_size = u64::from(width) * u64::from(height) * u64::from(plan.dims.channels) * 4;
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("median-filter output"),
-            size: output_size,
-            usage: storage | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        // The shader reads the samples packed into words, in the order of
+        // their bytes on a little-endian machine: the image's own bytes.
+        let bytes: &[u8] = bytemuck::cast_slice(samples);
+        let size = (bytes.len() as u64).next_multiple_of(4);
+        let input = reuse(
+            device,
+            &mut buffers.input,
+            "median-filter input",
+            size,
+            storage | wgpu::BufferUsages::COPY_DST,
+        );
+        let whole = bytes.len() / 4 * 4;
+        self.queue.write_buffer(&input, 0, &bytes[..whole]);
+        if whole < bytes.len() {
+            let mut tail = [0; 4];
+            tail[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);
+            self.queue.write_buffer(&input, whole as u64, &tail);
+        }
+        // The output is packed as the input, from zeros that the shader ORs
+        // its samples into.
+        let output = reuse(
+            device,
+            &mut buffers.output,
+            "median-filter output",
+            size,
+            storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
+        let readback = reuse(
+            device,
+            &mut buffers.readback,
+            "median-filter readback",
+            size,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
 
-        // Scratch for as many tiles at a time as fit, of each channel.
-        let per_tile =
-            plan.scratch_words_per_tile().into_iter().max().unwrap_or(1) * 4 * u64::from(filtered);
-        let budget = self.binding_limit().min(SCRATCH_BUDGET);
-        let batch = u32::try_from(budget / per_tile)
-            .unwrap_or(u32::MAX)
-            .clamp(1, u32::from(u16::MAX))
-            .min(plan.num_tiles);
-        let scratch = plan.scratch_words_per_tile().map(|words| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("median-filter scratch"),
-                size: words * 4 * u64::from(batch) * u64::from(filtered),
-                usage: storage,
-                mapped_at_creation: false,
-            })
-        });
+        let (batch, scratch) = self.scratch(plan, filtered, &mut buffers.scratch);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("median-filter"),
         });
+        encoder.clear_buffer(&output, 0, Some(size));
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline(plan.variant));
@@ -564,7 +565,57 @@ impl GpuFilter {
                 pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
             }
         }
-        self.read_back(encoder, &output, output_size).await
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+        self.read_back(encoder, &readback, size, |bytes| {
+            let out: &[S] = bytemuck::cast_slice(&bytes[..size_of_val(samples)]);
+            let channels = plan.dims.channels as usize;
+            let filtered = filtered as usize;
+            if filtered == channels {
+                samples.copy_from_slice(out);
+            } else {
+                for (pixel, filtered_pixel) in zip(
+                    samples.chunks_exact_mut(channels),
+                    out.chunks_exact(channels),
+                ) {
+                    pixel[..filtered].copy_from_slice(&filtered_pixel[..filtered]);
+                }
+            }
+        })
+        .await?;
+        *self.buffers.lock().unwrap_or_else(PoisonError::into_inner) = buffers;
+        Ok(())
+    }
+
+    /// How many tiles a dispatch filters, as many of each channel as fit the
+    /// scratch budget, and the scratch buffers for them, from `slots`.
+    fn scratch(
+        &self,
+        plan: &Plan,
+        filtered: u32,
+        slots: &mut Vec<Option<wgpu::Buffer>>,
+    ) -> (u32, Vec<wgpu::Buffer>) {
+        let words = plan.scratch_words_per_tile();
+        let per_tile = words.into_iter().max().unwrap_or(1) * 4 * u64::from(filtered);
+        let budget = self.binding_limit().min(SCRATCH_BUDGET);
+        let batch = u32::try_from(budget / per_tile)
+            .unwrap_or(u32::MAX)
+            .clamp(1, u32::from(u16::MAX))
+            .min(plan.num_tiles);
+        slots.resize_with(words.len(), || None);
+        let scratch = zip(slots, words)
+            .map(|(slot, words)| {
+                // A word at least: the layout binds every buffer, and a
+                // binding can't be empty.
+                reuse(
+                    &self.device,
+                    slot,
+                    "median-filter scratch",
+                    words * 4 * u64::from(batch) * u64::from(filtered),
+                    wgpu::BufferUsages::STORAGE,
+                )
+            })
+            .collect();
+        (batch, scratch)
     }
 
     fn bind_group(&self, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
@@ -582,25 +633,19 @@ impl GpuFilter {
         })
     }
 
-    /// Submits `encoder` with a copy of `buffer`'s first `size` bytes, and
-    /// returns them once they're back.
+    /// Submits `encoder`, which fills `readback`, and passes `readback`'s first
+    /// `size` bytes to `read` once they're back.
     async fn read_back(
         &self,
-        mut encoder: wgpu::CommandEncoder,
-        buffer: &wgpu::Buffer,
+        encoder: wgpu::CommandEncoder,
+        readback: &wgpu::Buffer,
         size: u64,
-    ) -> Result<Vec<u32>, GpuError> {
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("median-filter readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
+        read: impl FnOnce(&[u8]),
+    ) -> Result<(), GpuError> {
         self.queue.submit([encoder.finish()]);
 
         let (sender, mapped) = oneshot::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+        readback.map_async(wgpu::MapMode::Read, ..size, move |result| {
             // Nothing's left to tell if the receiver's gone.
             let _ = sender.send(result);
         });
@@ -614,14 +659,46 @@ impl GpuFilter {
             .unwrap_or(Err(wgpu::BufferAsyncError))
             .map_err(GpuError::Readback)?;
 
-        let words = bytemuck::cast_slice(
+        read(
             &readback
-                .get_mapped_range(..)
+                .get_mapped_range(..size)
                 .map_err(GpuError::MappedRange)?,
-        )
-        .to_vec();
+        );
         readback.unmap();
-        Ok(words)
+        Ok(())
+    }
+}
+
+/// Buffers kept from one call to the next, so that neither wgpu nor the
+/// device allocates and clears them for each. The shader leaves the scratch
+/// buffers all zeros after each tile, as new ones start.
+#[derive(Default)]
+struct Buffers {
+    input: Option<wgpu::Buffer>,
+    output: Option<wgpu::Buffer>,
+    readback: Option<wgpu::Buffer>,
+    scratch: Vec<Option<wgpu::Buffer>>,
+}
+
+/// The buffer in `slot`, replaced first by a new one if it holds fewer than
+/// `size` bytes.
+fn reuse(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    match slot {
+        Some(buffer) if buffer.size() >= size => buffer.clone(),
+        _ => slot
+            .insert(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            }))
+            .clone(),
     }
 }
 
@@ -687,18 +764,4 @@ impl Plan {
             u64::from(self.dims.in_tile).pow(2),
         ]
     }
-}
-
-/// Samples, packed into words.
-fn pack<S: OrdinalType>(samples: &[S]) -> Vec<u32> {
-    let per_word = 4 / size_of::<S>();
-    let bits = 8 * size_of::<S>();
-    samples
-        .chunks(per_word)
-        .map(|chunk| {
-            chunk.iter().enumerate().fold(0, |word, (i, &sample)| {
-                word | u32::from(sample.into()) << (i * bits)
-            })
-        })
-        .collect()
 }

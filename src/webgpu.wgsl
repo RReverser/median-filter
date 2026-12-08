@@ -87,8 +87,9 @@ struct Dims {
 @group(0) @binding(1) var<storage, read> insets: array<u32>;
 // The image's samples, packed into words.
 @group(0) @binding(2) var<storage, read> input: array<u32>;
-// The filtered samples, one per word, where the image's are.
-@group(0) @binding(3) var<storage, read_write> output: array<u32>;
+// The filtered samples, packed as the input's, into words that start as zeros.
+// Neighbouring samples of a word can come from other tiles' workgroups.
+@group(0) @binding(3) var<storage, read_write> output: array<atomic<u32>>;
 // Per slot: the counting sort's table.
 @group(0) @binding(4) var<storage, read_write> table: array<array<atomic<u32>, NUM_BINS>>;
 // Per omnigram block of each slot: the seed pixels' windows' pixels in it.
@@ -148,7 +149,8 @@ fn read_input(pixel: vec2<u32>) -> u32 {
 fn write_output(out: vec2<u32>, value: u32) {
     let at = tile.origin + out;
     if all(at < dims.image_size) {
-        output[(at.y * dims.image_size.x + at.x) * dims.channels + tile.channel] = value;
+        let index = (at.y * dims.image_size.x + at.x) * dims.channels + tile.channel;
+        atomicOr(&output[index / SAMPLES_PER_WORD], value << (index % SAMPLES_PER_WORD * SAMPLE_BITS));
     }
 }
 
