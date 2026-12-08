@@ -46,6 +46,17 @@ macro_rules! check {
     }};
 }
 
+/// On a pool's only thread, the filter runs its tiles there rather than wait
+/// for another thread to.
+#[test]
+fn one_thread_pool() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| check!(Luma<u8>, u8, (200, 200, 1), 20, 16));
+}
+
 fn size() -> impl Strategy<Value = (u32, u32, u64)> {
     (0u32..=300, 0u32..=300, any::<u64>())
 }

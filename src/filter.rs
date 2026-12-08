@@ -2,8 +2,9 @@ use std::any::type_name;
 use std::cmp::{max, min};
 use std::iter::zip;
 use std::ops::{DerefMut, Range};
-use std::sync::Mutex;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::{array, mem};
 
 use image::{ImageBuffer, Pixel};
@@ -575,6 +576,81 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> Buffers<P, O> {
     }
 }
 
+/// Where the tasks of an `InPlace` filter run: in a `rayon::Scope` that
+/// waits for them all, or for an image filtered a strip at a time, on
+/// Rayon's pool, each counted in `Tasks`.
+trait Spawn<'s>: Sync {
+    fn spawn(&self, task: impl FnOnce(&Self) + Send + 's);
+    /// Marks a column of `band` written back.
+    fn written(&self, _band: usize) {}
+}
+
+impl<'s> Spawn<'s> for rayon::Scope<'s> {
+    fn spawn(&self, task: impl FnOnce(&Self) + Send + 's) {
+        Self::spawn(self, task);
+    }
+}
+
+/// The tasks of an image filtered a strip at a time: how many run, and how
+/// many columns of each band are written back, which `changed` announces
+/// once they all are.
+struct Tasks {
+    running: AtomicUsize,
+    columns: usize,
+    written: Vec<AtomicUsize>,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl Tasks {
+    fn announce(&self) {
+        drop(self.lock.lock().expect("no waiter panicked"));
+        self.changed.notify_all();
+    }
+
+    /// Waits until `done` holds, which only `announce`d changes make true.
+    fn wait(&self, mut done: impl FnMut() -> bool) {
+        if done() {
+            return;
+        }
+        // On a thread of a pool, which the tasks then run on, it runs them
+        // itself rather than block: the pool may have no other thread.
+        if rayon::current_thread_index().is_some() {
+            while !done() {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    std::thread::yield_now();
+                }
+            }
+            return;
+        }
+        let guard = self.lock.lock().expect("no worker panicked");
+        drop(
+            self.changed
+                .wait_while(guard, |()| !done())
+                .expect("no worker panicked"),
+        );
+    }
+}
+
+impl Spawn<'static> for &'static Tasks {
+    fn spawn(&self, task: impl FnOnce(&Self) + Send + 'static) {
+        let tasks = *self;
+        tasks.running.fetch_add(1, Ordering::Relaxed);
+        rayon::spawn(move || {
+            task(&tasks);
+            if tasks.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+                tasks.announce();
+            }
+        });
+    }
+
+    fn written(&self, band: usize) {
+        if self.written[band].fetch_add(1, Ordering::AcqRel) + 1 == self.columns {
+            self.announce();
+        }
+    }
+}
+
 /// The state of an in-place filter of an image of pixels `P` with ordinal
 /// type `O`, shared by the tasks that solve its tiles and write them back.
 ///
@@ -649,7 +725,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
 
     /// Solves a column's tiles from `band` down, as long as each next one is
     /// ready, with the same buffers, and starts what waited for them.
-    fn tile<'s>(&'s self, scope: &rayon::Scope<'s>, mut band: usize, column: usize) {
+    fn tile<'s, S: Spawn<'s>>(&'s self, spawner: &S, mut band: usize, column: usize) {
         let layout = &self.layout;
         let filtered = layout.filtered;
         let mut scratch = self.scratch(column);
@@ -694,7 +770,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
                 for left in columns.clone() {
                     if Self::done(&self.write_backs_waiting[up * layout.columns + left]) {
                         // A copy, too short to be worth a task of its own.
-                        self.write_back(scope, up, left);
+                        self.write_back(spawner, up, left);
                     }
                 }
             }
@@ -710,7 +786,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
 
     /// Writes a tile's solutions back over its output pixels, and starts
     /// the tile that waited for its slot of the ring.
-    fn write_back<'s>(&'s self, scope: &rayon::Scope<'s>, band: usize, column: usize) {
+    fn write_back<'s, S: Spawn<'s>>(&'s self, spawner: &S, band: usize, column: usize) {
         let layout = &self.layout;
         let channels = layout.channels;
         let cols = layout.column_cols(column);
@@ -727,39 +803,55 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
             };
             write_back::<P>(pixels, plane);
         }
+        spawner.written(band);
         let next = band + layout.ring_bands;
         if next < layout.bands && Self::done(&self.tiles_waiting[next * layout.columns + column]) {
-            scope.spawn(move |scope| self.tile(scope, next, column));
+            spawner.spawn(move |spawner| self.tile(spawner, next, column));
         }
     }
 }
 
-/// A filter of an image that arrives, and is filtered in place, a strip of
-/// rows at a time, into a buffer of rows it lends out: row `y` of the image
-/// is row `y % buffer_rows()` of `buffer()`.
+/// Filters an image that arrives a strip of rows at a time. It filters in
+/// place, in a ring buffer of rows that it lends out for each strip: the
+/// image's row `y` is the buffer's row `y % buffer_rows()`.
 pub trait StripDriver<C>: Send {
     /// Rows of the image the buffer holds.
     fn buffer_rows(&self) -> usize;
-    fn buffer(&self) -> &[C];
-    fn buffer_mut(&mut self) -> &mut [C];
-    /// Filters what it can once `rows` more rows of the image are in the
-    /// buffer, and returns how many rows from the top of the image are now
-    /// final.
-    fn commit(&mut self, rows: usize) -> usize;
+    /// `count` rows of the buffer from `first`, which no task reaches: final
+    /// ones, or those lent out for rows of the image to arrive in.
+    fn rows(&self, first: usize, count: usize) -> &[C];
+    /// `count` rows of the buffer from `first`, for rows of the image to
+    /// arrive in, which the filter no longer needs.
+    fn rows_mut(&mut self, first: usize, count: usize) -> &mut [C];
+    /// Starts filtering what it can once `rows` more rows of the image are
+    /// in the buffer, waits until at least `finished` rows from the top of
+    /// the image are final, or all of them once all have arrived, and
+    /// returns how many are.
+    fn commit(&mut self, rows: usize, finished: usize) -> usize;
 }
 
-/// The state of a filter of an image of pixels `P` with ordinal type `O`
-/// that arrives a strip at a time: an `InPlace` filter of a buffer of rows
-/// whose tiles also wait for their rows to arrive, run as far as the rows
-/// that have.
-struct Streaming<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+/// The buffers and counts a `Streaming` filter's tasks share, which outlive
+/// them all.
+struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
     filter: MedianFilter,
-    arch: A,
-    layout: Layout,
     image: Vec<P::Subpixel>,
     buffers: Buffers<P, O>,
     tiles_waiting: Vec<AtomicUsize>,
     write_backs_waiting: Vec<AtomicUsize>,
+    tasks: Tasks,
+}
+
+/// Filters an image of pixels `P`, with ordinal type `O`, that arrives a
+/// strip at a time. It runs an `InPlace` filter of a ring buffer of rows on
+/// Rayon's pool while more rows arrive; its tiles also wait for their rows
+/// to arrive.
+struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> {
+    /// `Owned`, freed once no task runs.
+    owned: NonNull<Owned<P, O>>,
+    /// The tasks' state, which borrows `owned`, and is freed with it.
+    state: &'static InPlace<'static, P, O, A>,
+    tasks: &'static Tasks,
+    layout: Layout,
     /// Rows of the image that have arrived.
     arrived: usize,
     /// How many of the buffer's first rows it repeats after its end, so
@@ -772,15 +864,30 @@ struct Streaming<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
     finished_bands: usize,
 }
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Streaming<P, O, A> {
+// SAFETY: `owned` is only reached through `state` and `tasks`, which are
+// `Sync`.
+unsafe impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> Send
+    for Streaming<P, O, A>
+{
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static>
+    Streaming<P, O, A>
+{
+    /// Bands of rows the buffer holds beyond those the filter needs, for it
+    /// to go on filtering while the next strip arrives.
+    const AHEAD_BANDS: usize = 1;
+
     fn new(filter: MedianFilter, arch: A, width: usize, height: usize, strip_rows: usize) -> Self {
         let mut layout = filter.layout::<P, O, A>(width, height);
         // The rows a band's tiles read, from the first band not yet written
         // back, which waits for the tiles `below` bands down, and a strip
-        // more, which arrives before the bands it completes are filtered:
-        // a whole number of strips, so that none wraps.
+        // more, which arrives before the bands it completes are filtered,
+        // and those to filter ahead: a whole number of strips, so that none
+        // wraps.
         let written_rows = layout.tile_side - 1;
-        let rows = (layout.below + 2) * written_rows + layout.radius + 1 + strip_rows;
+        let rows =
+            (layout.below + 2 + Self::AHEAD_BANDS) * written_rows + layout.radius + 1 + strip_rows;
         layout.image_rows = min(
             rows.next_multiple_of(strip_rows),
             height.next_multiple_of(strip_rows),
@@ -791,99 +898,160 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Streaming<P, O, A
         } else {
             0
         };
-        Self {
+        let owned = Box::leak(Box::new(Owned::<P, O> {
+            filter,
             image: bytemuck::zeroed_vec((layout.image_rows + mirrored) * width * layout.channels),
-            mirrored,
             buffers: Buffers::new(&layout),
+            tiles_waiting,
+            write_backs_waiting,
+            tasks: Tasks {
+                running: AtomicUsize::new(0),
+                columns: layout.columns,
+                written: (0..layout.bands).map(|_| AtomicUsize::new(0)).collect(),
+                lock: Mutex::new(()),
+                changed: Condvar::new(),
+            },
+        }));
+        let owned_ptr = NonNull::from(&mut *owned);
+        let Owned {
+            filter,
+            image,
+            buffers:
+                Buffers {
+                    ring,
+                    forwarded,
+                    pool,
+                },
+            tiles_waiting,
+            write_backs_waiting,
+            tasks,
+        } = owned;
+        let state = Box::leak(Box::new(InPlace {
             filter,
             arch,
             layout,
+            image: Shared::new(image),
+            ring: Shared::new(ring),
+            forwarded: Shared::new(forwarded),
+            pool,
             tiles_waiting,
             write_backs_waiting,
+        }));
+        Self {
+            owned: owned_ptr,
+            state,
+            tasks,
+            layout,
             arrived: 0,
+            mirrored,
             next_band: 0,
             finished_bands: 0,
         }
     }
+
+    const fn row_len(&self) -> usize {
+        self.layout.width * self.layout.channels
+    }
 }
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> StripDriver<P::Subpixel>
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> Drop
     for Streaming<P, O, A>
+{
+    fn drop(&mut self) {
+        let tasks = self.tasks;
+        tasks.wait(|| tasks.running.load(Ordering::Acquire) == 0);
+        // SAFETY: no task runs, and both were leaked boxes, `state` borrowing
+        // `owned`.
+        unsafe {
+            drop(Box::from_raw(ptr::from_ref(self.state).cast_mut()));
+            drop(Box::from_raw(self.owned.as_ptr()));
+        }
+    }
+}
+
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static>
+    StripDriver<P::Subpixel> for Streaming<P, O, A>
 {
     fn buffer_rows(&self) -> usize {
         self.layout.image_rows
     }
 
-    fn buffer(&self) -> &[P::Subpixel] {
-        let layout = &self.layout;
-        &self.image[..layout.image_rows * layout.width * layout.channels]
+    fn rows(&self, first: usize, count: usize) -> &[P::Subpixel] {
+        let row_len = self.row_len();
+        // SAFETY: no task reaches them, as the caller guarantees.
+        unsafe {
+            self.state
+                .image
+                .get(first * row_len..(first + count) * row_len)
+        }
     }
 
-    fn buffer_mut(&mut self) -> &mut [P::Subpixel] {
-        let layout = &self.layout;
-        &mut self.image[..layout.image_rows * layout.width * layout.channels]
+    fn rows_mut(&mut self, first: usize, count: usize) -> &mut [P::Subpixel] {
+        let row_len = self.row_len();
+        // SAFETY: rows the filter no longer needs, which no task reaches.
+        unsafe {
+            self.state
+                .image
+                .get_mut(first * row_len..(first + count) * row_len)
+        }
     }
 
-    fn commit(&mut self, rows: usize) -> usize {
+    fn commit(&mut self, rows: usize, finished: usize) -> usize {
         let layout = self.layout;
-        let row_len = layout.width * layout.channels;
+        let (state, tasks) = (self.state, self.tasks);
+        let row_len = self.row_len();
         // Rows that arrived in the buffer's first rows, repeated after its end.
         for y in self.arrived..self.arrived + rows {
             let slot = y % layout.image_rows;
             if slot < self.mirrored {
-                let start = slot * row_len;
-                self.image
-                    .copy_within(start..start + row_len, (layout.image_rows + slot) * row_len);
+                let mirror = layout.image_rows + slot;
+                // SAFETY: no tile reads the row until its band starts below,
+                // nor its mirror, which held a final row.
+                unsafe {
+                    state
+                        .image
+                        .get_mut(mirror * row_len..(mirror + 1) * row_len)
+                        .copy_from_slice(state.image.get(slot * row_len..(slot + 1) * row_len));
+                }
             }
         }
         self.arrived += rows;
         // The tiles of the bands whose rows have all arrived stop waiting
         // for them, and those with nothing else to wait for start.
-        let mut ready = Vec::new();
         while self.next_band < layout.bands && layout.rows_read(self.next_band) <= self.arrived {
             for column in 0..layout.columns {
                 let i = self.next_band * layout.columns + column;
-                if InPlace::<P, O, A>::done(&self.tiles_waiting[i]) {
-                    ready.push((self.next_band, column));
+                if InPlace::<P, O, A>::done(&state.tiles_waiting[i]) {
+                    let band = self.next_band;
+                    tasks.spawn(move |tasks| state.tile(tasks, band, column));
                 }
             }
             self.next_band += 1;
         }
-        if !ready.is_empty() {
-            let state = InPlace::<P, O, A> {
-                filter: &self.filter,
-                arch: self.arch,
-                layout,
-                image: Shared::new(&mut self.image),
-                ring: Shared::new(&mut self.buffers.ring),
-                forwarded: Shared::new(&mut self.buffers.forwarded),
-                pool: &self.buffers.pool,
-                tiles_waiting: &self.tiles_waiting,
-                write_backs_waiting: &self.write_backs_waiting,
-            };
-            rayon::scope(|scope| {
-                for (band, column) in ready {
-                    let state = &state;
-                    scope.spawn(move |scope| state.tile(scope, band, column));
-                }
-            });
-        }
-        // A band is final once all its columns are written back, which takes
-        // each of their counts to zero.
-        while self.finished_bands < layout.bands
-            && self.write_backs_waiting[self.finished_bands * layout.columns..][..layout.columns]
-                .iter()
-                .all(|count| count.load(Ordering::Acquire) == 0)
-        {
-            self.finished_bands += 1;
-        }
-        min(self.finished_bands * (layout.tile_side - 1), layout.height)
+        let finished = if self.arrived == layout.height {
+            layout.height
+        } else {
+            finished
+        };
+        let finished_bands = &mut self.finished_bands;
+        let final_rows = |bands: usize| min(bands * (layout.tile_side - 1), layout.height);
+        tasks.wait(|| {
+            // A band is final once all its columns are written back.
+            while *finished_bands < layout.bands
+                && tasks.written[*finished_bands].load(Ordering::Acquire) == layout.columns
+            {
+                *finished_bands += 1;
+            }
+            final_rows(*finished_bands) >= finished
+        });
+        final_rows(self.finished_bands)
     }
 }
 
 /// A `StripDriver` that leaves the image as it is, for a radius of zero or
 /// an empty image.
 pub struct Unfiltered<C> {
+    row_len: usize,
     rows: usize,
     buffer: Vec<C>,
     arrived: usize,
@@ -892,6 +1060,7 @@ pub struct Unfiltered<C> {
 impl<C: OrdinalType> Unfiltered<C> {
     pub fn new(row_len: usize, strip_rows: usize) -> Self {
         Self {
+            row_len,
             rows: strip_rows,
             buffer: bytemuck::zeroed_vec(row_len * strip_rows),
             arrived: 0,
@@ -904,15 +1073,15 @@ impl<C: OrdinalType> StripDriver<C> for Unfiltered<C> {
         self.rows
     }
 
-    fn buffer(&self) -> &[C] {
-        &self.buffer
+    fn rows(&self, first: usize, count: usize) -> &[C] {
+        &self.buffer[first * self.row_len..(first + count) * self.row_len]
     }
 
-    fn buffer_mut(&mut self) -> &mut [C] {
-        &mut self.buffer
+    fn rows_mut(&mut self, first: usize, count: usize) -> &mut [C] {
+        &mut self.buffer[first * self.row_len..(first + count) * self.row_len]
     }
 
-    fn commit(&mut self, rows: usize) -> usize {
+    fn commit(&mut self, rows: usize, _finished: usize) -> usize {
         self.arrived += rows;
         self.arrived
     }

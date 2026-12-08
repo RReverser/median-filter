@@ -262,10 +262,9 @@ where
 /// ```
 pub struct StripFilter<P: Pixel> {
     driver: Box<dyn filter::StripDriver<P::Subpixel>>,
-    row_len: usize,
     height: usize,
     strip_rows: usize,
-    /// Rows of the image given, and those returned final.
+    /// Rows of the image given so far, and rows returned as final so far.
     given: usize,
     finished: usize,
 }
@@ -309,7 +308,6 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
             };
         Ok(Self {
             driver,
-            row_len,
             height,
             strip_rows,
             given: 0,
@@ -333,8 +331,9 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
         Some(StripMut { filter: self, rows })
     }
 
+    /// The buffer's row that holds the image's row `y`.
     fn slot(&self, y: usize) -> usize {
-        y % self.driver.buffer_rows() * self.row_len
+        y % self.driver.buffer_rows()
     }
 }
 
@@ -355,7 +354,10 @@ impl<'a, P: Pixel<Subpixel: OrdinalType> + 'static> StripMut<'a, P> {
         let filter = self.filter;
         filter.given += self.rows;
         let first = filter.finished;
-        filter.finished = filter.driver.commit(self.rows);
+        // The rows the next strip overwrites must be final, and returned.
+        let next = min(filter.strip_rows, filter.height - filter.given);
+        let needed = (filter.given + next).saturating_sub(filter.driver.buffer_rows());
+        filter.finished = filter.driver.commit(self.rows, needed);
         Finished {
             rows: first..filter.finished,
             filter,
@@ -367,16 +369,15 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> Deref for StripMut<'_, P> {
     type Target = [P::Subpixel];
 
     fn deref(&self) -> &Self::Target {
-        let start = self.filter.slot(self.filter.given);
-        &self.filter.driver.buffer()[start..start + self.rows * self.filter.row_len]
+        let filter = &self.filter;
+        filter.driver.rows(filter.slot(filter.given), self.rows)
     }
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> DerefMut for StripMut<'_, P> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let start = self.filter.slot(self.filter.given);
-        let len = self.rows * self.filter.row_len;
-        &mut self.filter.driver.buffer_mut()[start..start + len]
+        let first = self.filter.slot(self.filter.given);
+        self.filter.driver.rows_mut(first, self.rows)
     }
 }
 
@@ -409,9 +410,8 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> Finished<'_, P> {
     /// Each row's subpixels, top to bottom.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[P::Subpixel]> {
         let filter = self.filter;
-        self.rows.clone().map(move |y| {
-            let start = filter.slot(y);
-            &filter.driver.buffer()[start..start + filter.row_len]
-        })
+        self.rows
+            .clone()
+            .map(move |y| filter.driver.rows(filter.slot(y), 1))
     }
 }
