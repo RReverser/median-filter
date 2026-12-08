@@ -143,6 +143,10 @@ struct Variant {
     out_tile: u32,
     shift: u32,
     seed_rows: u32,
+    /// The input tile's side where its ordinal image goes in workgroup
+    /// memory, a byte a pixel, as `Variant::ordinal_on_chip` picks; 0 where
+    /// it stays in a buffer.
+    on_chip_in_tile: u32,
 }
 
 impl Variant {
@@ -182,6 +186,31 @@ impl Variant {
     const fn table_on_chip(sample_bits: u32, radix: bool) -> bool {
         Self::table_bytes(sample_bits, radix) + Self::FIXED_BYTES
             <= wgpu::Limits::defaults().max_compute_workgroup_storage_size
+    }
+
+    /// Bytes of an on-chip ordinal image of an input tile of side `in_tile`:
+    /// a byte a pixel, in rows padded to whole words.
+    const fn ordinal_bytes(in_tile: u32) -> u32 {
+        in_tile.next_multiple_of(4) * in_tile
+    }
+
+    /// Most blocks between the lowest and the highest that can hold a
+    /// window's result, so that a byte numbers them, with one value for the
+    /// blocks below and one for those above.
+    const BYTE_BLOCKS: u32 = 254;
+
+    /// The least block size, as a log2, that keeps the blocks that can hold
+    /// a window's result within `BYTE_BLOCKS`. A window's `support` pixels
+    /// all lie in the tile, so its result is at least the tile's `rank`th
+    /// value and at most the one `elements - support` past it: the blocks
+    /// from the one at position `rank - 1` to the one at
+    /// `elements - support + rank - 1` number at most
+    /// `(elements - support) >> shift` plus one.
+    fn least_byte_shift(elements: u32, support: u32) -> u32 {
+        let span = elements - support;
+        (u32::BITS.ilog2()..u32::BITS)
+            .find(|&shift| (span >> shift) < Self::BYTE_BLOCKS)
+            .expect("a block of the whole tile holds every result")
     }
 
     const fn table_bytes(sample_bits: u32, radix: bool) -> u32 {
@@ -242,29 +271,45 @@ impl Variant {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    fn new<C: OrdinalType>(radius: u32) -> Self {
+    fn new<C: OrdinalType>(radius: u32, storage: u32) -> Self {
         let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
         let sample_bits = 8 * size_of::<C>() as u32;
         // As large as a seed row's pivots and counts leave room for in the
-        // workgroup memory WebGPU promises, with the sort that takes the most.
+        // device's workgroup memory, with the sort that takes the most.
         let most_fixed =
             Self::fixed_bytes(sample_bits, false).max(Self::fixed_bytes(sample_bits, true));
-        let largest = (wgpu::Limits::defaults().max_compute_workgroup_storage_size - most_fixed)
-            / Self::ROW_BYTES;
+        let largest = (storage - most_fixed) / Self::ROW_BYTES;
         let side = (balanced.round() as u32)
             .max(C::MIN_TILE_SIDE as u32)
             .min(largest);
         let out_tile = side - side % Self::SEED_COLUMNS;
         let kernel = CircularKernel::new(radius as usize);
-        let radix = Self::radix(sample_bits, Self::elements(out_tile + 2 * radius, &kernel));
-        let (seed_rows, shift) =
-            Self::layout(out_tile, radius, Self::fixed_bytes(sample_bits, radix));
+        let in_tile = out_tile + 2 * radius;
+        let elements = Self::elements(in_tile, &kernel);
+        let radix = Self::radix(sample_bits, elements);
+        let fixed = Self::fixed_bytes(sample_bits, radix);
+        // The ordinal image goes in workgroup memory where it fits beside a
+        // seed row: the sweeps then read their ordinals on chip, as the CUDA
+        // code's do from shared memory.
+        let on_chip = fixed + Self::ordinal_bytes(in_tile) + Self::ROW_BYTES * out_tile <= storage;
+        let (seed_rows, shift) = if on_chip {
+            let support = u32::try_from(kernel.support).expect("a window fits u32");
+            Self::layout(
+                out_tile,
+                radius,
+                storage - fixed - Self::ordinal_bytes(in_tile),
+                Self::least_byte_shift(elements, support),
+            )
+        } else {
+            Self::layout(out_tile, radius, storage - fixed, u32::BITS.ilog2())
+        };
         Self {
             sample_bits,
             radix,
             out_tile,
             shift,
             seed_rows,
+            on_chip_in_tile: if on_chip { in_tile } else { 0 },
         }
     }
 
@@ -296,14 +341,14 @@ impl Variant {
     /// leave the last round mostly idle. Smaller blocks shorten each step's
     /// search, but lengthen the seeds'. Blocks are whole words of the
     /// windows' bitmasks, and rows powers of two, which divide every tile,
-    /// that fit the workgroup memory left.
-    fn layout(out_tile: u32, radius: u32, fixed_bytes: u32) -> (u32, u32) {
+    /// that fit the `room` bytes of workgroup memory left. Blocks are of at
+    /// least `1 << least_shift` pixels.
+    fn layout(out_tile: u32, radius: u32, room: u32, least_shift: u32) -> (u32, u32) {
         let kernel = CircularKernel::new(radius as usize);
         let window_rows = 2 * radius + 1;
-        let support = u32::try_from(kernel.support).unwrap_or(u32::MAX);
+        let support = u32::try_from(kernel.support).expect("a window fits u32");
         let elements = Self::elements(out_tile + 2 * radius, &kernel);
-        let fits = (wgpu::Limits::defaults().max_compute_workgroup_storage_size - fixed_bytes)
-            / (Self::ROW_BYTES * out_tile);
+        let fits = room / (Self::ROW_BYTES * out_tile);
         let rounds = |items: u32| items.div_ceil(Self::workgroup());
         let cost = |(rows, shift): (u32, u32)| {
             let step = 2 * window_rows + (1 << shift);
@@ -317,10 +362,10 @@ impl Variant {
         let rows = (0..=Self::SEED_COLUMNS.ilog2())
             .map(|power| 1 << power)
             .filter(|&rows| rows <= fits);
-        let shifts = u32::BITS.ilog2()..=elements.ilog2();
+        let shifts = least_shift..=elements.ilog2().max(least_shift);
         rows.flat_map(|rows| shifts.clone().map(move |shift| (rows, shift)))
             .min_by_key(|&layout| cost(layout))
-            .unwrap_or((1, u32::BITS.ilog2()))
+            .unwrap_or((1, least_shift))
     }
 
     /// Seed pixels, the shader's `NUM_SEEDS`.
@@ -363,6 +408,15 @@ impl Variant {
             .replace("{{SEED_COLUMNS}}", &Self::SEED_COLUMNS.to_string())
             .replace("{{SEED_ROWS}}", &self.seed_rows.to_string())
             .replace("{{MAX_RADIUS}}", &MAX_RADIUS.to_string())
+            .replace(
+                "{{ORDINAL_ON_CHIP}}",
+                &(self.on_chip_in_tile > 0).to_string(),
+            )
+            .replace(
+                "{{ORDINAL_STRIDE}}",
+                &self.on_chip_in_tile.next_multiple_of(4).max(4).to_string(),
+            )
+            .replace("{{ORDINAL_ROWS}}", &self.on_chip_in_tile.max(1).to_string())
     }
 }
 
@@ -379,6 +433,9 @@ struct Dims {
     tile_base: u32,
     threshold: i32,
     rank: u32,
+    low_block: u32,
+    /// The shader's struct takes whole pairs of words, as its `vec2` does.
+    padding: u32,
 }
 
 /// A percentile filter on a GPU device.
@@ -418,6 +475,9 @@ impl GpuFilter {
                 required_limits: wgpu::Limits {
                     max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
                     max_buffer_size: supported.max_buffer_size,
+                    // For the tiles' ordinal images, on chip where they fit.
+                    max_compute_workgroup_storage_size: supported
+                        .max_compute_workgroup_storage_size,
                     ..wgpu::Limits::default()
                 },
                 ..Default::default()
@@ -429,7 +489,9 @@ impl GpuFilter {
 
     /// Uses a device the caller already has, with at least WebGPU's default
     /// limits. The shader's prefix sum uses subgroups if the device has
-    /// [`wgpu::Features::SUBGROUP`].
+    /// [`wgpu::Features::SUBGROUP`], and the tiles' ordinal images go in
+    /// workgroup memory where its `max_compute_workgroup_storage_size` fits
+    /// them.
     #[must_use]
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
@@ -567,7 +629,10 @@ impl GpuFilter {
         let channels = u32::from(P::CHANNEL_COUNT);
         let filtered = channels - u32::from(P::HAS_ALPHA);
         let plan = Plan::new(
-            Variant::new::<P::Subpixel>(radius),
+            Variant::new::<P::Subpixel>(
+                radius,
+                self.device.limits().max_compute_workgroup_storage_size,
+            ),
             radius,
             percentile,
             [width, height],
@@ -850,6 +915,10 @@ impl Plan {
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
                 rank: u32::from(kernel.rank(percentile)),
+                // The block of the tile's `rank`th value, the lowest that can
+                // hold a window's result, as `Variant::least_byte_shift` says.
+                low_block: (u32::from(kernel.rank(percentile)) - 1) >> variant.shift,
+                padding: 0,
             },
             insets: kernel.insets().iter().copied().map(u32::from).collect(),
         }

@@ -106,6 +106,19 @@ const GROUPS_PER_THREAD: u32 = (NUM_GROUPS + WORKGROUP - 1u) / WORKGROUP;
 const WORD_HALVINGS: u32 = countTrailingZeros(WORD_BITS);
 // Steps a sweep takes, along either axis, from a seed towards the next.
 const MOST_STEPS: vec2<u32> = max(SEED_OFFSET, SPACING - 1u - SEED_OFFSET);
+// Whether the ordinal image goes in workgroup memory, a byte a pixel, as the
+// CUDA code's does in shared memory, where the host's choice of input tile
+// fits it beside the other workgroup arrays. Its rows are padded to whole
+// words, `ORDINAL_STRIDE` bytes, and the shader then knows the input tile's
+// side, `ORDINAL_ROWS`.
+const ORDINAL_ON_CHIP: bool = {{ORDINAL_ON_CHIP}};
+const ORDINAL_STRIDE: u32 = {{ORDINAL_STRIDE}}u;
+const ORDINAL_ROWS: u32 = {{ORDINAL_ROWS}}u;
+// Pixels side by side that one thread places and writes the ordinals of in
+// one word: four bytes on chip, two halves in the buffer.
+const GROUP_PIXELS: u32 = select(2u, 4u, ORDINAL_ON_CHIP);
+// Rounds of the workgroup over the ordinal image's words.
+const GROUP_ROUNDS: u32 = select(PAIR_ROUNDS, (ORDINAL_STRIDE / 4u * ORDINAL_ROWS + WORKGROUP - 1u) / WORKGROUP, ORDINAL_ON_CHIP);
 
 struct Dims {
     // The image's width and height, in pixels.
@@ -128,6 +141,11 @@ struct Dims {
     threshold: i32,
     // One-based rank of the result within a window.
     rank: u32,
+    // The block of the tile's `rank`th value, the lowest that can hold a
+    // window's result: an on-chip ordinal is 1 there, 0 below it, and counts
+    // up to 255 for the blocks above.
+    low_block: u32,
+    padding: u32,
 }
 
 @group(0) @binding(0) var<uniform> dims: Dims;
@@ -156,8 +174,12 @@ const TABLE_ON_CHIP: bool = {{TABLE_ON_CHIP}};
 @group(0) @binding(6) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
 // Per slot: the ordinal block of each input tile pixel, in rows of the
 // radius's input tile, 16 bits each, two pixels side by side to a word, the
-// left one's in the low half.
+// left one's in the low half; unused where the ordinal image is on chip.
 @group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
+// The on-chip ordinal image, where `ORDINAL_ON_CHIP`: each pixel's block as a
+// byte relative to `dims.low_block`, four pixels side by side to a word, the
+// leftmost in the low byte.
+var<workgroup> ordinal_bytes: array<u32, ORDINAL_STRIDE / 4u * ORDINAL_ROWS>;
 
 // A window's pivot, as the crate's `Pivot`: the omnigram block its search
 // starts from, and how many of its pixels are in the blocks below.
@@ -228,10 +250,73 @@ fn ordinal_index(pixel: vec2<u32>) -> u32 {
     return tile.first_pixel + pixel.y * dims.in_tile + pixel.x;
 }
 
-// The ordinal block of input tile pixel `pixel`.
+// The ordinal block of input tile pixel `pixel`, from the buffer.
 fn read_ordinal(pixel: vec2<u32>) -> u32 {
     let index = ordinal_index(pixel);
     return extractBits(ordinal[index / 2u], index % 2u * HALF_BITS, HALF_BITS);
+}
+
+// The on-chip ordinal of block `block`: 0 below `dims.low_block`, 1 there,
+// and up to 255 above. The blocks that can hold a window's result are at
+// most 254, as the host's block size keeps them, so every such block has its
+// own value and the comparisons with one are exact.
+fn ordinal_byte(block: u32) -> u32 {
+    if block < dims.low_block {
+        return 0u;
+    }
+    return min(block - dims.low_block + 1u, 255u);
+}
+
+// Input tile pixel `pixel`'s on-chip ordinal.
+fn read_ordinal_byte(pixel: vec2<u32>) -> u32 {
+    return extractBits(ordinal_bytes[pixel.y * (ORDINAL_STRIDE / 4u) + pixel.x / 4u], pixel.x % 4u * 8u, 8u);
+}
+
+// Whether input tile pixel `pixel`'s block is below `block`, a block that can
+// hold a window's result, as a pivot's is.
+fn ordinal_below(pixel: vec2<u32>, block: u32) -> bool {
+    if ORDINAL_ON_CHIP {
+        return read_ordinal_byte(pixel) < block + 1u - dims.low_block;
+    }
+    return read_ordinal(pixel) < block;
+}
+
+// A block that counts input tile pixel `pixel` as its own block does for the
+// seeds' histograms, which need only the counts below each block that can
+// hold a result: its own block, or for an on-chip ordinal outside those
+// blocks, the one just below them or a block above them.
+fn ordinal_block(pixel: vec2<u32>) -> u32 {
+    if ORDINAL_ON_CHIP {
+        let byte = read_ordinal_byte(pixel);
+        if byte == 0u {
+            return dims.low_block - 1u;
+        }
+        return min(dims.low_block + byte - 1u, dims.num_blocks - 1u);
+    }
+    return read_ordinal(pixel);
+}
+
+// Pixels side by side, in groups of `GROUP_PIXELS`, in a row of the ordinal
+// image, padded to whole words where it's on chip.
+fn row_groups(in_tile: u32) -> u32 {
+    return select(in_tile, ORDINAL_STRIDE, ORDINAL_ON_CHIP) / GROUP_PIXELS;
+}
+
+// Ordinal `k` of a group of pixels, of block `block`, in the group's word.
+fn group_ordinal(block: u32, k: u32) -> u32 {
+    if ORDINAL_ON_CHIP {
+        return ordinal_byte(block) << (k * 8u);
+    }
+    return block << (k * HALF_BITS);
+}
+
+// Writes the word of group `group` of the ordinal image.
+fn write_ordinal_group(group: u32, word: u32) {
+    if ORDINAL_ON_CHIP {
+        ordinal_bytes[group] = word;
+    } else {
+        ordinal[(tile.first_pixel + GROUP_PIXELS * group) / 2u] = word;
+    }
 }
 
 fn pack_coord(pixel: vec2<u32>) -> u32 {
@@ -377,8 +462,8 @@ fn update_count(origin: vec2<i32>, step: vec2<i32>, pivot: ptr<function, Pivot>)
         let line = origin + across * (k - radius);
         let leading = vec2<u32>(line + step * (half_chord + 1));
         let trailing = vec2<u32>(line - step * half_chord);
-        (*pivot).count += u32(read_ordinal(leading) < (*pivot).block);
-        (*pivot).count -= u32(read_ordinal(trailing) < (*pivot).block);
+        (*pivot).count += u32(ordinal_below(leading, (*pivot).block));
+        (*pivot).count -= u32(ordinal_below(trailing, (*pivot).block));
     }
 }
 
@@ -506,19 +591,21 @@ fn radix_sort(lid: u32, pixels: u32, in_tile: u32) {
     storageBarrier();
     workgroupBarrier();
 
-    for (var round = 0u; round < PAIR_ROUNDS; round++) {
-        let pair_index = round * WORKGROUP + lid;
-        if pair_index >= pixels / 2u {
+    let groups = row_groups(in_tile);
+    for (var round = 0u; round < GROUP_ROUNDS; round++) {
+        let group = round * WORKGROUP + lid;
+        if group >= groups * in_tile {
             break;
         }
-        var blocks = 0u;
-        for (var half = 0u; half < 2u; half++) {
-            let i = 2u * pair_index + half;
-            if covered(vec2<u32>(i % in_tile, i / in_tile)) {
-                blocks |= pairs[first_block_of_pixel + i].x << (half * HALF_BITS);
+        let first = vec2<u32>(group % groups * GROUP_PIXELS, group / groups);
+        var word = 0u;
+        for (var k = 0u; k < GROUP_PIXELS; k++) {
+            let pixel = first + vec2<u32>(k, 0u);
+            if pixel.x < in_tile && covered(pixel) {
+                word |= group_ordinal(pairs[first_block_of_pixel + pixel.y * in_tile + pixel.x].x, k);
             }
         }
-        ordinal[(tile.first_pixel + 2u * pair_index) / 2u] = blocks;
+        write_ordinal_group(group, word);
     }
 }
 
@@ -673,29 +760,30 @@ fn sort_tile(lid: u32) {
     storageBarrier();
 
     // Places each pixel, and writes its block to the ordinal image as it goes:
-    // each pixel's block in the omnigram, unquantized, as in the crate. The
-    // CUDA code clamps blocks to the 256 around those that can hold results,
-    // to fit bytes, but 16 bits hold any. A thread places a pair of pixels
+    // each pixel's block in the omnigram, unquantized in the buffer, as in
+    // the crate, and on chip clamped to a byte around the blocks that can
+    // hold results, as the CUDA code does. A thread places a group of pixels
     // side by side, and writes their word of the ordinal image whole. Pixels
-    // outside every window get block 0, since nothing reads them.
-    for (var round = 0u; round < PAIR_ROUNDS; round++) {
-        let pair = round * WORKGROUP + lid;
-        if pair >= pixels / 2u {
+    // outside every window get 0, since nothing reads them.
+    let groups = row_groups(in_tile);
+    for (var round = 0u; round < GROUP_ROUNDS; round++) {
+        let group = round * WORKGROUP + lid;
+        if group >= groups * in_tile {
             break;
         }
-        var blocks = 0u;
-        for (var half = 0u; half < 2u; half++) {
-            let i = 2u * pair + half;
-            let pixel = vec2<u32>(i % in_tile, i / in_tile);
-            if covered(pixel) {
+        let first = vec2<u32>(group % groups * GROUP_PIXELS, group / groups);
+        var word = 0u;
+        for (var k = 0u; k < GROUP_PIXELS; k++) {
+            let pixel = first + vec2<u32>(k, 0u);
+            if pixel.x < in_tile && covered(pixel) {
                 let value = read_input(pixel);
                 let at = atomicAdd(&counts[value], 1u);
                 let block = at >> SHIFT;
                 omnigram[tile.first_block + block][at % BLOCK] = pack_coord(pixel);
-                blocks |= block << (half * HALF_BITS);
+                word |= group_ordinal(block, k);
             }
         }
-        ordinal[(tile.first_pixel + 2u * pair) / 2u] = blocks;
+        write_ordinal_group(group, word);
     }
 
     // Clears a buffer's table for the next tile, once every thread is done
@@ -723,7 +811,9 @@ fn sort_tile(lid: u32) {
         }
         omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
     }
+    // Both, as the ordinal image is in a buffer or in workgroup memory.
     storageBarrier();
+    workgroupBarrier();
 }
 
 // The tile's filtering, once `sort_tile` has filled its omnigram and ordinal
@@ -755,11 +845,14 @@ fn filter_tile(lid: u32) {
             if x >= row.x + diameter - inset {
                 break;
             }
-            let block = read_ordinal(vec2<u32>(x, row.y));
+            let block = ordinal_block(vec2<u32>(x, row.y));
             atomicAdd(&histograms[tile.first_block + block][seed / 2u], 1u << (seed % 2u * HALF_BITS));
         }
     }
+    // Both: with the storage barrier alone, NVIDIA's Vulkan driver has let a
+    // seed's search read its histogram before every thread's counts landed.
     storageBarrier();
+    workgroupBarrier();
 
     // Finds the block with each seed's result, across the seed's share of the
     // workgroup rather than on one thread: each thread sums its part of the
