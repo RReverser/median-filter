@@ -3,9 +3,9 @@ use std::cmp::{max, min};
 use std::fmt::{self, Debug};
 use std::iter::zip;
 use std::ops::{DerefMut, Range};
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::{array, mem};
 
@@ -623,22 +623,41 @@ impl<'s> Spawn<'s> for rayon::Scope<'s> {
     }
 }
 
-/// The tasks of an image filtered a strip at a time: how many run, and how
-/// many columns of each band are left to write back, which wakes `waker`
-/// once none are.
+/// What a `Streaming` filter shares with its tasks. Its tasks run on
+/// Rayon's pool, detached, and the last of them to finish frees the
+/// filter's memory.
 struct Tasks {
-    running: AtomicUsize,
+    /// How many columns of each band are still to be written back. The
+    /// task that writes back a band's last column wakes `waker`.
     unwritten: Vec<AtomicUsize>,
     waker: AtomicWaker,
+    /// How many tasks are running, plus one until the filter is dropped.
+    users: AtomicUsize,
+    /// Frees the filter's memory, this included.
+    free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Tasks {
+    /// Called when a task finishes, or the filter is dropped. The last call
+    /// frees the memory.
+    fn release(&self) {
+        if self.users.fetch_sub(1, Ordering::Release) == 1 {
+            // Sees every other user's writes before freeing.
+            atomic::fence(Ordering::Acquire);
+            let free = self.free.lock().expect("no worker panicked").take();
+            free.expect("freed once")();
+        }
+    }
 }
 
 impl Spawn<'static> for &'static Tasks {
     fn spawn(&self, task: impl FnOnce(&Self) + Send + 'static) {
         let tasks = *self;
-        tasks.running.fetch_add(1, Ordering::Relaxed);
+        // Can't free the memory meanwhile: the caller is a user too.
+        tasks.users.fetch_add(1, Ordering::Relaxed);
         rayon::spawn(move || {
             task(&tasks);
-            tasks.running.fetch_sub(1, Ordering::Release);
+            tasks.release();
         });
     }
 
@@ -863,9 +882,8 @@ struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
 /// Rayon's pool while more rows arrive; its tiles also wait for their rows
 /// to arrive.
 struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> {
-    /// `Owned`, freed once no task runs.
-    owned: NonNull<Owned<P, O>>,
-    /// The tasks' state, which borrows `owned`, and is freed with it.
+    /// The tasks' state, which borrows the `Owned` buffers. Both are freed
+    /// by `Tasks::release`.
     state: &'static InPlace<'static, P, O, A>,
     tasks: &'static Tasks,
     /// Rows of the image that have arrived.
@@ -880,11 +898,28 @@ struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: A
     finished_bands: usize,
 }
 
-// SAFETY: `owned` is only reached through `state` and `tasks`, which are
-// `Sync`.
-unsafe impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> Send
-    for Streaming<P, O, A>
-{
+/// A `Streaming` filter's memory: its `Owned` buffers, and the tasks'
+/// state, which borrows them.
+struct Leaked<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+    owned: NonNull<Owned<P, O>>,
+    state: NonNull<InPlace<'static, P, O, A>>,
+}
+
+// SAFETY: the thread that frees it is the only one left that uses it.
+unsafe impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Send for Leaked<P, O, A> {}
+
+impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Leaked<P, O, A> {
+    /// # Safety
+    ///
+    /// Nothing may use the memory anymore.
+    unsafe fn free(self) {
+        // SAFETY: both are leaked boxes, and nothing uses them, as the
+        // caller guarantees. The state borrows the buffers, so it goes first.
+        unsafe {
+            drop(Box::from_raw(self.state.as_ptr()));
+            drop(Box::from_raw(self.owned.as_ptr()));
+        }
+    }
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static>
@@ -909,21 +944,23 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
         } else {
             0
         };
-        let owned = Box::leak(Box::new(Owned::<P, O> {
+        let owned = Box::into_raw(Box::new(Owned::<P, O> {
             filter,
             image: bytemuck::zeroed_vec((layout.image_rows + mirrored) * width * layout.channels),
             buffers: Buffers::new(&layout),
             tiles_waiting,
             write_backs_waiting,
             tasks: Tasks {
-                running: AtomicUsize::new(0),
                 unwritten: (0..layout.bands())
                     .map(|_| AtomicUsize::new(layout.columns()))
                     .collect(),
                 waker: AtomicWaker::new(),
+                // The filter itself.
+                users: AtomicUsize::new(1),
+                free: Mutex::new(None),
             },
         }));
-        let owned_ptr = NonNull::from(&mut *owned);
+        // SAFETY: just leaked, and freed only by `Leaked::free`.
         let Owned {
             filter,
             image,
@@ -936,8 +973,8 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             tiles_waiting,
             write_backs_waiting,
             tasks,
-        } = owned;
-        let state = Box::leak(Box::new(InPlace {
+        } = unsafe { &mut *owned };
+        let state = Box::into_raw(Box::new(InPlace {
             filter,
             arch,
             layout,
@@ -948,9 +985,16 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             tiles_waiting,
             write_backs_waiting,
         }));
+        let leaked = Leaked {
+            owned: NonNull::new(owned).expect("a box"),
+            state: NonNull::new(state).expect("a box"),
+        };
+        // SAFETY: `Tasks::release` calls it once nothing uses the memory.
+        *tasks.free.get_mut().expect("not shared yet") =
+            Some(Box::new(move || unsafe { leaked.free() }));
         Self {
-            owned: owned_ptr,
-            state,
+            // SAFETY: just leaked, and freed only once nothing uses it.
+            state: unsafe { &*state },
             tasks,
             arrived: 0,
             mirrored,
@@ -964,16 +1008,9 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     for Streaming<P, O, A>
 {
     fn drop(&mut self) {
-        // A short wait, even if the caller stops early: for the tiles that
-        // run, and those they start from the rows that arrived.
-        let tasks = self.tasks;
-        spin_until(|| (tasks.running.load(Ordering::Acquire) == 0).then_some(()));
-        // SAFETY: no task runs, and both were leaked boxes, `state` borrowing
-        // `owned`.
-        unsafe {
-            drop(Box::from_raw(ptr::from_ref(self.state).cast_mut()));
-            drop(Box::from_raw(self.owned.as_ptr()));
-        }
+        // Running tasks finish without waiting for the filter, and the last
+        // of them frees its memory.
+        self.tasks.release();
     }
 }
 
