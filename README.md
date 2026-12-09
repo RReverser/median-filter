@@ -106,8 +106,9 @@ keeps 16-bit histograms in a map. On the same machine, it takes:
 
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
-`js/index.js` exports `percentileFilter(image, radius, percentile = 0.5)` as
-its default. It filters the red, green and blue of an image on a thread
+`js/index.js` exports
+`percentileFilter(image, radius, percentile = 0.5, { signal } = {})` as its
+default. It filters the red, green and blue of an image on a thread
 pool, and keeps alpha. It never blocks the thread that calls it, so it can
 run on the page's main thread.
 
@@ -128,7 +129,10 @@ for await (const rows of percentileFilter(image, 25)) {
 }
 ```
 
-Breaking out of the loop stops the filter.
+Breaking out of the loop stops the filter. That can only happen when rows
+arrive, so to stop it at any time, such as when the settings change, pass an
+`AbortSignal`: the loop then throws its reason as soon as the filter has
+stopped.
 
 The threads share memory, so the page has to be
 [cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
