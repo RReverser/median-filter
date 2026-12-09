@@ -268,8 +268,9 @@ pnpm bench --baseline ../median-filter-main
 ```
 
 `--sources` instead times this build given the image each way it lists,
-against the first: `imagedata`; and `bitmap`, an `ImageBitmap`, which the
-worker reads a strip at a time from a canvas:
+against the first: `imagedata`; `bitmap`, an `ImageBitmap`, which the
+worker reads a strip at a time from a canvas; and `webgl`, read through
+WebGL, unless it draws in software, as in a machine without a GPU:
 
 ```bash
 pnpm bench --sources imagedata,bitmap

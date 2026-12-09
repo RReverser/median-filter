@@ -11,7 +11,10 @@ use crate::{Edges, MAX_RADIUS, MedianFilter};
 use image::Rgba;
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::prelude::*;
-use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
+use web_sys::{
+    ImageBitmap, ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d,
+    WebGl2RenderingContext as Gl,
+};
 
 #[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
@@ -166,4 +169,146 @@ fn put_rows(
     data.copy_from(run);
     let image = ImageData::new_with_js_u8_clamped_array_and_sh(&data, width, rows)?;
     context.put_image_data(&image, 0.0, f64::from(y))
+}
+
+/// A size or position as WebGL takes it.
+fn gl_int(value: u32) -> i32 {
+    i32::try_from(value).expect("within WebGL's limits")
+}
+
+/// Filters `bitmap` as `percentileFilter` does an `ImageData`, through WebGL,
+/// and returns a new `ImageBitmap`.
+///
+/// Uploads `bitmap` to a texture, reads a strip of rows at a time from it
+/// with `readPixels` straight into the module's memory, and writes the rows
+/// each strip finishes with `texSubImage2D` straight from it into another
+/// texture, which it draws into a canvas at the end.
+///
+/// `bitmap`'s colours must not be premultiplied by alpha, as WebGL uploads
+/// an `ImageBitmap` as it is: make it with `premultiplyAlpha: 'none'`.
+///
+/// Returns `undefined`, for the caller to filter `bitmap` some other way,
+/// if WebGL 2 is unavailable or draws in software, which is slower than a
+/// canvas.
+///
+/// # Errors
+///
+/// Throws as `percentileFilter` does.
+#[wasm_bindgen(js_name = percentileFilterWebGl)]
+pub fn percentile_filter_webgl(
+    bitmap: &ImageBitmap,
+    radius: u32,
+    percentile: f32,
+) -> Result<Option<ImageBitmap>, JsValue> {
+    let filter = filter(radius, percentile)?;
+    let (width, height) = (bitmap.width(), bitmap.height());
+    let (w, h) = (gl_int(width), gl_int(height));
+    let canvas = OffscreenCanvas::new(width, height)?;
+    let options = js_sys::Object::new();
+    for (option, value) in [
+        // As blitting into a multisampled framebuffer can't flip the image.
+        ("antialias", false),
+        // As the filter's output isn't premultiplied.
+        ("premultipliedAlpha", false),
+        // Refuses software rendering, where the browser knows of it.
+        ("failIfMajorPerformanceCaveat", true),
+    ] {
+        js_sys::Reflect::set(&options, &option.into(), &value.into())?;
+    }
+    let Some(gl) = canvas.get_context_with_context_options("webgl2", &options)? else {
+        return Ok(None);
+    };
+    let gl: Gl = gl.unchecked_into();
+    if is_software(&gl) {
+        return Ok(None);
+    }
+    let no_texture = || JsError::new("WebGL could not make a texture");
+    let no_framebuffer = || JsError::new("WebGL could not make a framebuffer");
+    // A framebuffer of a new texture of the image's size.
+    let framebuffer = |target: u32| -> Result<_, JsValue> {
+        let texture = gl.create_texture().ok_or_else(no_texture)?;
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
+        gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, w, h);
+        let framebuffer = gl.create_framebuffer().ok_or_else(no_framebuffer)?;
+        gl.bind_framebuffer(target, Some(&framebuffer));
+        gl.framebuffer_texture_2d(
+            target,
+            Gl::COLOR_ATTACHMENT0,
+            Gl::TEXTURE_2D,
+            Some(&texture),
+            0,
+        );
+        Ok(framebuffer)
+    };
+    // The input, read from, and the output, the texture bound last, written
+    // to. Row `y` of either is the image's row `y`, from the top.
+    framebuffer(Gl::READ_FRAMEBUFFER)?;
+    gl.tex_sub_image_2d_with_u32_and_u32_and_image_bitmap(
+        Gl::TEXTURE_2D,
+        0,
+        0,
+        0,
+        Gl::RGBA,
+        Gl::UNSIGNED_BYTE,
+        bitmap,
+    )?;
+    let output = framebuffer(Gl::DRAW_FRAMEBUFFER)?;
+    filter_strips(
+        &filter,
+        (width, height),
+        |y, rows, strip| {
+            gl.read_pixels_with_opt_u8_array(
+                0,
+                gl_int(y),
+                w,
+                gl_int(rows),
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                Some(strip),
+            )
+        },
+        |y, rows, run| {
+            gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(
+                Gl::TEXTURE_2D,
+                0,
+                0,
+                gl_int(y),
+                w,
+                gl_int(rows),
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                Some(run),
+            )
+        },
+    )?;
+    // The output into the canvas, flipped: its first row is at the bottom.
+    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&output));
+    gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+    gl.blit_framebuffer(0, 0, w, h, 0, h, w, 0, Gl::COLOR_BUFFER_BIT, Gl::NEAREST);
+    canvas.transfer_to_image_bitmap().map(Some)
+}
+
+/// Whether `gl` draws with a software rasterizer that the browser doesn't
+/// flag as a performance caveat, such as Chrome's `SwiftShader`.
+fn is_software(gl: &Gl) -> bool {
+    /// `WEBGL_debug_renderer_info`'s `UNMASKED_RENDERER_WEBGL`.
+    const UNMASKED_RENDERER: u32 = 0x9246;
+    // Firefox names the renderer in `RENDERER`, and deprecates the extension.
+    let parameter = match gl.get_extension("WEBGL_debug_renderer_info") {
+        Ok(Some(_)) => UNMASKED_RENDERER,
+        _ => Gl::RENDERER,
+    };
+    let renderer = gl
+        .get_parameter(parameter)
+        .ok()
+        .and_then(|renderer| renderer.as_string())
+        .unwrap_or_default();
+    [
+        "SwiftShader",
+        "llvmpipe",
+        "softpipe",
+        "Microsoft Basic Render Driver",
+    ]
+    .iter()
+    .any(|name| renderer.contains(name))
 }

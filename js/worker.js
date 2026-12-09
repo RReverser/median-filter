@@ -14,10 +14,10 @@ const filter = relaxed
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);
 
-self.onmessage = ({ data: { id, imageData, bitmap, radius, percentile } }) => {
+self.onmessage = ({ data: { id, imageData, bitmap, webgl, radius, percentile } }) => {
   try {
     if (bitmap) {
-      const output = filterBitmap(bitmap, radius, percentile);
+      const output = filterBitmap(bitmap, webgl, radius, percentile);
       self.postMessage({ id, output }, [output]);
       return;
     }
@@ -29,9 +29,16 @@ self.onmessage = ({ data: { id, imageData, bitmap, radius, percentile } }) => {
 };
 self.postMessage({ maxRadius: filter.maxRadius(), relaxed });
 
-// Filters `bitmap`, and closes it. Draws it into a canvas whose pixels stay
-// in memory, for the filter to read and write a strip at a time.
-function filterBitmap(bitmap, radius, percentile) {
+// Filters `bitmap`, and closes it, through WebGL, unless it draws in
+// software, or else through a canvas.
+function filterBitmap(bitmap, webgl, radius, percentile) {
+  const output = webgl && filter.percentileFilterWebGl(bitmap, radius, percentile);
+  if (output) {
+    bitmap.close();
+    return output;
+  }
+  // Drawn into a canvas whose pixels stay in memory, for the filter to read
+  // and write a strip at a time.
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   canvas.getContext('2d', { willReadFrequently: true }).drawImage(bitmap, 0, 0);
   bitmap.close();
