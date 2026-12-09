@@ -42,6 +42,12 @@ laid out:
   own table, overlaps those waits.
 - **16-bit ordinals for 16-bit pixels at every radius.** The reference
   quantizes them to 8 bits up to radius 32.
+- **Wide tiles at large radii.** A tile with byte coordinates is at most 256
+  pixels a side, which leaves a window of radius 124 output tiles 8 pixels a
+  side, each sorting its whole input tile. From radius 100 on x86-64 and
+  WebAssembly, and 106 to 110 elsewhere, tiles take 16-bit coordinates and
+  name each pivot by its block of 64 ordinals, which fits 16 bits as pivots
+  are block-aligned, so they can be up to 512 pixels a side.
 - **No padded copy of the image.** The image is read where it is, and the
   zeros around it are described rather than stored.
 - **Filtered in place.** The image is overwritten, without allocating an

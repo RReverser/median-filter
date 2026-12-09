@@ -2,10 +2,11 @@ use std::cmp::{max, min};
 use std::iter::zip;
 use std::ops::{Add, AddAssign, RangeFull, RangeInclusive, Sub};
 
-use crate::arch::{Arch, Native};
+use bytemuck::Zeroable;
+
 use crate::geometry::{TileCoord, Vec2};
 use crate::omnigram::OmnigramItem;
-use crate::ordinal::OrdinalType;
+use crate::ordinal::{Ordinal, OrdinalType};
 use crate::tile::SortPosition;
 use crate::view::{PaddedRow, PaddedView};
 
@@ -49,27 +50,24 @@ impl SeenValues for RangeInclusive<usize> {
 // Their positions and coordinates are consecutive, so this is a plain fill
 // that vectorises.
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "positions and coordinates fit their types"
-)]
-fn place_zeros<O: OrdinalType>(
+#[expect(clippy::cast_possible_truncation, reason = "positions fit 32 bits")]
+fn place_zeros<O: Ordinal>(
     ordinals: &mut [O::Stored],
     x: usize,
     y: usize,
-    next: &mut SortPosition,
-    items: &mut [OmnigramItem],
+    next: &mut O::Position,
+    items: &mut [OmnigramItem<O::Axis>],
 ) {
-    let start = *next as usize;
+    let start = next.index();
     // As for single pixels, the entry may wrap to zero past the last zero.
-    *next = next.wrapping_add(ordinals.len() as SortPosition);
+    *next = next.wrapping_add_count(ordinals.len());
     let items = &mut items[start..][..ordinals.len()];
     for (offset, (ordinal, item)) in zip(ordinals, items).enumerate() {
         *item = OmnigramItem {
             pixel: 0,
-            coord: TileCoord(Vec2([x + offset, y]).to_bytes()),
+            coord: TileCoord(Vec2([x + offset, y]).narrow()),
         };
-        *ordinal = O::cast_from_u16((start + offset) as u16).store();
+        *ordinal = O::from_exact((start + offset) as u32).store();
     }
 }
 
@@ -79,12 +77,12 @@ fn place_zeros<O: OrdinalType>(
 /// first item with each value, then places the items in raster order, so
 /// equal pixels stay in raster order. Uses the table's entries within
 /// `seen`, and leaves them zero for the next tile.
-pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
+pub fn sort_in_one<C: OrdinalType, O: Ordinal>(
     padded_input: PaddedView<C>,
     seen: &C::SeenValues,
-    table: &mut C::PerValue<SortPosition>,
+    table: &mut C::PerValue<O::Position>,
     ordinal_image: &mut [O::Stored],
-    tuples: &mut [OmnigramItem],
+    tuples: &mut [OmnigramItem<O::Axis>],
 ) {
     let cols = padded_input.cols;
 
@@ -95,24 +93,16 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
             // Wraps to zero only when all 2^16 pixels of the largest tile
             // have this value; see `SortPosition`.
             let count = &mut table[pixel.pixel_value()];
-            *count = count.wrapping_add(1);
+            *count = count.wrapping_add_count(1);
         }
     }
     // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "wrapping is intended, as `SortPosition` describes"
-    )]
-    {
-        let zeros = padded_input.rows * cols - padded_input.image_pixels();
-        table[0] = table[0].wrapping_add(zeros as SortPosition);
-    }
+    let zeros = padded_input.rows * cols - padded_input.image_pixels();
+    table[0] = table[0].wrapping_add_count(zeros);
 
     // Turns the count of each value that may occur into the position of its
     // first item.
-    // By the target's own features: the sort has no use for those found at
-    // run time, and taking the filter's choice would build it once for each.
-    Native::default().counts_to_positions(&mut table[seen.clone()]);
+    O::Position::counts_to_positions(&mut table[seen.clone()]);
 
     // Places the items, writing the ordinal image along the way.
     for (y, (row, ordinals)) in
@@ -143,7 +133,7 @@ pub fn sort_in_one<C: OrdinalType, O: OrdinalType>(
 // scalar loads and inserts, or, for sums done in 64-bit words, into scalar
 // multiplies.
 #[inline]
-pub fn counts_to_positions<V: PrefixLanes<N>, const N: usize>(entries: &mut [SortPosition]) {
+pub fn counts_to_positions<V: PrefixLanes<N>, const N: usize>(entries: &mut [u16]) {
     /// Lanes of each group.
     const GROUP: usize = 8;
 
@@ -197,8 +187,8 @@ pub trait PrefixLanes<const N: usize>:
     Copy + Add<Output = Self> + Sub<Output = Self> + AddAssign
 {
     const ZERO: Self;
-    fn new(lanes: [SortPosition; N]) -> Self;
-    fn to_array(self) -> [SortPosition; N];
+    fn new(lanes: [u16; N]) -> Self;
+    fn to_array(self) -> [u16; N];
     /// Each lane from the lane `indices` names, or zero where that is out
     /// of range.
     fn shuffle_zeroing(self, indices: Self) -> Self;
@@ -209,11 +199,11 @@ macro_rules! prefix_lanes {
         impl PrefixLanes<$lanes> for wide::$vector {
             const ZERO: Self = Self::ZERO;
             #[inline]
-            fn new(lanes: [SortPosition; $lanes]) -> Self {
+            fn new(lanes: [u16; $lanes]) -> Self {
                 Self::new(lanes)
             }
             #[inline]
-            fn to_array(self) -> [SortPosition; $lanes] {
+            fn to_array(self) -> [u16; $lanes] {
                 self.to_array()
             }
             #[inline]
@@ -235,12 +225,12 @@ prefix_lanes! {
 /// Each band's items with a value follow those of the bands above, so equal
 /// pixels still end up in raster order. See `U8_SORT_BANDS` for when this
 /// pays.
-pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
+pub fn sort_in_bands<C: OrdinalType, O: Ordinal, const K: usize>(
     padded_input: PaddedView<C>,
     seen: &C::SeenValues,
-    tables: &mut [C::PerValue<SortPosition>; K],
+    tables: &mut [C::PerValue<O::Position>; K],
     ordinal_image: &mut [O::Stored],
-    tuples: &mut [OmnigramItem],
+    tuples: &mut [OmnigramItem<O::Axis>],
 ) {
     let cols = padded_input.cols;
     // Splits the rows into bands, each sorted against its own table.
@@ -251,22 +241,22 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
         padded_input.sub(top..bottom, 0..cols)
     });
 
-    count_in_bands(&bands, band_rows, tables);
+    count_in_bands::<C, O::Position, K>(&bands, band_rows, tables);
 
     // Turns the counts into each band's position of its first item with
     // each value: after every band's items with lower values, and after
     // the earlier bands' items with the same value.
     // Sums modulo the entry's range, exact as positions below 2^16.
-    let mut position: SortPosition = 0;
+    let mut position = O::Position::zeroed();
     let mut entries = tables
         .each_mut()
         .map(|table| table[seen.clone()].iter_mut());
     let (first, rest) = entries.split_first_mut().expect("a band");
     for entry in first {
-        position = position.wrapping_add(std::mem::replace(entry, position));
+        position = position.wrapping_add_position(std::mem::replace(entry, position));
         for entries in &mut *rest {
             let entry = entries.next().expect("tables of the same length");
-            position = position.wrapping_add(std::mem::replace(entry, position));
+            position = position.wrapping_add_position(std::mem::replace(entry, position));
         }
     }
 
@@ -306,10 +296,10 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
 
 /// Counts each band's pixels with each value in its table, side by side.
 /// The border's zeros are counted together, after the image's pixels.
-fn count_in_bands<C: OrdinalType, const K: usize>(
+fn count_in_bands<C: OrdinalType, P: SortPosition, const K: usize>(
     bands: &[PaddedView<C>; K],
     band_rows: usize,
-    tables: &mut [C::PerValue<SortPosition>; K],
+    tables: &mut [C::PerValue<P>; K],
 ) {
     let mut band_iters = bands.map(PaddedView::rows);
     for _ in 0..band_rows {
@@ -321,7 +311,7 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
                 for (table, pixels) in zip(&mut *tables, &pixels) {
                     let count = &mut table[pixels[x].pixel_value()];
                     // Wraps only for a tile of one value; see `SortPosition`.
-                    *count = count.wrapping_add(1);
+                    *count = count.wrapping_add_count(1);
                 }
             }
         } else {
@@ -329,7 +319,7 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
                 for &pixel in row.iter().flat_map(|row| row.pixels) {
                     let count = &mut table[pixel.pixel_value()];
                     // Wraps only for a tile of one value; see `SortPosition`.
-                    *count = count.wrapping_add(1);
+                    *count = count.wrapping_add_count(1);
                 }
             }
         }
@@ -337,13 +327,7 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
     for (table, band) in zip(&mut *tables, bands) {
         let zeros = band.rows * band.cols - band.image_pixels();
         // Up to 2^16 zeros, which wrap to zero in a 16-bit entry.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "wrapping is intended, as `SortPosition` describes"
-        )]
-        {
-            table[0] = table[0].wrapping_add(zeros as SortPosition);
-        }
+        table[0] = table[0].wrapping_add_count(zeros);
     }
 }
 
@@ -364,12 +348,12 @@ fn same_shape<'a, C: Copy, const K: usize>(
 /// `ordinals[band]`, all of the same shape, side by side: each band's zeros
 /// before the image, then the bands' pixels a column at a time, then each
 /// band's zeros after.
-fn place_side_by_side<C: OrdinalType, O: OrdinalType, const K: usize>(
+fn place_side_by_side<C: OrdinalType, O: Ordinal, const K: usize>(
     rows: [PaddedRow<C>; K],
     ordinals: [&mut [O::Stored]; K],
     ys: [usize; K],
-    tables: &mut [C::PerValue<SortPosition>; K],
-    items: &mut [OmnigramItem],
+    tables: &mut [C::PerValue<O::Position>; K],
+    items: &mut [OmnigramItem<O::Axis>],
 ) {
     let (before, len) = (rows[0].before, rows[0].pixels.len());
     let after = before + len;
@@ -400,36 +384,36 @@ fn place_side_by_side<C: OrdinalType, O: OrdinalType, const K: usize>(
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "positions and coordinates fit their types"
+    reason = "pixel values fit 16 bits, and positions 32"
 )]
-fn place_pixel<C: OrdinalType, O: OrdinalType>(
+fn place_pixel<C: OrdinalType, O: Ordinal>(
     pixel: C,
     ordinal: &mut O::Stored,
     x: usize,
     y: usize,
-    next: &mut SortPosition,
-    items: &mut [OmnigramItem],
+    next: &mut O::Position,
+    items: &mut [OmnigramItem<O::Axis>],
 ) {
-    let position = *next;
+    let position = next.index();
     // Past this value's last pixel the entry may wrap to zero, but it is
     // not read again before the table is cleared.
-    *next = next.wrapping_add(1);
-    let coord = TileCoord(Vec2([x, y]).to_bytes());
-    items[position as usize] = OmnigramItem {
+    *next = next.wrapping_add_count(1);
+    let coord = TileCoord(Vec2([x, y]).narrow());
+    items[position] = OmnigramItem {
         pixel: pixel.pixel_value() as u16,
         coord,
     };
-    *ordinal = O::cast_from_u16(position).store();
+    *ordinal = O::from_exact(position as u32).store();
 }
 
 /// Places row `y` of the tile, zeros, pixels and zeros, against `table`.
 #[inline]
-fn place_row<C: OrdinalType, O: OrdinalType>(
+fn place_row<C: OrdinalType, O: Ordinal>(
     row: PaddedRow<C>,
     ordinals: &mut [O::Stored],
     y: usize,
-    table: &mut C::PerValue<SortPosition>,
-    items: &mut [OmnigramItem],
+    table: &mut C::PerValue<O::Position>,
+    items: &mut [OmnigramItem<O::Axis>],
 ) {
     let (zeros_before, rest) = ordinals.split_at_mut(row.before);
     let (ordinals, zeros_after) = rest.split_at_mut(row.pixels.len());

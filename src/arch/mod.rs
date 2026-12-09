@@ -17,7 +17,6 @@ use wide::{i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::pivot::TRANSPOSE_BLOCK;
-use crate::tile::SortPosition;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod avx2;
@@ -128,6 +127,11 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// The largest difference between coordinates that `inside` handles, if
     /// it doesn't handle them all.
     const MAX_COORD_DIFF: Option<usize> = None;
+
+    /// The radius from which tiles of every pixel type take block ordinals
+    /// and 16-bit coordinates, where this target's window tests of those
+    /// cost little enough that it differs from `OrdinalType::MIN_WIDE_RADIUS`.
+    const MIN_WIDE_RADIUS: Option<usize> = None;
 
     /// The set bits of each byte of `mask`, in that byte.
     //
@@ -284,7 +288,7 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     // Wider vectors take a two-source permute of 16-bit lanes across 128-bit
     // lanes, which AVX2 lacks.
     #[inline]
-    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+    fn counts_to_positions(self, entries: &mut [u16]) {
         crate::sort::counts_to_positions::<wide::u16x16, 16>(entries);
     }
 
@@ -379,7 +383,7 @@ mod tests {
     use rand::{RngExt, SeedableRng};
     use std::iter::zip;
 
-    use super::{Arch, Native, Portable, SortPosition, fast_pdep};
+    use super::{Arch, Native, Portable, fast_pdep};
     use crate::geometry::{CircularRegion, TileCoord, Vec2};
     use crate::kernel::CircularKernel;
     use crate::omnigram::CoordBlock;
@@ -517,10 +521,10 @@ mod tests {
     fn counts_to_positions() {
         fn check(arch: impl Arch) {
             let mut random = SmallRng::seed_from_u64(1);
-            let counts: Vec<SortPosition> = (0..200).map(|_| random.random()).collect();
+            let counts: Vec<u16> = (0..200).map(|_| random.random()).collect();
             let mut positions = counts.clone();
             arch.counts_to_positions(&mut positions);
-            let mut position: SortPosition = 0;
+            let mut position: u16 = 0;
             for (count, expected) in zip(counts, positions) {
                 assert_eq!(expected, position);
                 position = position.wrapping_add(count);

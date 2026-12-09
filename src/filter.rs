@@ -15,11 +15,11 @@ use image::{ImageBuffer, Pixel};
 use crate::arch::{self, Arch, Native};
 use crate::geometry::{PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
-use crate::omnigram::Omnigram;
-use crate::ordinal::OrdinalType;
+use crate::omnigram::{BlockAxis, Omnigram};
+use crate::ordinal::{Blocks, Ordinal, OrdinalType};
 use crate::ordinal_filter::{Clip, OrdinalFilter};
 use crate::pivot::COUNT_LANES;
-use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_TILE_SIDE};
+use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_WIDE_TILE_SIDE};
 use crate::view::{PaddedView, Shared, View, ViewMut};
 use crate::{Edges, MAX_RADIUS};
 
@@ -73,9 +73,10 @@ impl MedianFilter {
     // increments wait on each other through memory.
     const TILE_SIDE_SCALE: usize = 8;
 
-    /// Most columns an output tile can have: those a radius of one leaves.
+    /// Most columns an output tile can have: those a radius of one leaves
+    /// of the widest input tile.
     pub(crate) const MAX_OUTPUT_TILE_COLS: usize =
-        (MAX_TILE_SIDE - 2) / Self::TILE_SIDE_ALIGNMENT * Self::TILE_SIDE_ALIGNMENT;
+        (MAX_WIDE_TILE_SIDE - 2) / Self::TILE_SIDE_ALIGNMENT * Self::TILE_SIDE_ALIGNMENT;
 
     /// A filter of `radius`, `percentile` and `edges`, which the public
     /// constructor and setters check.
@@ -95,7 +96,7 @@ impl MedianFilter {
     /// Which of `tile`'s input pixels are in the image, if the windows leave
     /// out the pixels beyond the image's edges and the tile's input reaches
     /// past them.
-    fn clip<C>(&self, tile: &Tile<'_, C>) -> Option<Clip> {
+    fn clip<C, K: BlockAxis>(&self, tile: &Tile<'_, C>) -> Option<Clip<K>> {
         let (radius, width, height) = (self.kernel.radius, tile.layout.width, tile.layout.height);
         let (rows, cols) = (tile.rows(), tile.cols());
         // On an axis where the tile's output starts at the image's `start`,
@@ -118,8 +119,8 @@ impl MedianFilter {
         let inside = Vec2([first_x, first_y]) == Vec2([0; 2])
             && Vec2([last_x, last_y]) == Vec2([input_last_x, input_last_y]);
         (self.edges == Edges::Clip && !inside).then(|| Clip {
-            first: TileCoord(Vec2([first_x, first_y]).to_bytes()),
-            last: TileCoord(Vec2([last_x, last_y]).to_bytes()),
+            first: TileCoord(Vec2([first_x, first_y]).narrow()),
+            last: TileCoord(Vec2([last_x, last_y]).narrow()),
         })
     }
 
@@ -129,7 +130,7 @@ impl MedianFilter {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn tile_side<O: OrdinalType, C: OrdinalType, A: Arch>(&self) -> usize {
+    fn tile_side<O: Ordinal, C: OrdinalType, A: Arch>(&self) -> usize {
         debug_assert!(self.kernel.radius <= MAX_RADIUS as usize);
 
         // Output tiles are squares: everything that depends on their shape
@@ -148,13 +149,24 @@ impl MedianFilter {
         };
         let side = max(side, C::MIN_TILE_SIDE);
         let side = min(side, O::MAX_INPUT_SIDE - self.kernel.diameter());
-        // Some window tests handle coordinate differences only up to
-        // `Arch::MAX_COORD_DIFF`. Window centers lie a radius into the input
-        // tile, so a difference is at most the side plus the radius, less one.
-        let side = A::MAX_COORD_DIFF.map_or(side, |max_diff| {
+        // Some window tests of byte coordinates handle differences only up
+        // to `Arch::MAX_COORD_DIFF`. Window centers lie a radius into the
+        // input tile, so a difference is at most the side plus the radius,
+        // less one.
+        let max_diff = A::MAX_COORD_DIFF.filter(|_| O::Axis::BYTES);
+        let side = max_diff.map_or(side, |max_diff| {
             min(side, max_diff + 1 - self.kernel.radius)
         });
         side - side % Self::TILE_SIDE_ALIGNMENT
+    }
+
+    /// The radius from which tiles of pixels `C` take block ordinals and
+    /// 16-bit coordinates on `A`.
+    const fn min_wide_radius<C: OrdinalType, A: Arch>() -> usize {
+        match A::MIN_WIDE_RADIUS {
+            Some(radius) => radius,
+            None => C::MIN_WIDE_RADIUS,
+        }
     }
 
     /// Filters `image`, `width` pixels `P` by `height`, in place, using
@@ -172,7 +184,7 @@ impl MedianFilter {
     /// A grayscale image's tiles read it in place; the tiles of an image of
     /// several channels each copy its channels out into planes of their own.
     #[tracing::instrument(level = "debug", skip_all, fields(P = type_name::<P>(), O = type_name::<O>()))]
-    fn apply_impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch>(
+    fn apply_impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch>(
         &self,
         arch: A,
         image: &mut [P::Subpixel],
@@ -202,7 +214,7 @@ impl MedianFilter {
 
     /// How an image of `width` by `height` pixels `P` splits into tiles for
     /// ordinal type `O`, with all its rows in one buffer.
-    fn layout<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch>(
+    fn layout<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch>(
         &self,
         width: usize,
         height: usize,
@@ -240,14 +252,16 @@ impl MedianFilter {
     ) -> Box<dyn StripDriver<P::Subpixel>> {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             Box::new(Streaming::<P, u8, A>::new(self, arch, width, height))
-        } else {
+        } else if self.kernel.radius < Self::min_wide_radius::<P::Subpixel, A>() {
             Box::new(Streaming::<P, u16, A>::new(self, arch, width, height))
+        } else {
+            Box::new(Streaming::<P, Blocks, A>::new(self, arch, width, height))
         }
     }
 
     /// Solves `tile` of `image`, of pixels `P`, into its planes of the ring.
     #[tracing::instrument(level = "debug", skip_all, fields(P = type_name::<P>(), O = type_name::<O>()))]
-    fn process_tile<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType>(
+    fn process_tile<P: Pixel<Subpixel: OrdinalType>, O: Ordinal>(
         &self,
         arch: impl Arch,
         image: &Shared<P::Subpixel>,
@@ -279,7 +293,7 @@ impl MedianFilter {
     /// rows one after another, so the tile reads them where they are: those
     /// past the end of a buffer of fewer rows than the image follow it in
     /// copies of its first rows; see `Streaming`.
-    fn process_gray<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType>(
+    fn process_gray<P: Pixel<Subpixel: OrdinalType>, O: Ordinal>(
         &self,
         arch: impl Arch,
         image: &Shared<P::Subpixel>,
@@ -328,15 +342,11 @@ impl MedianFilter {
     /// `buffers`, but for the rows the planes `held` from the tile above in
     /// its column, and each plane is solved into its channel's plane of the
     /// ring.
-    fn process_group<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, const N: usize>(
+    fn process_group<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, const N: usize>(
         &self,
         arch: impl Arch,
         (image, tile, first): (&Shared<P::Subpixel>, &mut Tile<P::Subpixel>, usize),
-        (scratch, buffers, held): (
-            &mut BlockScratch<O, P::Subpixel>,
-            &mut ChannelScratch<P::Subpixel>,
-            &mut Held,
-        ),
+        (scratch, buffers, held): GroupScratch<'_, O, P::Subpixel>,
     ) {
         let (radius, diameter) = (self.kernel.radius, self.kernel.diameter());
         let channels = usize::from(P::CHANNEL_COUNT);
@@ -375,11 +385,12 @@ impl MedianFilter {
             .input
             .first_chunk_mut()
             .expect("a plane per channel");
+        let mut planes: [&mut [P::Subpixel]; N] = planes.each_mut().map(AsMut::as_mut);
         let kept_end = if kept.is_empty() {
             image_rows.start
         } else {
             let start = (kept.start - held.rows.start) * image_cols.len();
-            for plane in &mut *planes {
+            for plane in &mut planes {
                 plane.copy_within(start..start + kept.len() * image_cols.len(), 0);
             }
             kept.end
@@ -408,7 +419,7 @@ impl MedianFilter {
         // Where the bordered image's rows and columns start in a plane.
         let above = image_rows.start + radius - tile_rows.start;
         let before = image_cols.start + radius - tile_cols.start;
-        for (k, plane) in zip(first.., &*planes) {
+        for (k, plane) in zip(first.., &planes) {
             let plane = &plane[..plane_len];
             let input_tile = PaddedView::new(View::new(plane, image_cols.len()), radius).sub(
                 radius - above..radius - above + tile_rows.len(),
@@ -442,8 +453,10 @@ impl MedianFilter {
     ) {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             self.apply_impl::<P, u8, _>(arch, image, size);
-        } else {
+        } else if self.kernel.radius < Self::min_wide_radius::<P::Subpixel, A>() {
             self.apply_impl::<P, u16, _>(arch, image, size);
+        } else {
+            self.apply_impl::<P, Blocks, _>(arch, image, size);
         }
     }
 
@@ -474,10 +487,17 @@ impl MedianFilter {
 /// A worker's buffers: those every tile needs, for an image of several
 /// channels, the planes it copies a tile's channels into, with the part of
 /// the image they hold.
-struct WorkerScratch<O: OrdinalType, C: OrdinalType> {
+struct WorkerScratch<O: Ordinal, C: OrdinalType> {
     block: Box<BlockScratch<O, C>>,
-    planes: Option<(Box<ChannelScratch<C>>, Held)>,
+    planes: Option<(Box<ChannelScratch<O, C>>, Held)>,
 }
+
+/// A worker's scratch, borrowed to solve one group of channels.
+type GroupScratch<'a, O, C> = (
+    &'a mut BlockScratch<O, C>,
+    &'a mut ChannelScratch<O, C>,
+    &'a mut Held,
+);
 
 /// The part of the image a worker's planes hold: the group of channels from
 /// `first`, in the image's `cols` columns and `rows` rows.
@@ -592,13 +612,13 @@ impl Layout {
 /// The buffers an in-place filter of an image of pixels `P` with ordinal
 /// type `O` needs besides the image: its ring, forwarded rows and workers'
 /// scratch.
-struct Buffers<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
+struct Buffers<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> {
     ring: Vec<P::Subpixel>,
     forwarded: Vec<[PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]>,
     pool: Mutex<Vec<WorkerScratch<O, P::Subpixel>>>,
 }
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> Buffers<P, O> {
+impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> Buffers<P, O> {
     fn new(layout: &Layout) -> Self {
         Self {
             ring: bytemuck::zeroed_vec(layout.filtered * layout.ring_rows() * layout.width),
@@ -715,7 +735,7 @@ pub fn spin_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 /// solves, and a write-back, a short copy, right away. The tasks reach the
 /// image, ring and forwarded rows through `Shared`, each only the parts these
 /// waits give it alone.
-struct InPlace<'a, P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+struct InPlace<'a, P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> {
     filter: &'a MedianFilter,
     arch: A,
     layout: Layout,
@@ -732,7 +752,7 @@ struct InPlace<'a, P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
     write_backs_waiting: &'a [AtomicUsize],
 }
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O, A> {
+impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> InPlace<'_, P, O, A> {
     /// Whether a count of waits reaches zero with this one's end.
     fn done(count: &AtomicUsize) -> bool {
         count.fetch_sub(1, Ordering::AcqRel) == 1
@@ -882,7 +902,7 @@ pub trait StripDriver<C>: Send {
 
 /// The buffers and counts a `Streaming` filter's tasks share, which outlive
 /// them all.
-struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
+struct Owned<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> {
     filter: MedianFilter,
     image: Vec<P::Subpixel>,
     buffers: Buffers<P, O>,
@@ -895,7 +915,7 @@ struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
 /// strip at a time. It runs an `InPlace` filter of a ring buffer of rows on
 /// Rayon's pool while more rows arrive; its tiles also wait for their rows
 /// to arrive.
-struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> {
+struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> {
     /// The tasks' state, which borrows the `Owned` buffers. Both are freed
     /// by `Detached::release`.
     state: &'static InPlace<'static, P, O, A>,
@@ -914,15 +934,15 @@ struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: A
 
 /// A `Streaming` filter's memory: its `Owned` buffers, and the tasks'
 /// state, which borrows them.
-struct Leaked<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> {
+struct Leaked<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> {
     owned: NonNull<Owned<P, O>>,
     state: NonNull<InPlace<'static, P, O, A>>,
 }
 
 // SAFETY: the thread that frees it is the only one left that uses it.
-unsafe impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Send for Leaked<P, O, A> {}
+unsafe impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> Send for Leaked<P, O, A> {}
 
-impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Leaked<P, O, A> {
+impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> Leaked<P, O, A> {
     /// # Safety
     ///
     /// Nothing may use the memory anymore.
@@ -936,9 +956,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> Leaked<P, O, A> {
     }
 }
 
-impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static>
-    Streaming<P, O, A>
-{
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> Streaming<P, O, A> {
     /// Bands of rows the buffer holds beyond those the filter needs, for it
     /// to go on filtering while the next strip arrives.
     const AHEAD_BANDS: usize = 1;
@@ -1024,7 +1042,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     }
 }
 
-impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> Drop
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> Drop
     for Streaming<P, O, A>
 {
     fn drop(&mut self) {
@@ -1035,7 +1053,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     }
 }
 
-impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static>
+impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static>
     StripDriver<P::Subpixel> for Streaming<P, O, A>
 {
     fn height(&self) -> usize {

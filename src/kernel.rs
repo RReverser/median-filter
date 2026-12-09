@@ -2,7 +2,7 @@ use std::iter::zip;
 use std::ops::RangeInclusive;
 
 use crate::MAX_RADIUS;
-use crate::geometry::{CircularRegion, TileCoord, Vec2};
+use crate::geometry::{Axis, CircularRegion, TileCoord, Vec2};
 
 /// Stores the radius-derived geometry shared by all filter tiles.
 #[derive(Clone)]
@@ -113,10 +113,10 @@ impl CircularKernel {
 
     /// Creates the circular window centered on an output pixel in the tile.
     #[inline]
-    pub fn region_at_output(&self, output: Vec2<usize>) -> CircularRegion<'_> {
+    pub fn region_at_output<K: Axis>(&self, output: Vec2<usize>) -> CircularRegion<'_, K> {
         CircularRegion {
             kernel: self,
-            center: TileCoord((output + self.radius).to_bytes()),
+            center: TileCoord((output + self.radius).narrow()),
         }
     }
 
