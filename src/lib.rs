@@ -105,6 +105,8 @@ use std::cmp::min;
 use std::error::Error;
 use std::fmt::{self, Debug};
 use std::ops::{Deref, DerefMut, Range};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker, ready};
 
 pub use filter::MedianFilter;
 use ordinal::OrdinalType;
@@ -324,7 +326,7 @@ impl MedianFilter {
 /// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480);
 /// while let Some(mut strip) = filter.next_strip() {
 ///     decode(&mut strip);
-///     for row in strip.commit().rows() {
+///     for row in strip.commit().wait().rows() {
 ///         encode(row);
 ///     }
 /// }
@@ -381,20 +383,82 @@ pub struct StripMut<'a, P: Pixel> {
 }
 
 impl<'a, P: Pixel<Subpixel: OrdinalType> + 'static> StripMut<'a, P> {
-    /// Filters what the rows given so far allow, and returns the rows of the
-    /// image that are now final, which may be none.
+    /// Starts filtering what the rows given so far allow, and returns the
+    /// rows of the image this makes final, which may be none, once they are.
     #[must_use = "the rows it returns are overwritten by the next strip"]
-    pub fn commit(self) -> Finished<'a, P> {
+    pub fn commit(self) -> Commit<'a, P> {
         let filter = self.filter;
         filter.given += self.rows;
-        let first = filter.finished;
+        filter.driver.arrive(self.rows);
         // The rows the next strip overwrites must be final, and returned.
         let next = filter.strip_len(filter.given);
         let needed = (filter.given + next).saturating_sub(filter.driver.buffer_rows());
-        filter.finished = filter.driver.commit(self.rows, needed);
-        Finished {
-            rows: first..filter.finished,
+        Commit {
+            first: filter.finished,
+            needed,
+            filter: Some(filter),
+        }
+    }
+}
+
+/// The rows of the image a [`StripMut::commit`] makes final, once they are:
+/// a future, which [`Commit::wait`] blocks on.
+///
+/// Dropped before it's ready, it waits for them, spinning.
+pub struct Commit<'a, P: Pixel> {
+    /// The filter, until it's ready.
+    filter: Option<&'a mut StripFilter<P>>,
+    first: usize,
+    needed: usize,
+}
+
+impl<'a, P: Pixel> Commit<'a, P> {
+    /// Blocks until the rows are final, and returns them.
+    ///
+    /// Not available in the browser, whose main thread can't block: await
+    /// the future there instead.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[must_use = "the rows it returns are overwritten by the next strip"]
+    pub fn wait(mut self) -> Finished<'a, P> {
+        // On a thread of the Rayon pool the filter runs on, blocking could
+        // deadlock if the pool has no other thread, so it spins, running the
+        // filter's tasks itself meanwhile.
+        if rayon::current_thread_index().is_some() {
+            return self.spin();
+        }
+        pollster::block_on(self)
+    }
+
+    fn spin(&mut self) -> Finished<'a, P> {
+        let mut cx = Context::from_waker(Waker::noop());
+        filter::spin_until(|| match Pin::new(&mut *self).poll(&mut cx) {
+            Poll::Ready(finished) => Some(finished),
+            Poll::Pending => None,
+        })
+    }
+}
+
+impl<'a, P: Pixel> Future for Commit<'a, P> {
+    type Output = Finished<'a, P>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let filter = this.filter.as_mut().expect("polled once ready");
+        let finished = ready!(filter.driver.poll_final(this.needed, cx.waker()));
+        let filter = this.filter.take().expect("polled once ready");
+        filter.finished = finished;
+        Poll::Ready(Finished {
+            rows: this.first..finished,
             filter,
+        })
+    }
+}
+
+impl<P: Pixel> Drop for Commit<'_, P> {
+    fn drop(&mut self) {
+        // The next strip overwrites rows that must be final first.
+        if self.filter.is_some() {
+            self.spin();
         }
     }
 }

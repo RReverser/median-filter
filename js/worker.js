@@ -16,11 +16,11 @@ await filter.initThreadPool(navigator.hardwareConcurrency);
 
 // Filters a bitmap, and closes it: draws it into a canvas whose pixels stay
 // in memory, for the filter to read and write a strip at a time.
-const filterCanvas = (bitmap, radius, percentile) => {
+const filterCanvas = async (bitmap, radius, percentile) => {
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   canvas.getContext('2d', { willReadFrequently: true }).drawImage(bitmap, 0, 0);
   bitmap.close();
-  filter.percentileFilterCanvas(canvas, radius, percentile);
+  await filter.percentileFilterCanvas(canvas, radius, percentile);
   const output = canvas.transferToImageBitmap();
   return [output, [output]];
 };
@@ -31,6 +31,9 @@ const filterCanvas = (bitmap, radius, percentile) => {
 const webGl = filter.WebGl.create();
 // What resolves each call's strip the page is filling, by the call's id.
 const reads = new Map();
+// The last call through `webGl`, which the next waits for, as they share
+// its state.
+let webGlCall = Promise.resolve();
 const ways = {
   // Asks the page for each strip of an image of `width` by `height`, which
   // it copies straight into the module's memory through the view it's sent,
@@ -54,8 +57,10 @@ const ways = {
   },
   canvas: filterCanvas,
   ...(webGl && {
-    webgl(bitmap, radius, percentile) {
-      const output = webGl.filter(bitmap, radius, percentile);
+    async webgl(bitmap, radius, percentile) {
+      const call = webGlCall.then(() => webGl.filter(bitmap, radius, percentile));
+      webGlCall = call.catch(() => {});
+      const output = await call;
       if (!output) {
         // The context was lost: a canvas from now on.
         webGl.free();

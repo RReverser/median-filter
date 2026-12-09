@@ -27,6 +27,7 @@ rayon = "1.12.0"
 itertools = "0.15.0"
 tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
+atomic-waker = "1.1.2"
 
 [dev-dependencies]
 rand = { version = "0.10.4", default-features = false }
@@ -49,6 +50,10 @@ web-sys = { version = "0.3.107", features = [
 # Runs rayon on Web Workers. The bindings in `js/` load the module without a
 # bundler; see `src/wasm.rs` for how to build it. Emscripten has pthreads.
 wasm-bindgen-rayon = { version = "1.3.0", features = ["no-bundler"] }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# For `Commit::wait`, which blocks: the browser's main thread can't.
+pollster = { version = "1.0.3", default-features = false }
 
 [profile.bench]
 debug = "line-tables-only"
