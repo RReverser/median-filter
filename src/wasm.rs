@@ -13,9 +13,14 @@
 
 use crate::{Edges, MAX_RADIUS, MedianFilter};
 use image::Rgba;
+use std::future::{Future, poll_fn};
 use std::panic::AssertUnwindSafe;
+use std::pin::pin;
 use std::ptr;
+use std::task::Poll;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::AbortSignal;
 
 #[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
@@ -44,6 +49,72 @@ fn view(slice: *const [u8]) -> js_sys::Uint8Array {
     )
 }
 
+/// An `AbortSignal` to stop at, if any.
+struct Abort(Option<Listened>);
+
+/// A signal, and a promise that its `abort` event rejects.
+struct Listened {
+    signal: AbortSignal,
+    /// Its `reject` listens for `abort`, and its `resolve` is called once
+    /// the signal no longer matters, so that `aborted` frees its callbacks.
+    settle: js_sys::PromiseWithResolvers,
+    aborted: JsFuture,
+}
+
+impl Abort {
+    fn new(signal: Option<AbortSignal>) -> Result<Self, JsValue> {
+        let Some(signal) = signal else {
+            return Ok(Self(None));
+        };
+        if signal.aborted() {
+            return Err(signal.reason());
+        }
+        let settle = js_sys::Promise::with_resolvers();
+        signal.add_event_listener_with_callback("abort", settle.reject().unchecked_ref())?;
+        Ok(Self(Some(Listened {
+            aborted: settle.promise().into(),
+            signal,
+            settle,
+        })))
+    }
+
+    /// Fails with the signal's reason once it has aborted.
+    fn check(&self) -> Result<(), JsValue> {
+        match &self.0 {
+            Some(Listened { signal, .. }) if signal.aborted() => Err(signal.reason()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Awaits `step`, but fails as soon as the signal aborts, and drops it.
+    #[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+    async fn or_abort<T>(&mut self, step: impl Future<Output = T>) -> Result<T, JsValue> {
+        let mut step = pin!(step);
+        poll_fn(|cx| {
+            self.check()?;
+            if let Poll::Ready(value) = step.as_mut().poll(cx) {
+                return Poll::Ready(Ok(value));
+            }
+            // Only to be woken on `abort`: `check` reads the reason.
+            if let Some(Listened { aborted, .. }) = &mut self.0 {
+                _ = pin!(aborted).poll(cx);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for Abort {
+    fn drop(&mut self) {
+        if let Some(Listened { signal, settle, .. }) = &self.0 {
+            _ = signal
+                .remove_event_listener_with_callback("abort", settle.reject().unchecked_ref());
+            _ = settle.resolve().call0(&JsValue::UNDEFINED);
+        }
+    }
+}
+
 /// Applies a circular-window percentile filter of `radius` to the red, green
 /// and blue of an image of `width` by `height` RGBA pixels, and keeps alpha.
 ///
@@ -63,10 +134,15 @@ fn view(slice: *const [u8]) -> js_sys::Uint8Array {
 /// returns or its promise settles. If `read` or `write` throws, or the
 /// promise rejects, the filter stops and rejects with that error.
 ///
+/// If `signal` aborts, the filter stops and rejects with its reason: at
+/// once while it filters, or once `read`'s promise settles, as that still
+/// writes into the module's memory.
+///
 /// # Errors
 ///
 /// Throws if `radius` is above the largest the filter supports, if
-/// `percentile` is outside `0.0..=1.0` or NaN, or as `read` or `write` does.
+/// `percentile` is outside `0.0..=1.0` or NaN, as `read` or `write` does,
+/// or with `signal`'s reason.
 #[wasm_bindgen(js_name = percentileFilterStrips)]
 #[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
 pub async fn percentile_filter_strips(
@@ -76,11 +152,13 @@ pub async fn percentile_filter_strips(
     percentile: f32,
     read: js_sys::Function,
     write: js_sys::Function,
+    signal: Option<AbortSignal>,
 ) -> Result<(), JsValue> {
     let filter = MedianFilter::new(radius)
         .and_then(|filter| filter.percentile(percentile))
         .map_err(JsError::from)?
         .edges(Edges::Clip);
+    let mut abort = Abort::new(signal)?;
     // Emscripten's exports unwind a panic into a rejected promise, and need
     // their futures to be unwind-safe: this one is, as the panic drops it,
     // and with it the filter, which nothing then sees.
@@ -90,6 +168,7 @@ pub async fn percentile_filter_strips(
         // The next row to read.
         let mut given = 0;
         loop {
+            abort.check()?;
             let strip = strips.next_strip();
             if strip.is_empty() {
                 break;
@@ -103,10 +182,10 @@ pub async fn percentile_filter_strips(
                 &view(ptr::from_mut(strip)),
             )?;
             if let Some(reading) = reading.dyn_ref::<js_sys::Promise>() {
-                wasm_bindgen_futures::JsFuture::from(reading.clone()).await?;
+                JsFuture::from(reading.clone()).await?;
             }
             given += rows;
-            for run in strips.commit().await.runs() {
+            for run in abort.or_abort(strips.commit()).await?.runs() {
                 write.call1(&JsValue::UNDEFINED, &view(run))?;
             }
         }
