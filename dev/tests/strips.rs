@@ -1,5 +1,5 @@
 //! `MedianFilter::strips` gives the same pixels as `MedianFilter::apply` on
-//! the whole image, with either edges, whatever the strips' height.
+//! the whole image, with either edges.
 
 use image::{ImageBuffer, Luma, Pixel, Rgba};
 use median_filter::{Edges, MedianFilter};
@@ -11,10 +11,9 @@ use rand::{RngExt, SeedableRng};
 /// Filters random noise of pixels `$P`, of subpixels `$C`, both ways, with
 /// each of the edges.
 macro_rules! check {
-    ($P:ty, $C:ty, ($width:expr, $height:expr, $seed:expr), $radius:expr, $strip_rows:expr) => {{
+    ($P:ty, $C:ty, ($width:expr, $height:expr, $seed:expr), $radius:expr) => {{
         type P = $P;
-        let (width, height, radius, strip_rows): (u32, u32, u32, u32) =
-            ($width, $height, $radius, $strip_rows);
+        let (width, height, radius): (u32, u32, u32) = ($width, $height, $radius);
         let len = (width * height) as usize * usize::from(P::CHANNEL_COUNT);
         let mut random = SmallRng::seed_from_u64($seed);
         let pixels = (0..len).map(|_| random.random::<$C>()).collect::<Vec<_>>();
@@ -25,7 +24,7 @@ macro_rules! check {
                 ImageBuffer::<P, _>::from_vec(width, height, pixels.clone()).unwrap();
             filter.apply(&mut expected);
 
-            let mut filter = filter.strips::<P>(width, height, strip_rows);
+            let mut filter = filter.strips::<P>(width, height);
             let mut given = 0;
             let mut actual = Vec::with_capacity(len);
             while let Some(mut strip) = filter.next_strip() {
@@ -39,7 +38,7 @@ macro_rules! check {
             }
             assert!(
                 actual == *expected.as_raw(),
-                "{width}×{height}, r={radius}, strips of {strip_rows}, {edges:?}"
+                "{width}×{height}, r={radius}, {edges:?}"
             );
         }
     }};
@@ -53,7 +52,7 @@ fn one_thread_pool() {
         .num_threads(1)
         .build()
         .unwrap();
-    pool.install(|| check!(Luma<u8>, u8, (200, 200, 1), 20, 16));
+    pool.install(|| check!(Luma<u8>, u8, (200, 600, 1), 20));
 }
 
 fn size() -> impl Strategy<Value = (u32, u32, u64)> {
@@ -64,25 +63,22 @@ fn size() -> impl Strategy<Value = (u32, u32, u64)> {
 fn luma8(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
     #[strategy = 0u32..=124] radius: u32,
-    #[strategy = 1u32..=70] strip_rows: u32,
 ) {
-    check!(Luma<u8>, u8, (width, height, seed), radius, strip_rows);
+    check!(Luma<u8>, u8, (width, height, seed), radius);
 }
 
 #[property_test(config = ProptestConfig::with_cases(256))]
 fn luma16(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
     #[strategy = 0u32..=124] radius: u32,
-    #[strategy = 1u32..=70] strip_rows: u32,
 ) {
-    check!(Luma<u16>, u16, (width, height, seed), radius, strip_rows);
+    check!(Luma<u16>, u16, (width, height, seed), radius);
 }
 
 #[property_test(config = ProptestConfig::with_cases(256))]
 fn rgba8(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
     #[strategy = 0u32..=124] radius: u32,
-    #[strategy = 1u32..=70] strip_rows: u32,
 ) {
-    check!(Rgba<u8>, u8, (width, height, seed), radius, strip_rows);
+    check!(Rgba<u8>, u8, (width, height, seed), radius);
 }

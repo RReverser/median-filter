@@ -230,19 +230,17 @@ impl MedianFilter {
         }
     }
 
-    /// A filter of an image of `width` by `height` pixels `P` that arrives,
-    /// and is filtered in place, a strip of at most `strip_rows` rows at a
-    /// time; see `StripDriver`. It keeps a copy of this filter.
+    /// Makes a `StripDriver` for an image of `width` by `height` pixels `P`,
+    /// with a copy of this filter.
     pub(crate) fn strip_driver<P: Pixel<Subpixel: OrdinalType> + 'static>(
         &self,
         width: usize,
         height: usize,
-        strip_rows: usize,
     ) -> Box<dyn StripDriver<P::Subpixel>> {
         let filter = self.clone();
         match arch::fast_pdep() {
-            Some(arch) => filter.strips_with::<P, _>(arch, width, height, strip_rows),
-            None => filter.strips_with::<P, _>(Native::default(), width, height, strip_rows),
+            Some(arch) => filter.strips_with::<P, _>(arch, width, height),
+            None => filter.strips_with::<P, _>(Native::default(), width, height),
         }
     }
 
@@ -251,16 +249,11 @@ impl MedianFilter {
         arch: A,
         width: usize,
         height: usize,
-        strip_rows: usize,
     ) -> Box<dyn StripDriver<P::Subpixel>> {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
-            Box::new(Streaming::<P, u8, A>::new(
-                self, arch, width, height, strip_rows,
-            ))
+            Box::new(Streaming::<P, u8, A>::new(self, arch, width, height))
         } else {
-            Box::new(Streaming::<P, u16, A>::new(
-                self, arch, width, height, strip_rows,
-            ))
+            Box::new(Streaming::<P, u16, A>::new(self, arch, width, height))
         }
     }
 
@@ -840,6 +833,8 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
 pub trait StripDriver<C>: Send {
     /// Rows of the image the buffer holds.
     fn buffer_rows(&self) -> usize;
+    /// The most rows of the image a strip should have.
+    fn strip_rows(&self) -> usize;
     /// `count` rows of the buffer from `first`, which no task reaches: final
     /// ones, or those lent out for rows of the image to arrive in.
     fn rows(&self, first: usize, count: usize) -> &[C];
@@ -901,20 +896,15 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     /// to go on filtering while the next strip arrives.
     const AHEAD_BANDS: usize = 1;
 
-    fn new(filter: MedianFilter, arch: A, width: usize, height: usize, strip_rows: usize) -> Self {
+    fn new(filter: MedianFilter, arch: A, width: usize, height: usize) -> Self {
         let mut layout = filter.layout::<P, O, A>(width, height);
         // The rows a band's tiles read, from the first band not yet written
-        // back, which waits for the tiles `below` bands down, and a strip
-        // more, which arrives before the bands it completes are filtered,
-        // and those to filter ahead: a whole number of strips, so that none
-        // wraps.
+        // back, which waits for the tiles `below` bands down, and a strip,
+        // of at most a band, which arrives before the bands it completes are
+        // filtered, and those to filter ahead.
         let written_rows = layout.tile_side - 1;
-        let rows =
-            (layout.below + 2 + Self::AHEAD_BANDS) * written_rows + layout.radius + 1 + strip_rows;
-        layout.image_rows = min(
-            rows.next_multiple_of(strip_rows),
-            height.next_multiple_of(strip_rows),
-        );
+        let rows = (layout.below + 3 + Self::AHEAD_BANDS) * written_rows + layout.radius + 1;
+        layout.image_rows = min(rows, height);
         let (tiles_waiting, write_backs_waiting) = layout.counters(true);
         let mirrored = if P::CHANNEL_COUNT == 1 && layout.image_rows < height {
             layout.tile_side + 2 * layout.radius + 1
@@ -999,6 +989,10 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
         self.layout.image_rows
     }
 
+    fn strip_rows(&self) -> usize {
+        self.layout.tile_side - 1
+    }
+
     fn rows(&self, first: usize, count: usize) -> &[P::Subpixel] {
         let row_len = self.row_len();
         // SAFETY: no task reaches them, as the caller guarantees.
@@ -1081,11 +1075,15 @@ pub struct Unfiltered<C> {
 }
 
 impl<C: OrdinalType> Unfiltered<C> {
-    pub fn new(row_len: usize, strip_rows: usize) -> Self {
+    /// Rows of each strip.
+    const ROWS: usize = 16;
+
+    pub fn new(row_len: usize, height: usize) -> Self {
+        let rows = min(Self::ROWS, height);
         Self {
             row_len,
-            rows: strip_rows,
-            buffer: bytemuck::zeroed_vec(row_len * strip_rows),
+            rows,
+            buffer: bytemuck::zeroed_vec(row_len * rows),
             arrived: 0,
         }
     }
@@ -1093,6 +1091,10 @@ impl<C: OrdinalType> Unfiltered<C> {
 
 impl<C: OrdinalType> StripDriver<C> for Unfiltered<C> {
     fn buffer_rows(&self) -> usize {
+        self.rows
+    }
+
+    fn strip_rows(&self) -> usize {
         self.rows
     }
 
