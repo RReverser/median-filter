@@ -72,12 +72,6 @@ pub trait OrdinalType:
     /// Smallest output tile side worth sorting a tile of this pixel type for,
     /// since each tile pays for its table of pixel values.
     const MIN_TILE_SIDE: usize;
-
-    /// Smallest radius at which filtering this pixel type takes block
-    /// ordinals and 16-bit coordinates, whose window tests cost more, but
-    /// whose tiles can be as large as the radius wants, where exact 16-bit
-    /// ordinals and byte coordinates leave room for only small ones.
-    const MIN_WIDE_RADIUS: usize;
 }
 
 /// How the ordinal image numbers a tile's pixels: their positions in the
@@ -387,11 +381,6 @@ impl OrdinalType for u8 {
     // 256-entry table, and the best side at radii 4 and 8 was 24 to 32.
     const MIN_TILE_SIDE: usize = 32;
 
-    // Measured on RGBA and grayscale images: behind by 10 to 30% up to
-    // radius 108, where exact ordinals' tiles have 32 to 40 output columns,
-    // level at 110, and ahead from there, 12 times as fast at 124.
-    const MIN_WIDE_RADIUS: usize = 110;
-
     #[inline]
     #[expect(clippy::cast_possible_truncation)]
     fn truncate(value: u16) -> Self {
@@ -577,11 +566,6 @@ impl OrdinalType for u16 {
     // Measured, not derived: a tile costs about 7.9 microseconds for its
     // 65,536-entry table, and the best side at radii 4 and 8 was 40 to 48.
     const MIN_TILE_SIDE: usize = 48;
-
-    // Measured: behind by up to 10% up to radius 104, and ahead from 106,
-    // where the sort's larger tiles of 16-bit pixels pay off sooner, by 10
-    // to 50% up to 112 and over 20 times as fast at 124.
-    const MIN_WIDE_RADIUS: usize = 106;
 
     #[inline]
     fn truncate(value: u16) -> Self {

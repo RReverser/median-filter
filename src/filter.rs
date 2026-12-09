@@ -15,7 +15,7 @@ use image::{ImageBuffer, Pixel};
 use crate::arch::{self, Arch, Native};
 use crate::geometry::{PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
-use crate::omnigram::{BlockAxis, Omnigram};
+use crate::omnigram::{BlockAxis, CoordBlock, Omnigram};
 use crate::ordinal::{Blocks, Ordinal, OrdinalType};
 use crate::ordinal_filter::{Clip, OrdinalFilter};
 use crate::pivot::COUNT_LANES;
@@ -160,13 +160,44 @@ impl MedianFilter {
         side - side % Self::TILE_SIDE_ALIGNMENT
     }
 
-    /// The radius from which tiles of pixels `C` take block ordinals and
-    /// 16-bit coordinates on `A`.
-    const fn min_wide_radius<C: OrdinalType, A: Arch>() -> usize {
-        match A::MIN_WIDE_RADIUS {
-            Some(radius) => radius,
-            None => C::MIN_WIDE_RADIUS,
-        }
+    /// Whether tiles of pixels `C` on `A` take block ordinals and 16-bit
+    /// coordinates: whether that does less work, as the tile side's model
+    /// counts it (see `TILE_SIDE_SCALE`).
+    //
+    // Byte coordinates limit an input tile to 256 pixels a side, so at large
+    // radii they leave output tiles too small, sorting each input tile for
+    // few output pixels. Wide tiles take whatever side the radius wants, but
+    // their searches scan twice the bytes per block.
+    fn wide_tiles<C: OrdinalType, A: Arch>(&self) -> bool {
+        self.modeled_work::<Blocks, C, A>() < self.modeled_work::<u16, C, A>()
+    }
+
+    /// The work per output pixel of tiles of `O`, in the units of searching
+    /// a block of byte coordinates: as `TILE_SIDE_SCALE` describes, the sort
+    /// costs in proportion to `(x + d)² / x²`, and searches to
+    /// `(x + d)² / r`, for an output tile of side `x` and a window of
+    /// diameter `d`.
+    #[expect(clippy::cast_precision_loss, reason = "small integers")]
+    fn modeled_work<O: Ordinal, C: OrdinalType, A: Arch>(&self) -> f64 {
+        let side = self.tile_side::<O, C, A>() as f64;
+        let input = (side + self.kernel.diameter() as f64).powi(2);
+        // The side `TILE_SIDE_SCALE·r^(2/3)` is where the sum is smallest,
+        // `x³ = 2·(a/c)·r²`, for the sort's cost `a` per unit and the
+        // searches' `c`, so `a/c` is half the scale's cube, as found with
+        // 16-bit ordinals. The sort costs as the bytes it writes per pixel,
+        // as searches cost as the bytes they scan: wide tiles' 32-bit
+        // positions and 16-bit coordinates make 10, to 16-bit ordinals' 6.
+        let sort = (Self::TILE_SIDE_SCALE.pow(3) / 2) as f64 * Self::sorted_bytes::<O>() as f64
+            / Self::sorted_bytes::<u16>() as f64;
+        let search = (size_of::<<O::Axis as BlockAxis>::Block>() / size_of::<CoordBlock>()) as f64;
+        // An output tile of no pixels does infinite work per pixel.
+        sort * input / side.powi(2) + search * input / self.kernel.radius.max(1) as f64
+    }
+
+    /// The bytes the sort writes for each pixel of tiles of `O`: its
+    /// position in the table of counts, its ordinal and its two coordinates.
+    const fn sorted_bytes<O: Ordinal>() -> usize {
+        size_of::<O::Position>() + size_of::<O::Stored>() + 2 * size_of::<O::Axis>()
     }
 
     /// Filters `image`, `width` pixels `P` by `height`, in place, using
@@ -252,7 +283,7 @@ impl MedianFilter {
     ) -> Box<dyn StripDriver<P::Subpixel>> {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             Box::new(Streaming::<P, u8, A>::new(self, arch, width, height))
-        } else if self.kernel.radius < Self::min_wide_radius::<P::Subpixel, A>() {
+        } else if !self.wide_tiles::<P::Subpixel, A>() {
             Box::new(Streaming::<P, u16, A>::new(self, arch, width, height))
         } else {
             Box::new(Streaming::<P, Blocks, A>::new(self, arch, width, height))
@@ -453,7 +484,7 @@ impl MedianFilter {
     ) {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             self.apply_impl::<P, u8, _>(arch, image, size);
-        } else if self.kernel.radius < Self::min_wide_radius::<P::Subpixel, A>() {
+        } else if !self.wide_tiles::<P::Subpixel, A>() {
             self.apply_impl::<P, u16, _>(arch, image, size);
         } else {
             self.apply_impl::<P, Blocks, _>(arch, image, size);

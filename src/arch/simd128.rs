@@ -14,11 +14,6 @@ use crate::omnigram::{CoordBlock, OmnigramItem};
 pub struct Simd128;
 
 impl Arch for Simd128 {
-    // Measured in Chrome on an RGBA image: behind by about 20% at 70 and
-    // 80, level at 90 and 100, and ahead from there, 1.6 times as fast at
-    // 110 and 18 times at 124.
-    const MIN_WIDE_RADIUS: Option<usize> = Some(100);
-
     /// One `i8x16.popcnt`.
     // LLVM doesn't form it from the shifts and masks of the plain code, and
     // `wide` has no method for it.

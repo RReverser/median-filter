@@ -17,11 +17,6 @@ use crate::pivot::TRANSPOSE_BLOCK;
 pub struct Avx2;
 
 impl Arch for Avx2 {
-    // Measured on RGBA and grayscale images: level at 100 with RGBA, and
-    // ahead from there, by up to 15% at 100 with grayscale and 25 times as
-    // fast at 124.
-    const MIN_WIDE_RADIUS: Option<usize> = Some(100);
-
     /// `pmaddubsw`, as for SSSE3, twice as wide.
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
