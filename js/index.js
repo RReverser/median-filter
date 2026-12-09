@@ -25,34 +25,51 @@ export const relaxedSimd = relaxed;
 
 // Filters an image of `width` by `height`. `read(y, rows, view)` must copy
 // `rows` rows of it, from row `y`, into `view`, or return a promise that
-// does. Calls `onRows` with an `ImageData` of each run of finished rows.
-const filterStrips = (width, height, radius, percentile, read, onRows) =>
-  filter.percentileFilterStrips(width, height, radius, percentile, read, (view) =>
-    // Copied out of the module's memory: `ImageData` can't view shared
-    // memory.
-    onRows(new ImageData(new Uint8ClampedArray(view), width)),
+// does. Calls `onRows` with an `ImageData` of each run of finished rows, and
+// stops, rejecting with its reason, once `signal` aborts.
+const filterStrips = (width, height, radius, percentile, read, onRows, signal) =>
+  filter.percentileFilterStrips(
+    width,
+    height,
+    radius,
+    percentile,
+    read,
+    (view) =>
+      // Copied out of the module's memory: `ImageData` can't view shared
+      // memory.
+      onRows(new ImageData(new Uint8ClampedArray(view), width)),
+    signal,
   );
 
-// Thrown from a way's `onRows` to stop it.
+// What a way stops with once the loop over its rows ends early.
 const stop = new Error('stopped');
 
-// Turns `way(image, radius, percentile, onRows)` into the async generator
-// `percentileFilter` describes. `way` must filter `image`, call
-// `onRows(rows)` with each run of finished rows, and stop with whatever
-// `onRows` throws.
+// Turns `way(image, radius, percentile, onRows, signal)` into the async
+// generator `percentileFilter` describes. `way` must filter `image`, call
+// `onRows(rows)` with each run of finished rows, and stop once `signal`
+// aborts, with its reason.
 const rowsOf = (way) =>
-  async function* (image, radius, percentile = 0.5) {
-    // Runs of rows not yet yielded, and a promise resolved when more arrive
-    // or the filter ends.
+  async function* (image, radius, percentile = 0.5, { signal } = {}) {
+    signal?.throwIfAborted();
+    // Runs of rows not yet yielded, and a promise resolved when more arrive,
+    // the filter ends or `signal` aborts.
     const runs = [];
     let more = Promise.withResolvers();
-    let stopped = false;
     let ended = false;
-    const filtered = way(image, radius, percentile, (rows) => {
-      if (stopped) throw stop;
-      runs.push(rows);
-      more.resolve();
-    });
+    const wake = () => more.resolve();
+    signal?.addEventListener('abort', wake);
+    // Aborted when the loop ends, early or not, or when `signal` aborts.
+    const stopping = new AbortController();
+    const filtered = way(
+      image,
+      radius,
+      percentile,
+      (rows) => {
+        runs.push(rows);
+        more.resolve();
+      },
+      signal ? AbortSignal.any([signal, stopping.signal]) : stopping.signal,
+    );
     filtered
       .finally(() => {
         ended = true;
@@ -62,31 +79,36 @@ const rowsOf = (way) =>
     try {
       for (;;) {
         await more.promise;
+        signal?.throwIfAborted();
         more = Promise.withResolvers();
-        while (runs.length) yield runs.shift();
+        while (runs.length) {
+          yield runs.shift();
+          signal?.throwIfAborted();
+        }
         if (ended) return await filtered;
       }
     } finally {
-      stopped = true;
+      signal?.removeEventListener('abort', wake);
+      stopping.abort(stop);
       await filtered.catch((error) => {
-        if (error !== stop) throw error;
+        if (error !== stop && !(signal?.aborted && error === signal.reason)) throw error;
       });
     }
   };
 
 // Makes a bitmap of `image`, filters it with `way`, then closes it. Its
 // colours aren't premultiplied by alpha, as WebGL uploads them as they are.
-const withBitmap = (way) => async (image, radius, percentile, onRows) => {
+const withBitmap = (way) => async (image, radius, percentile, onRows, signal) => {
   const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
   try {
-    return await way(bitmap, radius, percentile, onRows);
+    return await way(bitmap, radius, percentile, onRows, signal);
   } finally {
     bitmap.close();
   }
 };
 
 // Copies each strip of an `ImageData` straight into the filter's memory.
-const filterImageData = ({ width, height, data }, radius, percentile, onRows) => {
+const filterImageData = ({ width, height, data }, radius, percentile, onRows, signal) => {
   const rowLen = width * 4;
   return filterStrips(
     width,
@@ -95,11 +117,12 @@ const filterImageData = ({ width, height, data }, radius, percentile, onRows) =>
     percentile,
     (y, rows, view) => view.set(data.subarray(y * rowLen, (y + rows) * rowLen)),
     onRows,
+    signal,
   );
 };
 
 // Draws a bitmap into a canvas, and reads that a strip of rows at a time.
-const filterCanvas = withBitmap((bitmap, radius, percentile, onRows) => {
+const filterCanvas = withBitmap((bitmap, radius, percentile, onRows, signal) => {
   const { width, height } = bitmap;
   const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
   context.drawImage(bitmap, 0, 0);
@@ -110,6 +133,7 @@ const filterCanvas = withBitmap((bitmap, radius, percentile, onRows) => {
     percentile,
     (y, rows, view) => view.set(context.getImageData(0, y, width, rows).data),
     onRows,
+    signal,
   );
 });
 
@@ -144,7 +168,7 @@ const gl = (() => {
 // texture, so each waits for the previous one to finish. Once the context is
 // lost, it reads from a canvas instead.
 let webGlCall = Promise.resolve();
-const filterWebGl = (image, radius, percentile, onRows) => {
+const filterWebGl = (image, radius, percentile, onRows, signal) => {
   const call = webGlCall.then(() =>
     (gl.isContextLost()
       ? filterCanvas
@@ -159,12 +183,13 @@ const filterWebGl = (image, radius, percentile, onRows) => {
               percentile,
               (y, rows, view) => gl.readPixels(0, y, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, view),
               onRows,
+              signal,
             );
           } finally {
             // Frees the texture's memory.
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           }
-        }))(image, radius, percentile, onRows),
+        }))(image, radius, percentile, onRows, signal),
   );
   webGlCall = call.catch(() => {});
   return call;
@@ -173,7 +198,7 @@ const filterWebGl = (image, radius, percentile, onRows) => {
 // Decodes an encoded image with `ImageDecoder`, without premultiplying its
 // colours, and converts it to RGBA a strip of rows at a time, straight into
 // the filter's memory.
-const filterDecoder = async (blob, radius, percentile, onRows) => {
+const filterDecoder = async (blob, radius, percentile, onRows, signal) => {
   const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
   try {
     const { image } = await decoder.decode();
@@ -189,6 +214,7 @@ const filterDecoder = async (blob, radius, percentile, onRows) => {
         (y, rows, view) =>
           image.copyTo(view, { rect: { x, y: top + y, width, height: rows }, layout, format: 'RGBA' }),
         onRows,
+        signal,
       );
     } finally {
       image.close();
@@ -229,7 +255,10 @@ const filterBlob = globalThis.ImageDecoder
  * Breaking out of the loop stops the filter, and waits until it has
  * stopped.
  *
- * @type {(image: ImageData | ImageBitmapSource, radius: number, percentile?: number) => AsyncGenerator<ImageData, void, void>}
+ * Once `signal` aborts, the loop throws its reason, as soon as the filter
+ * has stopped: at once, or after reading the strip it's reading.
+ *
+ * @type {(image: ImageData | ImageBitmapSource, radius: number, percentile?: number, options?: { signal?: AbortSignal }) => AsyncGenerator<ImageData, void, void>}
  */
 export default rowsOf((image, ...args) =>
   (image instanceof ImageData ? filterImageData : image instanceof Blob ? filterBlob : filterBitmap)(image, ...args),

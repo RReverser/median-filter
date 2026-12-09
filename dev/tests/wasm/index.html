@@ -23,8 +23,12 @@
   //   the browser can.
   //
   // For each, it checks that the rows yielded are the image's width and add
-  // up to its height. Last, it checks that breaking out of the loop after
-  // the first run of rows stops the filter.
+  // up to its height. Then it checks that breaking out of the loop after
+  // the first run of rows stops the filter, and that an `AbortSignal` stops
+  // it with its reason: one aborted before the filter starts, one after the
+  // first run of rows, and one as soon as a run waits for its first rows,
+  // which it times from the abort to the throw. Last, it filters the image once more, timed
+  // too, to check that the aborted runs left the filter as it was.
   try {
     const { default: percentileFilter } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
@@ -64,6 +68,49 @@
       firstOnly++;
       break;
     }
+    const before = new AbortController();
+    const reason = new Error('aborted');
+    before.abort(reason);
+    let abortedBefore;
+    try {
+      for await (const _ of percentileFilter(input, 50, 0.5, { signal: before.signal })) {
+        abortedBefore = 'yielded';
+        break;
+      }
+      abortedBefore ??= 'ended';
+    } catch (error) {
+      abortedBefore = error === reason ? 'threw' : String(error);
+    }
+    const after = new AbortController();
+    const abortedAfter = { yielded: 0, threw: false };
+    try {
+      for await (const _ of percentileFilter(input, 50, 0.5, { signal: after.signal })) {
+        if (++abortedAfter.yielded === 1) after.abort(reason);
+      }
+    } catch (error) {
+      abortedAfter.threw = error === reason;
+    }
+    const whileFiltering = new AbortController();
+    let abortedWhile;
+    let abortedAt;
+    setTimeout(() => {
+      abortedAt = performance.now();
+      whileFiltering.abort(reason);
+    });
+    try {
+      for await (const _ of percentileFilter(input, 50, 0.5, { signal: whileFiltering.signal })) {
+        abortedWhile = 'yielded';
+        break;
+      }
+      abortedWhile ??= 'ended';
+    } catch (error) {
+      abortedWhile = error === reason ? 'threw' : String(error);
+    }
+    const stopMs = performance.now() - abortedAt;
+    const start = performance.now();
+    const again = await filtered(input);
+    const runMs = performance.now() - start;
+    const differingAgain = again.filter((value, i) => value !== output[i]).length;
     window.results = {
       isolated: crossOriginIsolated,
       threads: navigator.hardwareConcurrency,
@@ -73,6 +120,12 @@
       differingBlob,
       rowsFit,
       firstOnly,
+      abortedBefore,
+      abortedAfter,
+      abortedWhile,
+      stopMs,
+      runMs,
+      differingAgain,
     };
   } catch (error) {
     window.results = { error: String(error?.stack ?? error) };
