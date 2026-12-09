@@ -41,9 +41,6 @@ const filterStrips = (width, height, radius, percentile, read, onRows, signal) =
     signal,
   );
 
-// What a way stops with once the loop over its rows ends early.
-const stop = new Error('stopped');
-
 // Turns `way(image, radius, percentile, onRows, signal)` into the async
 // generator `percentileFilter` describes. `way` must filter `image`, call
 // `onRows(rows)` with each run of finished rows, and stop once `signal`
@@ -58,8 +55,11 @@ const rowsOf = (way) =>
     let ended = false;
     const wake = () => more.resolve();
     signal?.addEventListener('abort', wake);
-    // Aborted when the loop ends, early or not, or when `signal` aborts.
+    // Aborted when the loop ends, early or not.
     const stopping = new AbortController();
+    // Stops the filter, which then rejects with the reason of whichever of
+    // the two aborted first.
+    const stopped = signal ? AbortSignal.any([signal, stopping.signal]) : stopping.signal;
     const filtered = way(
       image,
       radius,
@@ -68,7 +68,7 @@ const rowsOf = (way) =>
         runs.push(rows);
         more.resolve();
       },
-      signal ? AbortSignal.any([signal, stopping.signal]) : stopping.signal,
+      stopped,
     );
     filtered
       .finally(() => {
@@ -89,9 +89,9 @@ const rowsOf = (way) =>
       }
     } finally {
       signal?.removeEventListener('abort', wake);
-      stopping.abort(stop);
+      stopping.abort();
       await filtered.catch((error) => {
-        if (error !== stop && !(signal?.aborted && error === signal.reason)) throw error;
+        if (error !== stopped.reason) throw error;
       });
     }
   };
