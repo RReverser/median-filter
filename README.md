@@ -56,8 +56,10 @@ filter.apply(&mut image);
 `MedianFilter::strips` filters an image that arrives a strip of rows at a
 time, such as from a decoder, and hands back each row as soon as it's final.
 The whole image is never in memory: the filter holds only about twice the
-radius plus a few strips of rows. The output is the same as
-`MedianFilter::apply`'s, and it's about as fast.
+radius plus a few strips of rows. Each strip to fill, and each run of
+finished rows, is an `ImageBuffer` over the filter's own memory, so a decoder
+can write straight into it. The output is the same as `MedianFilter::apply`'s,
+and it's about as fast.
 
 SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 another target CPU to use its instructions. The only check at run time is for

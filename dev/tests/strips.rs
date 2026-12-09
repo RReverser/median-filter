@@ -17,7 +17,6 @@ macro_rules! check {
         let len = (width * height) as usize * usize::from(P::CHANNEL_COUNT);
         let mut random = SmallRng::seed_from_u64($seed);
         let pixels = (0..len).map(|_| random.random::<$C>()).collect::<Vec<_>>();
-        let row_len = width as usize * usize::from(P::CHANNEL_COUNT);
         for edges in [Edges::Zero, Edges::Clip] {
             let filter = MedianFilter::new(radius).unwrap().edges(edges);
             let mut expected =
@@ -30,25 +29,36 @@ macro_rules! check {
                 let mut filter = filter.strips::<P>(width, height);
                 let mut pixels = &pixels[..];
                 let mut actual = Vec::with_capacity(len);
+                // Rows given and returned, which strips and runs of rows
+                // must come in the order of.
+                let (mut given, mut returned) = (0, 0);
                 loop {
                     let mut strip = filter.next_strip();
-                    if strip.is_empty() {
+                    if strip.height() == 0 {
                         break;
                     }
-                    while !strip.is_empty() {
-                        let (given, rest) = pixels.split_at(strip.len());
-                        strip.copy_from_slice(given);
+                    while strip.height() > 0 {
+                        assert_eq!(strip.width(), width);
+                        let (rows, rest) = pixels.split_at(strip.len());
+                        strip.copy_from_slice(rows);
                         pixels = rest;
-                        strip = if parts { filter.next_strip() } else { &mut [] };
+                        given += strip.height();
+                        if !parts {
+                            break;
+                        }
+                        strip = filter.next_strip();
                     }
-                    for row in filter.commit().wait().rows() {
-                        assert_eq!(row.len(), row_len);
-                        actual.extend_from_slice(row);
+                    for rows in filter.commit().wait() {
+                        assert_eq!(rows.width(), width);
+                        assert!(rows.height() > 0);
+                        returned += rows.height();
+                        assert!(returned <= given);
+                        actual.extend_from_slice(&rows);
                     }
                 }
                 assert!(
-                    actual == *expected.as_raw(),
-                    "{width}×{height}, r={radius}, {edges:?}, parts: {parts}"
+                    actual == *expected.as_raw() && (given, returned) == (height, height),
+                    "{width}×{height}, r={radius}, {edges:?}, parts: {parts}: gave {given} rows, got {returned}"
                 );
             }
         }
@@ -101,8 +111,8 @@ fn dropped_commits() {
     let mut pixels = &pixels[..];
     let mut last = Vec::new();
     loop {
-        let strip = filter.next_strip();
-        if strip.is_empty() {
+        let mut strip = filter.next_strip();
+        if strip.height() == 0 {
             break;
         }
         let (given, rest) = pixels.split_at(strip.len());
@@ -110,7 +120,12 @@ fn dropped_commits() {
         pixels = rest;
         let commit = filter.commit();
         if pixels.is_empty() {
-            last = commit.wait().rows().flatten().copied().collect();
+            last = commit
+                .wait()
+                .into_iter()
+                .flat_map(|rows| rows.into_raw())
+                .copied()
+                .collect();
         }
     }
     assert!(!last.is_empty());
@@ -130,7 +145,7 @@ fn dropped_filters() {
             let mut filter = filter.strips::<Luma<u8>>(width, height);
             let mut pixels = &pixels[..];
             for _ in 0..strips {
-                let strip = filter.next_strip();
+                let mut strip = filter.next_strip();
                 let (given, rest) = pixels.split_at(strip.len());
                 strip.copy_from_slice(given);
                 pixels = rest;
