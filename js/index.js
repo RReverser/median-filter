@@ -19,19 +19,29 @@ export const { relaxed: relaxedSimd } = ready;
 
 const pending = new Map();
 let nextId = 0;
-worker.onmessage = ({ data: { id, output, error } }) => {
-  const { resolve, reject } = pending.get(id);
-  pending.delete(id);
-  if (error === undefined) resolve(output);
-  else reject(error);
+// The worker asks for a strip to `read`, gives back rows to `write`, or ends
+// a call with its output or error.
+worker.onmessage = ({ data: { id, read, write, output, error } }) => {
+  const call = pending.get(id);
+  if (read) {
+    call.read(...read);
+    worker.postMessage({ id, read: true });
+  } else if (write) {
+    call.write(...write);
+  } else {
+    pending.delete(id);
+    if (error === undefined) call.resolve(output);
+    else call.reject(error);
+  }
 };
 
 // Has the worker filter `image` its `method`'s way, taking `transfer`, and
-// resolves to the output.
-const call = (method, image, radius, percentile, transfer = []) => {
+// resolves to the output. `strips` handles the strips the worker asks for
+// and the rows it gives back, if it does.
+const call = (method, image, radius, percentile, transfer = [], strips = {}) => {
   const id = nextId++;
   const result = Promise.withResolvers();
-  pending.set(id, result);
+  pending.set(id, { ...result, ...strips });
   worker.postMessage({ id, method, image, radius, percentile }, transfer);
   return result.promise;
 };
@@ -45,16 +55,24 @@ const callWithBitmap = async (method, image, radius, percentile) => {
 };
 
 /**
- * `percentileFilter` of an `ImageData`, copied to the worker whole and the
- * result back.
+ * `percentileFilter` of an `ImageData`, a strip of rows at a time: the worker
+ * asks for each strip, which is copied straight into its memory, and gives
+ * back the rows each finishes, which are copied into the new `ImageData`.
  *
  * @param {ImageData} imageData
  * @param {number} radius
  * @param {number} [percentile]
  * @returns {Promise<ImageData>}
  */
-export const percentileFilterImageData = (imageData, radius, percentile = 0.5) =>
-  call('imageData', imageData, radius, percentile);
+export const percentileFilterImageData = async ({ width, height, data, colorSpace }, radius, percentile = 0.5) => {
+  const rowLen = width * 4;
+  const output = new Uint8ClampedArray(data.length);
+  await call('imageData', { width, height }, radius, percentile, [], {
+    read: (y, rows, view) => view.set(data.subarray(y * rowLen, (y + rows) * rowLen)),
+    write: (y, rows) => output.set(rows, y * rowLen),
+  });
+  return new ImageData(output, width, height, { colorSpace });
+};
 
 /**
  * `percentileFilter` of anything `createImageBitmap` takes, which the worker

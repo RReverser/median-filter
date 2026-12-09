@@ -19,7 +19,7 @@ use web_sys::{
 #[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
-/// The largest radius `percentileFilter` accepts.
+/// The largest radius the filters accept.
 #[wasm_bindgen(js_name = maxRadius)]
 #[must_use]
 #[expect(
@@ -30,7 +30,7 @@ pub fn max_radius() -> u32 {
     MAX_RADIUS
 }
 
-/// The filter of `percentileFilter` and `percentileFilterCanvas`.
+/// The filter of `radius` and `percentile` the exports apply.
 fn filter(radius: u32, percentile: f32) -> Result<MedianFilter, JsValue> {
     Ok(MedianFilter::new(radius)
         .and_then(|filter| filter.percentile(percentile))
@@ -67,57 +67,90 @@ fn filter_strips(
     Ok(())
 }
 
+/// Filters as `filter_strips` does, but `read(y, rows, view)` starts filling
+/// `view`, a view of the strip in the module's memory, which nothing else
+/// touches until the promise it returns settles.
+async fn filter_strips_async(
+    filter: &MedianFilter,
+    (width, height): (u32, u32),
+    mut read: impl FnMut(u32, u32, &js_sys::Uint8Array) -> Result<js_sys::Promise, JsValue>,
+    mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+    let row_len = width as usize * 4;
+    let mut strips = filter.strips::<Rgba<u8>>(width, height);
+    // The next row to read, and to write: rows finish in order.
+    let (mut given, mut at) = (0, 0);
+    while let Some(mut strip) = strips.next_strip() {
+        #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
+        let rows = (strip.len() / row_len) as u32;
+        // Of the memory's buffer now, as the memory may have grown since.
+        #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &memory.buffer(),
+            strip.as_mut_ptr() as u32,
+            strip.len() as u32,
+        );
+        wasm_bindgen_futures::JsFuture::from(read(given, rows, &view)?).await?;
+        given += rows;
+        for run in strip.commit().runs() {
+            #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
+            let rows = (run.len() / row_len) as u32;
+            write(at, rows, run)?;
+            at += rows;
+        }
+    }
+    Ok(())
+}
+
 /// Applies a circular-window percentile filter of `radius` to the red, green
-/// and blue of `image`, and keeps its alpha. Returns a new `ImageData`.
+/// and blue of an image of `width` by `height` RGBA pixels, and keeps alpha.
 ///
-/// Each channel's pixels are replaced, on their own, with the value at
+/// Takes the image a strip of rows at a time and gives back the rows each
+/// strip finishes. Each channel's pixels are replaced, on their own, with the value at
 /// `percentile` of that channel's values in the circle around them that are
 /// in the image: 0.0 for the smallest, 0.5 for the median and 1.0 for the
 /// largest.
 ///
-/// Copies the image into the module's memory a strip of rows at a time, and
-/// the rows each strip finishes out of it, while the threads filter.
+/// `read(y, rows, view)` copies the image's `rows` rows from row `y` into
+/// `view`, a view of the module's memory, which can be posted to another
+/// thread, and returns a promise that resolves once it has. `write(y, rows,
+/// array)` takes the filtered rows from row `y` on, in a `Uint8Array` of
+/// their own, in order.
 ///
 /// # Errors
 ///
-/// Throws if `radius` is above the largest the filter supports, or if
-/// `percentile` is outside `0.0..=1.0` or NaN.
-#[wasm_bindgen(js_name = percentileFilter)]
-pub fn percentile_filter_image_data(
-    image: &ImageData,
+/// Throws if `radius` is above the largest the filter supports, if
+/// `percentile` is outside `0.0..=1.0` or NaN, or if `read` or `write` does.
+#[wasm_bindgen(js_name = percentileFilterStrips)]
+#[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+pub async fn percentile_filter_strips(
+    width: u32,
+    height: u32,
     radius: u32,
     percentile: f32,
-) -> Result<ImageData, JsValue> {
+    read: js_sys::Function,
+    write: js_sys::Function,
+) -> Result<(), JsValue> {
     let filter = filter(radius, percentile)?;
-    let (width, height) = (image.width(), image.height());
-    // The array itself, which `ImageData::data` would copy into the
-    // module's memory whole.
-    let input: Uint8ClampedArray = js_sys::Reflect::get(image, &"data".into())?.unchecked_into();
-    let row_len = width * 4;
-    if input.length() < row_len * height {
-        return Err(JsError::new("`ImageData` holds fewer pixels than its size").into());
-    }
-    let output = Uint8ClampedArray::new_with_length(row_len * height);
-    filter_strips(
+    filter_strips_async(
         &filter,
         (width, height),
-        |y, rows, strip| {
-            input
-                .subarray(y * row_len, (y + rows) * row_len)
-                .copy_to(strip);
-            Ok(())
+        |y, rows, view| {
+            Ok(read
+                .call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), view)?
+                .unchecked_into())
         },
         |y, rows, run| {
-            output
-                .subarray(y * row_len, (y + rows) * row_len)
-                .copy_from(run);
+            let array = js_sys::Uint8Array::from(run);
+            write.call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), &array)?;
             Ok(())
         },
-    )?;
-    ImageData::new_with_js_u8_clamped_array_and_sh(&output, width, height)
+    )
+    .await
 }
 
-/// Filters `canvas` in place, as `percentileFilter` does an `ImageData`.
+/// Filters `canvas` in place, as `percentileFilterStrips` does an image.
 ///
 /// Reads a strip of rows at a time with `getImageData`, and writes the rows
 /// each finishes with `putImageData`, so the whole image is never in an
@@ -125,7 +158,8 @@ pub fn percentile_filter_image_data(
 ///
 /// # Errors
 ///
-/// Throws as `percentileFilter` does, and if `canvas` has no 2D context.
+/// Throws as `percentileFilterStrips` does, and if `canvas` has no 2D
+/// context.
 #[wasm_bindgen(js_name = percentileFilterCanvas)]
 pub fn percentile_filter_canvas(
     canvas: &OffscreenCanvas,
@@ -172,7 +206,7 @@ fn put_rows(
 }
 
 /// Filters `frame`, a `VideoFrame` such as `ImageDecoder` decodes, as
-/// `percentileFilter` does an `ImageData`, and returns a new `ImageBitmap`.
+/// `percentileFilterStrips` does an image, and returns a new `ImageBitmap`.
 ///
 /// Converts a strip of rows at a time to RGBA with `copyTo`, straight into
 /// the module's memory, and puts the rows each strip finishes into a canvas
@@ -181,7 +215,7 @@ fn put_rows(
 ///
 /// # Errors
 ///
-/// Throws as `percentileFilter` does, and if `copyTo` does.
+/// Throws as `percentileFilterStrips` does, and if `copyTo` does.
 #[wasm_bindgen(js_name = percentileFilterFrame)]
 #[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
 pub async fn percentile_filter_frame(
@@ -205,52 +239,28 @@ pub async fn percentile_filter_frame(
         .get_context("2d")?
         .ok_or_else(|| JsError::new("could not make a 2D canvas"))?
         .unchecked_into();
-    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
-    let row_len = width * 4;
     // A layout of rows of the image's width, without padding.
     let plane = js_sys::Object::new();
     js_sys::Reflect::set(&plane, &"offset".into(), &0.into())?;
-    js_sys::Reflect::set(&plane, &"stride".into(), &row_len.into())?;
+    js_sys::Reflect::set(&plane, &"stride".into(), &(width * 4).into())?;
     let layout = js_sys::Array::of1(&plane);
-
-    let mut strips = filter.strips::<Rgba<u8>>(width, height);
-    // The next row to read, and to write: rows finish in order.
-    let (mut given, mut at) = (0, 0);
-    while let Some(mut strip) = strips.next_strip() {
-        #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-        let rows = (strip.len() / row_len as usize) as u32;
-        let rect = js_sys::Object::new();
-        for (key, value) in [
-            ("x", x),
-            ("y", top + given),
-            ("width", width),
-            ("height", rows),
-        ] {
-            js_sys::Reflect::set(&rect, &key.into(), &value.into())?;
-        }
-        let options = js_sys::Object::new();
-        js_sys::Reflect::set(&options, &"rect".into(), &rect)?;
-        js_sys::Reflect::set(&options, &"layout".into(), &layout)?;
-        js_sys::Reflect::set(&options, &"format".into(), &"RGBA".into())?;
-        // A view of the strip in the module's memory, which `copyTo` fills
-        // while this waits, and nothing else touches. Of its buffer now, as
-        // the memory may have grown since.
-        #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
-        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
-            &memory.buffer(),
-            strip.as_mut_ptr() as u32,
-            strip.len() as u32,
-        );
-        let copied: js_sys::Promise = copy_to.call2(&frame, &view, &options)?.unchecked_into();
-        wasm_bindgen_futures::JsFuture::from(copied).await?;
-        given += rows;
-        for run in strip.commit().runs() {
-            #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-            let rows = (run.len() / row_len as usize) as u32;
-            put_rows(&context, width, at, rows, run)?;
-            at += rows;
-        }
-    }
+    filter_strips_async(
+        &filter,
+        (width, height),
+        |y, rows, view| {
+            let rect = js_sys::Object::new();
+            for (key, value) in [("x", x), ("y", top + y), ("width", width), ("height", rows)] {
+                js_sys::Reflect::set(&rect, &key.into(), &value.into())?;
+            }
+            let options = js_sys::Object::new();
+            js_sys::Reflect::set(&options, &"rect".into(), &rect)?;
+            js_sys::Reflect::set(&options, &"layout".into(), &layout)?;
+            js_sys::Reflect::set(&options, &"format".into(), &"RGBA".into())?;
+            Ok(copy_to.call2(&frame, view, &options)?.unchecked_into())
+        },
+        |y, rows, run| put_rows(&context, width, y, rows, run),
+    )
+    .await?;
     canvas.transfer_to_image_bitmap()
 }
 
@@ -295,9 +305,10 @@ impl WebGl {
         Ok((!is_software(&gl)).then_some(Self { canvas, gl }))
     }
 
-    /// Filters `bitmap` as `percentileFilter` does an `ImageData`, and returns
-    /// a new `ImageBitmap`, or `undefined` if the context has been lost, for
-    /// the caller to filter `bitmap` some other way, and stop using it.
+    /// Filters `bitmap` as `percentileFilterStrips` does an image, and
+    /// returns a new `ImageBitmap`, or `undefined` if the context has been
+    /// lost, for the caller to filter `bitmap` some other way, and stop using
+    /// it.
     ///
     /// Uploads `bitmap` to a texture, reads a strip of rows at a time from it
     /// with `readPixels` straight into the module's memory, and writes the
@@ -310,7 +321,7 @@ impl WebGl {
     ///
     /// # Errors
     ///
-    /// Throws as `percentileFilter` does.
+    /// Throws as `percentileFilterStrips` does.
     pub fn filter(
         &self,
         bitmap: &ImageBitmap,
