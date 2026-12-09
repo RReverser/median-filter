@@ -81,7 +81,9 @@
 //! [`MedianFilter::strips`] filters an image that arrives a strip of rows at a
 //! time, such as from a decoder, and hands back each row once it's final, so
 //! the whole image is never in memory: it holds about twice the radius and a
-//! few strips of rows. It gives the same pixels as [`MedianFilter::apply`],
+//! few strips of rows. Each strip to fill, and each run of finished rows, is an
+//! [`ImageBuffer`] over the filter's own memory, so a decoder can write
+//! straight into it. It gives the same pixels as [`MedianFilter::apply`],
 //! about as fast.
 //!
 //! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
