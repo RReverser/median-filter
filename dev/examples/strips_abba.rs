@@ -6,7 +6,7 @@
 //! decoder would write it, filtered, and every row read, as an encoder would.
 //! Strips: each strip is copied in, committed, and the rows it finishes read.
 //!
-//! Run with `cargo run --release --example strips_abba [strip rows] [rounds]`.
+//! Run with `cargo run --release --example strips_abba [rounds]`.
 
 use median_filter::MedianFilter;
 use peak_alloc::PeakAlloc;
@@ -37,11 +37,10 @@ fn median<T: Ord + Copy>(mut values: Vec<T>) -> T {
 }
 
 macro_rules! compare {
-    ($name:literal, $P:ty, $image:expr, $strip_rows:expr, $rounds:expr) => {{
+    ($name:literal, $P:ty, $image:expr, $rounds:expr) => {{
         let image = $image;
         let (width, height) = image.dimensions();
         let row_len = image.as_raw().len() / height as usize;
-        let strip_rows = $strip_rows;
         for radius in [3, 5, 10, 25, 50, 100] {
             let filter = MedianFilter::new(radius).unwrap();
             let a = || {
@@ -51,7 +50,7 @@ macro_rules! compare {
                 copy.chunks(row_len).map(sum).sum::<u64>()
             };
             let b = || {
-                let mut filter = filter.strips::<$P>(width, height, strip_rows);
+                let mut filter = filter.strips::<$P>(width, height);
                 let mut given = 0;
                 let mut total = 0;
                 while let Some(mut strip) = filter.next_strip() {
@@ -98,34 +97,15 @@ macro_rules! compare {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let strip_rows: u32 = args.next().map_or(16, |s| s.parse().unwrap());
     let rounds: usize = args.next().map_or(10, |s| s.parse().unwrap());
     let rincon = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/rincon.png")).unwrap();
     println!(
-        "{}×{}, strips of {strip_rows} rows, {rounds} ABBA rounds, {} threads, medians",
+        "{}×{}, {rounds} ABBA rounds, {} threads, medians",
         rincon.width(),
         rincon.height(),
         rayon::current_num_threads()
     );
-    compare!(
-        "Luma<u8>",
-        image::Luma<u8>,
-        rincon.to_luma8(),
-        strip_rows,
-        rounds
-    );
-    compare!(
-        "Luma<u16>",
-        image::Luma<u16>,
-        rincon.to_luma16(),
-        strip_rows,
-        rounds
-    );
-    compare!(
-        "Rgb<u8>",
-        image::Rgb<u8>,
-        rincon.to_rgb8(),
-        strip_rows,
-        rounds
-    );
+    compare!("Luma<u8>", image::Luma<u8>, rincon.to_luma8(), rounds);
+    compare!("Luma<u16>", image::Luma<u16>, rincon.to_luma16(), rounds);
+    compare!("Rgb<u8>", image::Rgb<u8>, rincon.to_rgb8(), rounds);
 }

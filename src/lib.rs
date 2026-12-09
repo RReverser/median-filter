@@ -282,52 +282,46 @@ impl MedianFilter {
         self.apply_image(img);
     }
 
-    /// The filter of an image of `width` by `height` pixels that arrives
-    /// `strip_rows` rows at a time, the last strip maybe fewer, as from a
-    /// decoder. It gives the same pixels as [`Self::apply`]; see
-    /// [`StripFilter`].
-    ///
-    /// # Panics
-    ///
-    /// If `strip_rows` is zero.
+    /// Filters an image of `width` by `height` pixels that arrives a strip of
+    /// rows at a time, such as from a decoder. The output is the same as
+    /// [`Self::apply`]'s; see [`StripFilter`].
     #[must_use]
     pub fn strips<P: Pixel<Subpixel: OrdinalType> + 'static>(
         &self,
         width: u32,
         height: u32,
-        strip_rows: u32,
     ) -> StripFilter<P> {
-        assert!(strip_rows > 0, "strips must have rows");
-        let (width, height, strip_rows) = (width as usize, height as usize, strip_rows as usize);
+        let (width, height) = (width as usize, height as usize);
         let row_len = width * usize::from(P::CHANNEL_COUNT);
         let driver: Box<dyn filter::StripDriver<P::Subpixel>> =
             if self.radius() == 0 || width == 0 || height == 0 {
-                Box::new(filter::Unfiltered::new(row_len, strip_rows))
+                Box::new(filter::Unfiltered::new(row_len, height))
             } else {
-                self.strip_driver::<P>(width, height, strip_rows)
+                self.strip_driver::<P>(width, height)
             };
         StripFilter {
             driver,
             height,
-            strip_rows,
             given: 0,
             finished: 0,
         }
     }
 }
 
-/// A [`MedianFilter`] of an image that arrives a strip of rows at a time,
-/// from [`MedianFilter::strips`].
+/// Filters an image that arrives a strip of rows at a time. Made by
+/// [`MedianFilter::strips`].
 ///
-/// Rows come from a decoder, say, and leave the same way, into an encoder:
-/// the filter holds only the rows it still needs, about twice the radius and
-/// a few strips, rather than the whole image.
+/// Use it to filter an image between a decoder and an encoder without
+/// holding the whole image in memory. The filter keeps only the rows it
+/// still needs: about twice the radius, plus a few strips. It decides how
+/// many rows each strip has: usually one band of its work, and fewer where
+/// its buffer wraps around or the image ends.
 ///
 /// ```no_run
 /// # use median_filter::MedianFilter;
 /// # fn decode(_: &mut [u8]) {}
 /// # fn encode(_: &[u8]) {}
-/// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480, 16);
+/// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480);
 /// while let Some(mut strip) = filter.next_strip() {
 ///     decode(&mut strip);
 ///     for row in strip.commit().rows() {
@@ -339,18 +333,17 @@ impl MedianFilter {
 pub struct StripFilter<P: Pixel> {
     driver: Box<dyn filter::StripDriver<P::Subpixel>>,
     height: usize,
-    strip_rows: usize,
     /// Rows of the image given so far, and rows returned as final so far.
     given: usize,
     finished: usize,
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
-    /// The next strip of the image to fill, of whole rows of pixels, or
-    /// `None` once all have been given. Rows returned by the previous
-    /// [`StripMut::commit`] may be overwritten.
+    /// The next strip to fill with the image's rows, or `None` once every
+    /// row has been given. A strip holds whole rows of pixels; its length
+    /// says how many.
     pub fn next_strip(&mut self) -> Option<StripMut<'_, P>> {
-        let rows = min(self.strip_rows, self.height - self.given);
+        let rows = self.strip_len(self.given);
         if rows == 0 {
             return None;
         }
@@ -360,6 +353,16 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
             "the strip fits beside rows the filter still needs"
         );
         Some(StripMut { filter: self, rows })
+    }
+
+    /// Rows of the strip from the image's row `y`: at most what the filter
+    /// asks for, and none past the image's end or the buffer's.
+    fn strip_len(&self, y: usize) -> usize {
+        if y == self.height {
+            return 0;
+        }
+        let to_end = self.driver.buffer_rows() - self.slot(y);
+        min(min(self.driver.strip_rows(), to_end), self.height - y)
     }
 
     /// The buffer's row that holds the image's row `y`.
@@ -386,7 +389,7 @@ impl<'a, P: Pixel<Subpixel: OrdinalType> + 'static> StripMut<'a, P> {
         filter.given += self.rows;
         let first = filter.finished;
         // The rows the next strip overwrites must be final, and returned.
-        let next = min(filter.strip_rows, filter.height - filter.given);
+        let next = filter.strip_len(filter.given);
         let needed = (filter.given + next).saturating_sub(filter.driver.buffer_rows());
         filter.finished = filter.driver.commit(self.rows, needed);
         Finished {

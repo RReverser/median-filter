@@ -16,10 +16,6 @@ use web_sys::ImageData;
 #[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
-/// Rows of the image copied into the module's memory, and filtered, at a
-/// time.
-const STRIP_ROWS: u32 = 16;
-
 /// The largest radius `percentileFilter` accepts.
 #[wasm_bindgen(js_name = maxRadius)]
 #[must_use]
@@ -64,7 +60,7 @@ pub fn percentile_filter_image_data(
         .and_then(|filter| filter.percentile(percentile))
         .map_err(JsError::from)?
         .edges(Edges::Clip);
-    let mut filter = filter.strips::<Rgba<u8>>(width, height, STRIP_ROWS);
+    let mut filter = filter.strips::<Rgba<u8>>(width, height);
     let output = Uint8ClampedArray::new_with_length(len);
     // Where the next strip comes from in the input, and the next finished
     // row goes in the output: rows finish in order.
