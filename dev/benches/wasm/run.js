@@ -7,7 +7,8 @@
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
 // as RGBA `ImageData` read from a canvas, drawn into another, and prints the
 // median time at each radius, and the most memory the page's renderer process
-// held: its peak resident set, from a memory dump of Chrome's, with the
+// held: its peak resident set, from a memory dump of Chrome's, or on Windows,
+// where that's always 0, its peak working set, from Windows, with the
 // page's own memory and its workers', their JavaScript, Wasm and 2D canvases,
 // but not what WebGL holds in the GPU process. Each visit to
 // the page runs in a browser of its own, so that the peak is the page's
@@ -24,6 +25,7 @@
 // Each build is timed in a browser of its own, opened and closed in turn, so
 // that the builds' thread pools never share the processor. Needs the
 // packages in `package.json`, and Google Chrome.
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
@@ -77,10 +79,25 @@ const rendererPeak = async (browser) => {
   const renderers = new Set(
     events.filter(({ name, args }) => name === 'process_name' && args.name === 'Renderer').map(({ pid }) => pid),
   );
+  // Chrome on Windows reports every peak as 0, and Windows keeps it as the
+  // process's peak working set instead.
+  if (process.platform === 'win32') {
+    const command = `(Get-Process -Id ${[...renderers].join(',')}).PeakWorkingSet64`;
+    const peaks = execFileSync('powershell.exe', ['-NoProfile', '-Command', command], { encoding: 'utf8' })
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    if (!peaks.length || !peaks.every((peak) => peak > 0)) {
+      throw new Error(`Windows gave the renderers' peak working sets as ${peaks}`);
+    }
+    return Math.max(...peaks);
+  }
   const peaks = events
     .filter(({ pid, args }) => renderers.has(pid) && args?.dumps?.process_totals?.peak_resident_set_size)
     .map(({ args }) => parseInt(args.dumps.process_totals.peak_resident_set_size, 16));
-  if (!peaks.length) throw new Error("Chrome's memory dump has no renderer's peak resident set");
+  if (!peaks.length || !peaks.every((peak) => peak > 0)) {
+    throw new Error(`Chrome's memory dump gave the renderers' peak resident sets as ${peaks}`);
+  }
   return Math.max(...peaks);
 };
 
