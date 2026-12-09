@@ -14,10 +14,21 @@ const filter = relaxed
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);
 
+// Chosen once: a WebGL context that draws in hardware, if there is one, and
+// whether `ImageDecoder` decodes each type, asked the first time it's met.
+let webGl = filter.WebGl.create();
+const decodable = new Map();
+const canDecode = (type) => {
+  if (!decodable.has(type)) {
+    decodable.set(type, self.ImageDecoder ? ImageDecoder.isTypeSupported(type) : Promise.resolve(false));
+  }
+  return decodable.get(type);
+};
+
 self.onmessage = async ({ data: { id, imageData, bitmap, webgl, blob, radius, percentile } }) => {
   try {
     if (blob) {
-      const output = await filterBlob(blob, radius, percentile);
+      const output = await filterBlob(blob, webgl, radius, percentile);
       self.postMessage({ id, output }, [output]);
       return;
     }
@@ -35,8 +46,13 @@ self.onmessage = async ({ data: { id, imageData, bitmap, webgl, blob, radius, pe
 self.postMessage({ maxRadius: filter.maxRadius(), relaxed });
 
 // Decodes `blob`'s first image with `ImageDecoder`, without premultiplying
-// its colours, and filters it a strip at a time.
-async function filterBlob(blob, radius, percentile) {
+// its colours, and filters it a strip at a time, or if `ImageDecoder` can't
+// decode it, as a bitmap.
+async function filterBlob(blob, webgl, radius, percentile) {
+  if (!(await canDecode(blob.type))) {
+    const bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none' });
+    return filterBitmap(bitmap, webgl, radius, percentile);
+  }
   const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
   try {
     const { image } = await decoder.decode();
@@ -50,13 +66,18 @@ async function filterBlob(blob, radius, percentile) {
   }
 }
 
-// Filters `bitmap`, and closes it, through WebGL, unless it draws in
-// software, or else through a canvas.
+// Filters `bitmap`, and closes it, through WebGL if there's a context, or
+// else through a canvas.
 function filterBitmap(bitmap, webgl, radius, percentile) {
-  const output = webgl && filter.percentileFilterWebGl(bitmap, radius, percentile);
-  if (output) {
-    bitmap.close();
-    return output;
+  if (webgl && webGl) {
+    const output = webGl.filter(bitmap, radius, percentile);
+    if (output) {
+      bitmap.close();
+      return output;
+    }
+    // The context was lost.
+    webGl.free();
+    webGl = undefined;
   }
   // Drawn into a canvas whose pixels stay in memory, for the filter to read
   // and write a strip at a time.
