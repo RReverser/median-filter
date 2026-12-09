@@ -176,7 +176,7 @@ fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 
         }
         return 0u;
     }
-    let rank = dims.rank;
+    let rank = window_rank(center);
     let down = (*pivot).count >= rank;
     var searching = busy;
     var mask = 0u;

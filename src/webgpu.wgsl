@@ -145,11 +145,16 @@ struct Dims {
     // window's result: an on-chip ordinal is 1 there, 0 below it, and counts
     // up to 255 for the blocks above.
     low_block: u32,
-    padding: u32,
+    // Whether windows hold only their pixels in the image, the crate's
+    // `Edges::Clip`, rather than zeros beyond its edges as well. Each window
+    // across an edge then takes its own rank, from `insets`.
+    clip: u32,
 }
 
 @group(0) @binding(0) var<uniform> dims: Dims;
 // Each window row's inset from the window's bounding square, top to bottom.
+// With `dims.clip`, the rank of the percentile among `n` pixels follows, at
+// `2 * radius + 1 + n`, for each `n` up to the window's.
 @group(0) @binding(1) var<storage, read> insets: array<u32>;
 // The image's samples, packed into words.
 @group(0) @binding(2) var<storage, read> input: array<u32>;
@@ -344,6 +349,41 @@ fn in_circle(coord: u32, center: vec2<i32>) -> bool {
     return dot(d, d) <= dims.threshold;
 }
 
+// One-based rank of the result in the window centered on input tile pixel
+// `center`: `dims.rank`, unless `dims.clip` and the window reaches past the
+// image's edges. As in the crate, its pixels beyond them are still the
+// input's zeros, which sort at or below every pixel in the image, so the
+// percentile of the `inside` pixels in the image is the item of rank
+// `outside + rank(inside)` of the whole window. A window centered beyond the
+// image, as a tile past its edge has, takes `dims.rank` too: its result is
+// never written, but the pivot it leaves is the next window's, so its rank
+// must be within the window.
+fn window_rank(center: vec2<i32>) -> u32 {
+    let radius = i32(tile.radius);
+    let at = tile.in_origin + center;
+    let size = vec2<i32>(dims.image_size);
+    let inner = all(at >= vec2<i32>(radius)) && all(at + radius < size);
+    let beyond = any(at < vec2<i32>(0)) || any(at >= size);
+    if dims.clip == 0u || inner || beyond {
+        return dims.rank;
+    }
+    var inside = 0u;
+    for (var row = 0u; row < MAX_DIAMETER; row++) {
+        let k = i32(row);
+        if k > 2 * radius {
+            break;
+        }
+        let y = at.y + k - radius;
+        if y < 0 || y >= size.y {
+            continue;
+        }
+        let half_chord = radius - i32(insets[k]);
+        inside += u32(max(min(at.x + half_chord, size.x - 1) - max(at.x - half_chord, 0) + 1, 0));
+    }
+    let support = u32(i32(arrayLength(&insets)) - 2 * radius - 2);
+    return support - inside + insets[u32(2 * radius + 1) + inside];
+}
+
 // Position of the `n`th set bit of `mask`, counting from 1.
 // Narrows the search to the half of the remaining bits that holds it, as many
 // times as halving a word takes, whatever `n`.
@@ -405,7 +445,7 @@ fn mask_nth_set_bit(mask: BlockMask, n: u32) -> u32 {
 // block, so the next window's search takes that block first if it goes up,
 // and the one below if it goes down.
 fn solve(center: vec2<i32>, pivot: ptr<function, Pivot>) -> u32 {
-    let rank = dims.rank;
+    let rank = window_rank(center);
     var mask: BlockMask;
     if (*pivot).count >= rank {
         for (var i = 0u; i < MAX_BLOCKS; i++) {
@@ -834,7 +874,6 @@ fn sort_tile(lid: u32) {
 fn filter_tile(lid: u32) {
     let radius = tile.radius;
     let num_blocks = dims.num_blocks;
-    let rank = dims.rank;
 
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
     // their blocks in the ordinal image, a row of a window at a time, where
@@ -894,6 +933,7 @@ fn filter_tile(lid: u32) {
         }
         below += partial_sums[lid - part + j];
     }
+    let rank = window_rank(vec2<i32>(seed_output(seed_at(seed_index)) + radius));
     if below < rank && rank <= below + part_sum {
         var pivot = Pivot(part_start, below);
         for (var j = 0u; j < MAX_PER_PART; j++) {

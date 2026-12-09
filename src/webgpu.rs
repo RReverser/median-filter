@@ -55,6 +55,9 @@
 //! - **Searches as the crate's**, in one direction per window.
 //! - **No padded copy of the image**: it's read where it is, with zeros
 //!   beyond its edges.
+//! - **Windows clipped to the image**, [`crate::Edges::Clip`], as the crate
+//!   clips them: a window across an edge still holds the zeros beyond it,
+//!   and selects the rank among its pixels in the image above them.
 //! - **Channels a tile at a time**: one dispatch filters every channel but
 //!   alpha.
 //!
@@ -87,17 +90,16 @@ use wgpu::util::DeviceExt;
 /// The `wgpu` this module's API takes, for [`GpuFilter::from_device`].
 pub use wgpu;
 
-use crate::MAX_RADIUS;
 use crate::filter::MedianFilter;
-use crate::kernel::CircularKernel;
+use crate::kernel::{CircularKernel, percentile_rank};
 use crate::ordinal::OrdinalType;
+use crate::{Edges, MAX_RADIUS};
 /// The most memory a scratch buffer is given, whatever the device allows.
 const SCRATCH_BUDGET: u64 = 128 << 20;
 
 const SHADER: &str = include_str!("webgpu.wgsl");
 const SCAN: &str = include_str!("webgpu_scan.wgsl");
 const SCAN_SUBGROUPS: &str = include_str!("webgpu_scan_subgroups.wgsl");
-
 /// Why [`GpuFilter`] failed.
 #[derive(Debug)]
 pub enum GpuError {
@@ -200,14 +202,17 @@ impl Variant {
     const BYTE_BLOCKS: u32 = 254;
 
     /// The least block size, as a log2, that keeps the blocks that can hold
-    /// a window's result within `BYTE_BLOCKS`. A window's `support` pixels
-    /// all lie in the tile, so its result is at least the tile's `rank`th
-    /// value and at most the one `elements - support` past it: the blocks
-    /// from the one at position `rank - 1` to the one at
-    /// `elements - support + rank - 1` number at most
-    /// `(elements - support) >> shift` plus one.
-    fn least_byte_shift(elements: u32, support: u32) -> u32 {
-        let span = elements - support;
+    /// a window's result within `BYTE_BLOCKS`, where results lie at most
+    /// `span` positions past the tile's `rank`th value: the blocks from the
+    /// one at position `rank - 1` to the one `span` past it number at most
+    /// `span >> shift` plus one.
+    ///
+    /// A window's `support` pixels all lie in the tile, so its result is at
+    /// least the tile's `rank`th value and at most the one
+    /// `elements - support` past it. A window clipped to the image takes a
+    /// rank of its own, at least the whole window's, so its result can be as
+    /// high as the tile's last value, `elements - rank` past.
+    fn least_byte_shift(span: u32) -> u32 {
         (u32::BITS.ilog2()..u32::BITS)
             .find(|&shift| (span >> shift) < Self::BYTE_BLOCKS)
             .expect("a block of the whole tile holds every result")
@@ -265,13 +270,15 @@ impl Variant {
     }
 
     /// The crate's tile side for `C`, `MedianFilter::tile_side`, and the seed
-    /// rows and block size `layout` picks for it.
+    /// rows and block size `layout` picks for it, for windows of `radius`
+    /// whose result has rank `rank`, or ranks of their own from that up where
+    /// `clip`.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    fn new<C: OrdinalType>(radius: u32, storage: u32) -> Self {
+    fn new<C: OrdinalType>(radius: u32, rank: u32, clip: bool, storage: u32) -> Self {
         let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
         let sample_bits = 8 * size_of::<C>() as u32;
         // As large as a seed row's pivots and counts leave room for in the
@@ -294,11 +301,12 @@ impl Variant {
         let on_chip = fixed + Self::ordinal_bytes(in_tile) + Self::ROW_BYTES * out_tile <= storage;
         let (seed_rows, shift) = if on_chip {
             let support = u32::try_from(kernel.support).expect("a window fits u32");
+            let span = elements - if clip { rank } else { support };
             Self::layout(
                 out_tile,
                 radius,
                 storage - fixed - Self::ordinal_bytes(in_tile),
-                Self::least_byte_shift(elements, support),
+                Self::least_byte_shift(span),
             )
         } else {
             Self::layout(out_tile, radius, storage - fixed, u32::BITS.ilog2())
@@ -434,8 +442,8 @@ struct Dims {
     threshold: i32,
     rank: u32,
     low_block: u32,
-    /// The shader's struct takes whole pairs of words, as its `vec2` does.
-    padding: u32,
+    /// Whether windows are clipped to the image, `Edges::Clip`.
+    clip: u32,
 }
 
 /// A percentile filter on a GPU device.
@@ -622,19 +630,36 @@ impl GpuFilter {
         if !(0.0..=1.0).contains(&percentile) {
             return Err(GpuError::InvalidPercentile);
         }
+        let filter = MedianFilter::with_options(radius as usize, percentile, Edges::Zero);
+        self.apply(&filter, img).await
+    }
+
+    /// Filters the image in place, as [`MedianFilter::apply`] does, on the
+    /// GPU, with the filter's edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::ImageTooLarge`] if the image doesn't fit a storage
+    /// buffer, and [`GpuError::Readback`] or [`GpuError::MappedRange`] if
+    /// the result can't be read.
+    pub async fn apply<P, Container>(
+        &self,
+        filter: &MedianFilter,
+        img: &mut ImageBuffer<P, Container>,
+    ) -> Result<(), GpuError>
+    where
+        P: Pixel<Subpixel: OrdinalType>,
+        Container: DerefMut<Target = [P::Subpixel]>,
+    {
         let (width, height) = img.dimensions();
-        if radius == 0 || width == 0 || height == 0 {
+        if filter.radius() == 0 || width == 0 || height == 0 {
             return Ok(());
         }
         let channels = u32::from(P::CHANNEL_COUNT);
         let filtered = channels - u32::from(P::HAS_ALPHA);
-        let plan = Plan::new(
-            Variant::new::<P::Subpixel>(
-                radius,
-                self.device.limits().max_compute_workgroup_storage_size,
-            ),
-            radius,
-            percentile,
+        let plan = Plan::new::<P::Subpixel>(
+            filter,
+            self.device.limits().max_compute_workgroup_storage_size,
             [width, height],
             channels,
         );
@@ -885,16 +910,31 @@ struct Plan {
 }
 
 impl Plan {
-    /// `ComputeFastIsotropicMedianFilterParams`.
+    /// `ComputeFastIsotropicMedianFilterParams`, for `filter` of an image of
+    /// `image_size` pixels of `C`, of `channels` samples each.
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn new(
-        variant: Variant,
-        radius: u32,
-        percentile: f32,
+    fn new<C: OrdinalType>(
+        filter: &MedianFilter,
+        storage: u32,
         image_size: [u32; 2],
         channels: u32,
     ) -> Self {
+        let radius = filter.radius() as u32;
         let kernel = CircularKernel::new(radius as usize);
+        let rank = kernel.rank(filter.percentile);
+        let clip = filter.edges == Edges::Clip;
+        let variant = Variant::new::<C>(radius, u32::from(rank), clip, storage);
+        let mut insets: Vec<u32> = kernel.insets().iter().copied().map(u32::from).collect();
+        if clip {
+            // The rank of a window clipped to `n` of its pixels, after the
+            // insets, by the crate's own formula, so that the shader's ranks
+            // are the CPU filter's. `n` of 0 is never read, as a window
+            // centered in the image holds its center.
+            insets.extend(
+                (0..=kernel.support)
+                    .map(|n| u32::from(percentile_rank(filter.percentile, n.max(1)))),
+            );
+        }
         let tile = variant.out_tile;
         let [tile_columns, tile_rows] = image_size.map(|side| side.div_ceil(tile));
         let in_tile = tile + 2 * radius;
@@ -914,13 +954,13 @@ impl Plan {
                 tile_columns,
                 tile_base: 0,
                 threshold: kernel.threshold as i32,
-                rank: u32::from(kernel.rank(percentile)),
+                rank: u32::from(rank),
                 // The block of the tile's `rank`th value, the lowest that can
                 // hold a window's result, as `Variant::least_byte_shift` says.
-                low_block: (u32::from(kernel.rank(percentile)) - 1) >> variant.shift,
-                padding: 0,
+                low_block: (u32::from(rank) - 1) >> variant.shift,
+                clip: u32::from(clip),
             },
-            insets: kernel.insets().iter().copied().map(u32::from).collect(),
+            insets,
         }
     }
 

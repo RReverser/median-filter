@@ -12,8 +12,8 @@
 #![cfg(all(feature = "webgpu", not(target_os = "emscripten")))]
 
 use image::{ImageBuffer, Luma, Pixel, Primitive, Rgba};
-use median_filter::percentile_filter;
 use median_filter::webgpu::{GpuFilter, wgpu};
+use median_filter::{Edges, MedianFilter, percentile_filter};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
@@ -76,6 +76,38 @@ macro_rules! check {
     }};
 }
 
+/// The same as `check!`, with windows clipped to the image.
+macro_rules! check_clip {
+    ($image:expr, $radius:expr, $percentile:expr) => {{
+        let image = $image;
+        let (radius, percentile) = ($radius, $percentile);
+        let filter = MedianFilter::new(radius)
+            .unwrap()
+            .percentile(percentile)
+            .unwrap()
+            .edges(Edges::Clip);
+        let mut expected = image.clone();
+        filter.apply(&mut expected);
+        for (gpu, name) in [(&*GPU, "default"), (&*WITHOUT_SUBGROUPS, "subgroup-less")] {
+            let mut actual = image.clone();
+            pollster::block_on(gpu.apply(&filter, &mut actual)).unwrap();
+            let wrong: Vec<_> = expected
+                .enumerate_pixels()
+                .zip(actual.pixels())
+                .filter(|((_, _, e), a)| e != a)
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{} of {}×{} pixels differ, clipped, on the {name} device at radius {radius}, percentile {percentile}, first {:?}",
+                wrong.len(),
+                image.width(),
+                image.height(),
+                wrong.first(),
+            );
+        }
+    }};
+}
+
 /// Radii across the tile sizes and seed rows the filter picks, from the
 /// smallest tiles up, and the extremes.
 const RADII: [u32; 10] = [1, 2, 7, 15, 16, 30, 48, 49, 90, 124];
@@ -100,6 +132,26 @@ fn random_16_bit() {
         let image = ImageBuffer::<Luma<u16>, _>::from_raw(width, height, data).unwrap();
         for percentile in [0.0, 0.7, 0.5, 1.0] {
             check!(image.clone(), radius, percentile);
+        }
+    }
+}
+
+/// Windows clipped to the image, which each take their own rank where they
+/// cross its edges, at every percentile, on images smaller than a window too.
+#[test]
+fn clipped() {
+    for (i, &radius) in RADII.iter().enumerate() {
+        let (width, height) = (60 + 23 * i as u32, 140 - 11 * i as u32);
+        let data = samples(
+            width as usize * height as usize * 4,
+            200 + u64::from(radius),
+        );
+        let rgba = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, data).unwrap();
+        let data = samples(width as usize * height as usize, 300 + u64::from(radius));
+        let luma = ImageBuffer::<Luma<u16>, _>::from_raw(width, height, data).unwrap();
+        for percentile in [0.0, 0.3, 0.5, 0.7, 1.0] {
+            check_clip!(rgba.clone(), radius, percentile);
+            check_clip!(luma.clone(), radius, percentile);
         }
     }
 }
