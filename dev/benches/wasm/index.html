@@ -6,19 +6,21 @@
 </script>
 <script type="module">
   // Times the filter from the `js/index.js` under `?root=` on
-  // `dev/examples/rincon.png`, or with `?format=jpeg` that encoded as a JPEG
-  // first, `?runs=` times after one to warm up at each
-  // radius in `?radii=`, the same way a page calls it, from a canvas holding the image to another holding the result. With
-  // `?source=imagedata`, the whole image is read with `getImageData` and
-  // given to `percentileFilter`, and its result put with `putImageData`. With
-  // `?source=bitmap`, the image is given as an `ImageBitmap` to
-  // `percentileFilterCanvas`, which reads it a strip at a time, and its
-  // result drawn; with `?source=webgl`, to `percentileFilterWebGl`. With
-  // `?source=blob`, the encoded file itself is given, as a `Blob`, to
-  // `percentileFilterCanvas`, which takes decoding it as well; with
-  // `?source=decoder`, to `percentileFilterDecoder`. A page times one build,
-  // so that no other build's thread pool competes for the processor; see
-  // `run.js`.
+  // `dev/examples/rincon.png`, or on that encoded as a JPEG with
+  // `?format=jpeg`. At each radius in `?radii=`, it warms up once, then
+  // times `?runs=` runs. Each run filters the image as a page would, putting
+  // the rows it yields into an output canvas. `?source=` picks the input:
+  //
+  // - `imagedata`: the whole image, read from a canvas with `getImageData`,
+  //   given to the default export.
+  // - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`.
+  // - `webgl`: the bitmap given to `percentileFilterWebGl`.
+  // - `blob`: the encoded file given to `percentileFilterCanvas`, which
+  //   decodes it too.
+  // - `decoder`: the file given to `percentileFilterDecoder`.
+  //
+  // A page times one build, so that no other build's thread pool competes
+  // for the processor; see `run.js`.
   try {
     const params = new URLSearchParams(location.search);
     const radii = params.get('radii').split(',').map(Number);
@@ -39,21 +41,29 @@
     const input = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     input.drawImage(bitmap, 0, 0);
     const output = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-    // Draws what `percentileFilter` gives for `image` into the output.
+    // Puts what `percentileFilter` gives for `image` into the output: the
+    // rows it yields, or what it resolves to, from a baseline checkout from
+    // before it yielded rows.
     const draw = (percentileFilter, image) => {
       if (!percentileFilter) throw new Error(`${source} is unavailable in this browser`);
       return async (radius) => {
-        const result = await percentileFilter(image, radius);
-        output.drawImage(result, 0, 0);
-        result.close();
+        const result = percentileFilter(typeof image === 'function' ? image() : image, radius);
+        if (Symbol.asyncIterator in result) {
+          let y = 0;
+          for await (const rows of result) {
+            output.putImageData(rows, 0, y);
+            y += rows.height;
+          }
+        } else {
+          const whole = await result;
+          if (whole instanceof ImageData) output.putImageData(whole, 0, 0);
+          else output.drawImage(whole, 0, 0), whole.close();
+        }
       };
     };
     const filter = {
       // Through the default export, which a baseline checkout has too.
-      imagedata: () => async (radius) => {
-        const result = await filters.default(input.getImageData(0, 0, width, height), radius);
-        output.putImageData(result, 0, 0);
-      },
+      imagedata: () => draw(filters.default, () => input.getImageData(0, 0, width, height)),
       bitmap: () => draw(filters.percentileFilterCanvas, bitmap),
       webgl: () => draw(filters.percentileFilterWebGl, bitmap),
       blob: () => draw(filters.percentileFilterCanvas, blob),

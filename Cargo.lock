@@ -939,7 +939,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-rayon",
- "web-sys",
  "wide",
 ]
 

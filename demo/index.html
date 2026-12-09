@@ -144,9 +144,9 @@
     <a href="https://github.com/RReverser/wasm-bindgen-rayon">${navigator.hardwareConcurrency} threads</a>,
     ${relaxedSimd ? 'relaxed ' : ''}<a href="https://v8.dev/features/simd">SIMD</a>`;
 
-  // Filters the image with the current settings. A run can't be stopped,
-  // so changes made during one only start another once it's done, with
-  // the latest settings.
+  // Filters the image with the current settings, and shows its rows as
+  // they're filtered, top to bottom. A change made during a run, to the
+  // settings or the image, stops it, and starts another once it has.
   let running = false;
   let again = false;
   const run = async () => {
@@ -157,16 +157,17 @@
     running = true;
     do {
       again = false;
-      const source = image;
+      const context = output.getContext('2d');
       try {
         const start = performance.now();
-        const result = await percentileFilter(source, radius.valueAsNumber, percentile.valueAsNumber / 100);
-        const ms = performance.now() - start;
-        // A result for an image since replaced is dropped.
-        if (source === image) {
-          output.getContext('2d').putImageData(result, 0, 0);
-          caption.textContent = `Filtered in ${ms.toFixed(0)} ms`;
+        let y = 0;
+        for await (const rows of percentileFilter(image, radius.valueAsNumber, percentile.valueAsNumber / 100)) {
+          if (again) break;
+          context.putImageData(rows, 0, y);
+          y += rows.height;
         }
+        const ms = performance.now() - start;
+        if (!again) caption.textContent = `Filtered in ${ms.toFixed(0)} ms`;
       } catch (error) {
         caption.textContent = `Failed: ${error}`;
       }
@@ -190,22 +191,24 @@
     later();
   };
 
-  // The original shown: its address and description, and its pixels.
+  // The original shown: its address and description, and its file.
   let shown = { src: input.src, alt: input.alt };
   let image;
-  // Reads the pixels of each original that loads, the first one included,
-  // into an empty output of its size, and filters them.
-  input.onload = () => {
+  // Filters the file of each original that loads, the first one included,
+  // into an empty output of its size: as a file, the filter can decode it
+  // itself, which is the fastest way.
+  input.onload = async () => {
     // The last original, put back after one that failed to load.
     if (image && input.src === shown.src) return;
     if (shown.src.startsWith('blob:') && shown.src !== input.src) URL.revokeObjectURL(shown.src);
     shown = { src: input.src, alt: input.alt };
-    const canvas = new OffscreenCanvas(input.naturalWidth, input.naturalHeight);
-    const context = canvas.getContext('2d');
-    context.drawImage(input, 0, 0);
-    image = context.getImageData(0, 0, canvas.width, canvas.height);
-    output.width = image.width;
-    output.height = image.height;
+    const { src, naturalWidth, naturalHeight } = input;
+    const file = await (await fetch(src)).blob();
+    // Unless another original has loaded meanwhile.
+    if (src !== shown.src) return;
+    image = file;
+    output.width = naturalWidth;
+    output.height = naturalHeight;
     controls.disabled = false;
     caption.textContent = 'Filtering…';
     run();
