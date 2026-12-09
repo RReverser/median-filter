@@ -17,8 +17,10 @@ env:
 
 jobs:
   changes:
-    # Whether anything changed besides Markdown and the demo's own files,
-    # which no test reads. If not, the demo is only built and deployed.
+    # Whether anything changed besides Markdown, the demo's own files and
+    # the other workflows, which no test reads. If not, the demo is only
+    # built and deployed. This workflow's own changes are tested, because
+    # they change the jobs that test.
     name: Changes
     runs-on: ubuntu-latest
     outputs:
@@ -31,7 +33,7 @@ jobs:
       # everything is tested.
       - id: diff
         run: |
-          if ! files=$(git diff --name-only "$BASE" HEAD) || grep -qvE '^demo/|\.md$' <<< "$files"; then
+          if ! files=$(git diff --name-only "$BASE" HEAD) || grep -qvE '^demo/|\.md$|^\.github/workflows/' <<< "$files" || grep -qx '\.github/workflows/ci\.yml' <<< "$files"; then
             echo code=true >> "$GITHUB_OUTPUT"
           fi
         env:
