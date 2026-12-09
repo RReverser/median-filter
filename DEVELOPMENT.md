@@ -23,9 +23,11 @@ laid out:
   about 8·r^(2/3). That's the optimum of a count of the work involved
   (pixels sorted, tiles, blocks searched), not of timings on one machine.
   With 16-bit ordinals, the side is rounded to a whole number of the
-  32-column vectors that count updates use, so no columns are padded. The
-  reference looks the side up in a table tuned by radius, pixel type and
-  architecture (`GetTargetOutputTileSize`).
+  32-column vectors that count updates use, so no columns are padded. Only
+  columns of tiles run in parallel, so where an image has fewer columns than
+  the thread pool has threads, the side is the one of least work over the
+  columns that run at once. The reference looks the side up in a table
+  tuned by radius, pixel type and architecture (`GetTargetOutputTileSize`).
 - **16-bit tiles sorted over their own values.** A tile's pixels are counted
   in a table indexed by value, limited to the range of values the tile
   actually has. That range is found in a separate pass, and only it is
