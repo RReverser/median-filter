@@ -124,13 +124,48 @@ impl MedianFilter {
         })
     }
 
-    /// Selects the output tiles' side for ordinal type `O` and pixel type `C`.
+    /// Selects the output tiles' side for ordinal type `O` and pixel type
+    /// `C`, for an image `width` pixels wide filtered on `threads` threads.
+    //
+    // Only columns of tiles run in parallel: each tile in a column waits for
+    // the one above, which forwards it a row, and a tile's channels share one
+    // thread. With fewer columns than threads, narrower tiles can finish
+    // sooner for all their extra work, so the side is the one of least work
+    // per pixel over the columns that run at once. Where there are columns
+    // enough, that's the balanced side.
+    fn tile_side<O: Ordinal, C: OrdinalType, A: Arch>(
+        &self,
+        width: usize,
+        threads: usize,
+    ) -> usize {
+        let balanced = self.balanced_side::<O, C, A>();
+        if width.div_ceil(balanced.max(1)) >= threads {
+            return balanced;
+        }
+        // Narrower sides to choose from instead: whole vectors of counts for
+        // 16-bit ordinals, as for the balanced side.
+        let step = if O::BYTES {
+            Self::TILE_SIDE_ALIGNMENT
+        } else {
+            COUNT_LANES
+        };
+        let narrower = (C::MIN_TILE_SIDE.next_multiple_of(step)..balanced).step_by(step);
+        let time = |side| self.modeled_time::<O>(side, width, threads);
+        narrower.fold(
+            balanced,
+            |best, side| if time(side) < time(best) { side } else { best },
+        )
+    }
+
+    /// The side that balances sorting and searching for ordinal type `O`
+    /// and pixel type `C`, as `TILE_SIDE_SCALE` describes, within what the
+    /// input tile's ordinals and coordinates can number.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn tile_side<O: Ordinal, C: OrdinalType, A: Arch>(&self) -> usize {
+    fn balanced_side<O: Ordinal, C: OrdinalType, A: Arch>(&self) -> usize {
         debug_assert!(self.kernel.radius <= MAX_RADIUS as usize);
 
         // Output tiles are squares: everything that depends on their shape
@@ -161,25 +196,43 @@ impl MedianFilter {
     }
 
     /// Whether tiles of pixels `C` on `A` take block ordinals and 16-bit
-    /// coordinates: whether that does less work, as the tile side's model
-    /// counts it (see `TILE_SIDE_SCALE`).
+    /// coordinates, for an image `width` pixels wide on `threads` threads:
+    /// whether that takes less time, as the tile side's model counts the
+    /// work (see `TILE_SIDE_SCALE`).
     //
     // Byte coordinates limit an input tile to 256 pixels a side, so at large
     // radii they leave output tiles too small, sorting each input tile for
     // few output pixels. Wide tiles take whatever side the radius wants, but
     // their searches scan twice the bytes per block.
-    fn wide_tiles<C: OrdinalType, A: Arch>(&self) -> bool {
-        self.modeled_work::<Blocks, C, A>() < self.modeled_work::<u16, C, A>()
+    fn wide_tiles<C: OrdinalType, A: Arch>(&self, width: usize, threads: usize) -> bool {
+        let time =
+            |side, time: fn(&Self, usize, usize, usize) -> f64| time(self, side, width, threads);
+        time(
+            self.tile_side::<Blocks, C, A>(width, threads),
+            Self::modeled_time::<Blocks>,
+        ) < time(
+            self.tile_side::<u16, C, A>(width, threads),
+            Self::modeled_time::<u16>,
+        )
     }
 
-    /// The work per output pixel of tiles of `O`, in the units of searching
+    /// The time per output pixel of tiles of `O` and `side`, in the units of
+    /// `modeled_work`, for an image `width` pixels wide on `threads`
+    /// threads: their work over the columns of tiles that run at once.
+    #[expect(clippy::cast_precision_loss, reason = "small integers")]
+    fn modeled_time<O: Ordinal>(&self, side: usize, width: usize, threads: usize) -> f64 {
+        let parallel = min(threads, width.div_ceil(side.max(1))).max(1);
+        self.modeled_work::<O>(side) / parallel as f64
+    }
+
+    /// The work per output pixel of tiles of `O` and `side`, in the units of searching
     /// a block of byte coordinates: as `TILE_SIDE_SCALE` describes, the sort
     /// costs in proportion to `(x + d)² / x²`, and searches to
     /// `(x + d)² / r`, for an output tile of side `x` and a window of
     /// diameter `d`.
     #[expect(clippy::cast_precision_loss, reason = "small integers")]
-    fn modeled_work<O: Ordinal, C: OrdinalType, A: Arch>(&self) -> f64 {
-        let side = self.tile_side::<O, C, A>() as f64;
+    fn modeled_work<O: Ordinal>(&self, side: usize) -> f64 {
+        let side = side as f64;
         let input = (side + self.kernel.diameter() as f64).powi(2);
         // The side `TILE_SIDE_SCALE·r^(2/3)` is where the sum is smallest,
         // `x³ = 2·(a/c)·r²`, for the sort's cost `a` per unit and the
@@ -256,7 +309,7 @@ impl MedianFilter {
             channels: usize::from(P::CHANNEL_COUNT),
             filtered: usize::from(P::CHANNEL_COUNT) - usize::from(P::HAS_ALPHA),
             radius: self.kernel.radius,
-            tile_side: self.tile_side::<O, P::Subpixel, A>(),
+            tile_side: self.tile_side::<O, P::Subpixel, A>(width, rayon::current_num_threads()),
             image_rows: height,
         }
     }
@@ -283,7 +336,7 @@ impl MedianFilter {
     ) -> Box<dyn StripDriver<P::Subpixel>> {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             Box::new(Streaming::<P, u8, A>::new(self, arch, width, height))
-        } else if !self.wide_tiles::<P::Subpixel, A>() {
+        } else if !self.wide_tiles::<P::Subpixel, A>(width, rayon::current_num_threads()) {
             Box::new(Streaming::<P, u16, A>::new(self, arch, width, height))
         } else {
             Box::new(Streaming::<P, Blocks, A>::new(self, arch, width, height))
@@ -484,7 +537,7 @@ impl MedianFilter {
     ) {
         if P::Subpixel::MAXIMUM_QUANTIZED_RADIUS.is_some_and(|max| self.kernel.radius <= max) {
             self.apply_impl::<P, u8, _>(arch, image, size);
-        } else if !self.wide_tiles::<P::Subpixel, A>() {
+        } else if !self.wide_tiles::<P::Subpixel, A>(size.0, rayon::current_num_threads()) {
             self.apply_impl::<P, u16, _>(arch, image, size);
         } else {
             self.apply_impl::<P, Blocks, _>(arch, image, size);
