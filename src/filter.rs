@@ -1130,7 +1130,9 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             .iter()
             .take_while(|unwritten| unwritten.load(Ordering::Acquire) == 0)
             .count();
-        let final_rows = min(self.finished_bands * layout.band_height(), layout.height);
+        // Bands of an image without columns have nothing to write back, but
+        // their rows aren't final before they arrive either.
+        let final_rows = min(self.finished_bands * layout.band_height(), self.arrived);
         if final_rows >= finished {
             Poll::Ready(final_rows)
         } else {
