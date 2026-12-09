@@ -195,10 +195,15 @@ fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 
             }
             // `firstTrailingBit(pending)`, which Chrome's compiler builds
             // from shifts and selects rather than a single instruction;
-            // `WORD_BITS` for none left.
-            let first = countOneBits(~pending & (pending - 1u));
+            // `WORD_BITS` for none left. The trailing zeros' mask is
+            // `(pending & (0u - pending)) - 1u`, not the equal
+            // `~pending & (pending - 1u)`, which Intel's driver 32.0.101.8804
+            // compiles wrong through both Vulkan and D3D12 (32.0.101.9175
+            // gets it right), so that few threads ever get their blocks
+            // tested and their searches run off the omnigram.
+            let first = countOneBits((pending & (0u - pending)) - 1u);
             pending &= pending - 1u;
-            let second = countOneBits(~pending & (pending - 1u));
+            let second = countOneBits((pending & (0u - pending)) - 1u);
             pending &= pending - 1u;
             let first_coord = omnigram[tile.first_block + subgroupShuffle(wanted, first)][lane_order];
             let second_coord = omnigram[tile.first_block + subgroupShuffle(wanted, min(second, WORD_BITS - 1u))][lane_order];
