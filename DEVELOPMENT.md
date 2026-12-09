@@ -269,11 +269,14 @@ pnpm bench --baseline ../median-filter-main
 
 `--sources` instead times this build given the image each way it lists,
 against the first: `imagedata`; `bitmap`, an `ImageBitmap`, which the
-worker reads a strip at a time from a canvas; and `webgl`, read through
-WebGL, unless it draws in software, as in a machine without a GPU:
+worker reads a strip at a time from a canvas; `webgl`, read through WebGL,
+unless it draws in software, as in a machine without a GPU; `blob`, the
+encoded file, which takes decoding it as well; and `decoder`, the file
+decoded with `ImageDecoder`, also read a strip at a time. `--format jpeg`
+encodes the image as a JPEG first:
 
 ```bash
-pnpm bench --sources imagedata,bitmap
+pnpm bench --sources blob,decoder --format jpeg
 ```
 
 Each page times 5 runs at each radius after a warm-up, in one round of ABBA.

@@ -57,18 +57,26 @@ worker.onmessage = ({ data: { id, output, error } }) => {
  * @param {number} [percentile]
  * @returns {Promise<ImageData | ImageBitmap>}
  */
-export default async function percentileFilter(image, radius, percentile = 0.5, { webgl = false } = {}) {
+export default async function percentileFilter(
+  image,
+  radius,
+  percentile = 0.5,
+  { webgl = false, decoder = false } = {},
+) {
   // An `ImageData` is copied to the worker, and anything else copied to a
   // bitmap the worker takes, which leaves `image` to the caller. TEMPORARY:
-  // `webgl` has the worker read and write bitmaps through WebGL, to compare.
+  // `webgl` has the worker read and write bitmaps through WebGL, and
+  // `decoder` decode a `Blob` with `ImageDecoder`, to compare.
   const [message, transfer] =
     image instanceof ImageData
       ? [{ imageData: image }, []]
-      : // Not premultiplied, as WebGL takes its colours as they are.
-        await createImageBitmap(image, { premultiplyAlpha: 'none' }).then((bitmap) => [
-          { bitmap, webgl },
-          [bitmap],
-        ]);
+      : decoder && image instanceof Blob
+        ? [{ blob: image }, []]
+        : // Not premultiplied, as WebGL takes its colours as they are.
+          await createImageBitmap(image, { premultiplyAlpha: 'none' }).then((bitmap) => [
+            { bitmap, webgl },
+            [bitmap],
+          ]);
   const id = nextId++;
   const result = Promise.withResolvers();
   pending.set(id, result);

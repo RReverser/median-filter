@@ -14,8 +14,13 @@ const filter = relaxed
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);
 
-self.onmessage = ({ data: { id, imageData, bitmap, webgl, radius, percentile } }) => {
+self.onmessage = async ({ data: { id, imageData, bitmap, webgl, blob, radius, percentile } }) => {
   try {
+    if (blob) {
+      const output = await filterBlob(blob, radius, percentile);
+      self.postMessage({ id, output }, [output]);
+      return;
+    }
     if (bitmap) {
       const output = filterBitmap(bitmap, webgl, radius, percentile);
       self.postMessage({ id, output }, [output]);
@@ -28,6 +33,22 @@ self.onmessage = ({ data: { id, imageData, bitmap, webgl, radius, percentile } }
   }
 };
 self.postMessage({ maxRadius: filter.maxRadius(), relaxed });
+
+// Decodes `blob`'s first image with `ImageDecoder`, without premultiplying
+// its colours, and filters it a strip at a time.
+async function filterBlob(blob, radius, percentile) {
+  const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
+  try {
+    const { image } = await decoder.decode();
+    try {
+      return await filter.percentileFilterFrame(image, radius, percentile);
+    } finally {
+      image.close();
+    }
+  } finally {
+    decoder.close();
+  }
+}
 
 // Filters `bitmap`, and closes it, through WebGL, unless it draws in
 // software, or else through a canvas.
