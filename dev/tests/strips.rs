@@ -2,7 +2,7 @@
 //! the whole image, with either edges.
 
 use image::{ImageBuffer, Luma, Pixel, Rgba};
-use median_filter::{Edges, MedianFilter};
+use median_filter::{Edges, MAX_RADIUS, MedianFilter};
 use proptest::prelude::*;
 use proptest::property_test;
 use rand::rngs::SmallRng;
@@ -169,7 +169,7 @@ fn size() -> impl Strategy<Value = (u32, u32, u64)> {
 #[property_test(config = ProptestConfig::with_cases(256))]
 fn luma8(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
-    #[strategy = 0u32..=124] radius: u32,
+    #[strategy = 0u32..=MAX_RADIUS] radius: u32,
 ) {
     check!(Luma<u8>, u8, (width, height, seed), radius);
 }
@@ -177,7 +177,7 @@ fn luma8(
 #[property_test(config = ProptestConfig::with_cases(256))]
 fn luma16(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
-    #[strategy = 0u32..=124] radius: u32,
+    #[strategy = 0u32..=MAX_RADIUS] radius: u32,
 ) {
     check!(Luma<u16>, u16, (width, height, seed), radius);
 }
@@ -185,7 +185,7 @@ fn luma16(
 #[property_test(config = ProptestConfig::with_cases(256))]
 fn rgba8(
     #[strategy = size()] (width, height, seed): (u32, u32, u64),
-    #[strategy = 0u32..=124] radius: u32,
+    #[strategy = 0u32..=MAX_RADIUS] radius: u32,
 ) {
     check!(Rgba<u8>, u8, (width, height, seed), radius);
 }

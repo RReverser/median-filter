@@ -113,7 +113,7 @@ use std::task::{Context, Poll, Waker, ready};
 
 pub use filter::MedianFilter;
 use ordinal::OrdinalType;
-use tile::MAX_TILE_SIDE;
+use tile::MAX_WIDE_TILE_SIDE;
 
 mod arch;
 mod bits;
@@ -130,15 +130,32 @@ mod view;
 
 /// Largest radius [`median_filter`] and [`MedianFilter`] accept.
 //
-// An input tile must still fit, beside the window's diameter, the narrowest
-// output tile, and windows this large always use 16-bit ordinals. The window
-// test also clamps each coordinate difference to `i8::MAX`, which keeps the
-// result only while a clamped difference lands outside every window: the
-// squared-distance threshold, `(r + 0.5)²` rounded down, must stay below
-// `i8::MAX²`, which holds up to `r = i8::MAX - 1`.
+// A wide input tile must still fit, beside the window's diameter, the
+// narrowest output tile, and windows this large always use wide tiles. The
+// window tests also clamp each coordinate difference to `i8::MAX`, which
+// keeps the result only while a clamped difference lands outside every
+// window: the squared-distance threshold, `(r + 0.5)²` rounded down, must
+// stay below `i8::MAX²`, which holds up to `r = i8::MAX - 1`. The clamp is
+// also what the byte coordinates' test needs for its squares: `pmaddubsw`,
+// and relaxed SIMD's dot product of signed by 7-bit bytes, take differences
+// up to 127, and two squares of those add up within 15 bits.
+//
+// Wide tiles alone would allow radii up to 252. Going past 126 would
+// take, for wide tiles only, as narrow ones leave no output tile from 125:
+//
+// - A window test that clamps differences to `u8::MAX` and adds squares
+//   saturating, compared unsigned, which holds up to radius 254.
+// - `PixelOffset`s of 16 bits, as offsets within a window reach its
+//   diameter.
+// - Larger tiles, or large radii are slow again: 512 pixels a side leave
+//   output tiles narrower than the cost model wants from radius 150 or so,
+//   and only 8 pixels a side at 252, as byte coordinates left 124. Tiles of
+//   1024 pixels a side would take four times the scratch memory per worker,
+//   where 512 already took Chrome's renderer from 294 to 420 MiB on four
+//   threads.
 #[expect(clippy::cast_possible_truncation)]
 pub const MAX_RADIUS: u32 = {
-    let tiles = (MAX_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
+    let tiles = (MAX_WIDE_TILE_SIDE - MedianFilter::TILE_SIDE_ALIGNMENT) as u32 / 2;
     let window_test = i8::MAX as u32 - 1;
     if tiles < window_test {
         tiles
