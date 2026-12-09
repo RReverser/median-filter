@@ -254,9 +254,10 @@ cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --b
 `pnpm bench` times the JavaScript bindings in Chromium after `pnpm build`:
 `percentileFilter` from `js/index.js` on the same image as RGBA `ImageData`,
 through its worker, as a page calls it. It prints the median time at each
-radius and the memory the filter's workers held. Give it another checkout,
-after its own `pnpm build`, to time against in ABBA order, each build in a
-page of its own; it also checks that both give the same output:
+radius and the peak memory of the page's renderer process, from a memory
+dump of Chrome's. Give it another checkout, after its own `pnpm build`, to
+time against in ABBA order, each build in a browser of its own; it also
+checks that both give the same output:
 
 ```bash
 git worktree add ../median-filter-main main
