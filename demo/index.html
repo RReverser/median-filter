@@ -146,33 +146,26 @@
 
   // Filters the image with the current settings, and shows its rows as
   // they're filtered, top to bottom. A change made during a run, to the
-  // settings or the image, stops it, and starts another once it has.
-  let running = false;
-  let again = false;
+  // settings or the image, aborts it and starts another at once.
+  let controller;
   const run = async () => {
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
-    do {
-      again = false;
-      const context = output.getContext('2d');
-      try {
-        const start = performance.now();
-        let y = 0;
-        for await (const rows of percentileFilter(image, radius.valueAsNumber, percentile.valueAsNumber / 100)) {
-          if (again) break;
-          context.putImageData(rows, 0, y);
-          y += rows.height;
-        }
-        const ms = performance.now() - start;
-        if (!again) caption.textContent = `Filtered in ${ms.toFixed(0)} ms`;
-      } catch (error) {
-        caption.textContent = `Failed: ${error}`;
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    const context = output.getContext('2d');
+    try {
+      const start = performance.now();
+      let y = 0;
+      for await (const rows of percentileFilter(image, radius.valueAsNumber, percentile.valueAsNumber / 100, {
+        signal,
+      })) {
+        context.putImageData(rows, 0, y);
+        y += rows.height;
       }
-    } while (again);
-    running = false;
+      caption.textContent = `Filtered in ${(performance.now() - start).toFixed(0)} ms`;
+    } catch (error) {
+      if (!signal.aborted) caption.textContent = `Failed: ${error}`;
+    }
   };
   // Waits for a pause in a slider's changes.
   let timer;
