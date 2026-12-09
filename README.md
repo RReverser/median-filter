@@ -104,11 +104,15 @@ keeps 16-bit histograms in a map. On the same machine, it takes:
 
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
-`js/index.js` exports `percentileFilter(imageData, radius, percentile = 0.5)`
-as its default. It filters the red, green and blue of an `ImageData` on a Web
-Worker with a thread pool, and keeps alpha. The threads share memory, so the
-page has to be [cross-origin isolated](https://web.dev/articles/coop-coep),
-meaning served with
+`js/index.js` exports `percentileFilter(image, radius, percentile = 0.5)` as
+its default. It filters the red, green and blue of an image on a Web Worker
+with a thread pool, and keeps alpha. Give it an `ImageData` for an
+`ImageData` back, or an `ImageBitmap`, canvas, `<img>` or anything else
+`createImageBitmap` takes for an `ImageBitmap` back, which is faster and needs
+about half the memory: the worker then reads the image a strip of rows at a
+time. The threads share memory, so the page has to be
+[cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
+with
 
 ```http
 Cross-Origin-Opener-Policy: same-origin

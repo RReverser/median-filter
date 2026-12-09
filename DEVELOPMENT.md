@@ -253,11 +253,11 @@ cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --b
 
 `pnpm bench` times the JavaScript bindings in Chromium after `pnpm build`:
 `percentileFilter` from `js/index.js` on the same image as RGBA `ImageData`,
-through its worker, as a page calls it. It prints the median time at each
-radius and the peak memory of the page's renderer process, from a memory
-dump of Chrome's. Give it another checkout, after its own `pnpm build`, to
-time against in ABBA order, each build in a browser of its own; it also
-checks that both give the same output:
+through its worker, as a page calls it, from a canvas to a canvas. It prints
+the median time at each radius and the peak memory of the page's renderer
+process, from a memory dump of Chrome's. Give it another checkout, after its
+own `pnpm build`, to time against in ABBA order, each build in a browser of
+its own; it also checks that both give the same output:
 
 ```bash
 git worktree add ../median-filter-main main
@@ -265,6 +265,14 @@ git worktree add ../median-filter-main main
 
 ```bash
 pnpm bench --baseline ../median-filter-main
+```
+
+`--sources` instead times this build given the image each way it lists,
+against the first: `imagedata`; and `bitmap`, an `ImageBitmap`, which the
+worker reads a strip at a time from a canvas:
+
+```bash
+pnpm bench --sources imagedata,bitmap
 ```
 
 Each page times 5 runs at each radius after a warm-up, in one round of ABBA.
