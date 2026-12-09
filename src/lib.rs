@@ -402,6 +402,18 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
 }
 
 impl<P: Pixel> StripFilter<P> {
+    /// The most rows a strip, or a run of finished rows, can have: as many as
+    /// the filter's buffer holds, which every one of them lies within. Known
+    /// before the first strip, to make room for them up front.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "at most the image's height, a `u32`"
+    )]
+    pub fn max_rows(&self) -> u32 {
+        self.driver.buffer_rows() as u32
+    }
+
     /// Rows from the top of the image that rows of the image up to `end`
     /// overwrite in the buffer.
     fn overwritten(&self, end: usize) -> usize {
