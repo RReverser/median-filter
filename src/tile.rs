@@ -7,15 +7,12 @@ use crate::omnigram::OmnigramItem;
 use crate::ordinal::{Ordinal, OrdinalType};
 use crate::pivot::{FilterScratch, MAX_COLUMN_PADDING};
 
-/// Most rows or columns an input tile with byte coordinates can have.
-pub const MAX_TILE_SIDE: usize = 1 << u8::BITS;
-
 /// Most rows or columns any input tile can have: one with 16-bit
 /// coordinates, which tiles at the largest radii take.
 //
 // Room for the output tile the cost model asks for at the largest radius,
 // `8·r^(2/3)` (see `MedianFilter::TILE_SIDE_SCALE`), about 200 there, with
-// the diameter's 249 more.
+// the diameter's 253 more.
 pub const MAX_WIDE_TILE_SIDE: usize = 512;
 
 /// Length of a buffer with an entry per pixel of an input tile of up to

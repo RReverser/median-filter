@@ -36,7 +36,7 @@ image.save("filtered.png")?;
 
 `median_filter` works on any [`image`](https://crates.io/crates/image)
 `ImageBuffer` with 8- or 16-bit channels, such as `Luma<u8>` or `Rgba<u16>`,
-with a radius of up to `MAX_RADIUS` (124). It overwrites the image, but every
+with a radius of up to `MAX_RADIUS` (126). It overwrites the image, but every
 window still sees the original pixels, so clone the image first if you need
 it. Each channel is filtered separately, alpha is left alone, and pixels
 beyond the edges count as zero. It runs on Rayon's thread pool.
