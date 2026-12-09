@@ -2,7 +2,7 @@
 //
 // Usage, from the repository root, after `pnpm build`:
 //
-//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--format png|jpeg] [--context 2d] [--rounds <n>] [--runs <n>] [--radii <r,...>]
+//   node dev/benches/wasm/run.js [--baseline <dir>] [--sources <source,...>] [--format png|jpeg] [--context 2d] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
 // as RGBA `ImageData` read from a canvas, drawn into another, and prints the
@@ -15,9 +15,9 @@
 // alone, and times `--runs` runs at each radius, after one to warm up. With
 // `--baseline`, a checkout of another revision, after its own `pnpm build`,
 // is timed the same way in ABBA order, `--rounds` times, and the ratio of the
-// two printed, with whether their outputs match. With `--sources`, the same
-// build is timed giving `percentileFilter` each of the sources `index.html`
-// lists in turn, the same way, and each compared with the first. With
+// two printed, with whether their outputs match. With `--sources`, each build
+// is timed giving `percentileFilter` each of the sources `index.html` lists
+// in turn, the same way, and each compared with the first. With
 // `--format jpeg`, the image is encoded as a JPEG first, and all of them
 // given that. With `--context 2d`, a filter that draws into a canvas is given
 // one with a 2D context, rather than the context it would pick.
@@ -45,15 +45,21 @@ const { values: options } = parseArgs({
 });
 const rounds = Number(options.rounds);
 
-if (options.baseline && options.sources) throw new Error('--baseline and --sources compare different things');
-const builds = options.sources
-  ? options.sources.split(',').map((source) => ({ name: source, root: '/', source }))
-  : [{ name: 'current', root: '/', source: 'imagedata' }];
+// Each source in each build, the baseline's first.
+const sources = (options.sources ?? 'imagedata').split(',');
+const checkouts = [
+  ...(options.baseline ? [{ name: 'baseline', root: '/baseline/' }] : []),
+  { name: 'current', root: '/' },
+];
+const builds = checkouts.flatMap((checkout) =>
+  sources.map((source) => ({
+    name: [checkouts.length > 1 && checkout.name, sources.length > 1 && source].filter(Boolean).join(' ') || 'current',
+    root: checkout.root,
+    source,
+  })),
+);
 const mounts = { '/': root };
-if (options.baseline) {
-  builds.unshift({ name: 'baseline', root: '/baseline/', source: 'imagedata' });
-  mounts['/baseline/'] = path.resolve(options.baseline);
-}
+if (options.baseline) mounts['/baseline/'] = path.resolve(options.baseline);
 const server = await serve(mounts);
 
 // The largest peak resident set, in bytes, of `browser`'s renderer
