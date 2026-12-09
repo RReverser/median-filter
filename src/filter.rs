@@ -5,7 +5,7 @@ use std::iter::zip;
 use std::ops::{DerefMut, Range};
 use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{self, AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::{array, mem};
 
@@ -615,6 +615,10 @@ trait Spawn<'s>: Sync {
     fn spawn(&self, task: impl FnOnce(&Self) + Send + 's);
     /// Marks a column of `band` written back.
     fn written(&self, _band: usize) {}
+    /// Whether the filter was dropped, so that its tasks should stop.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl<'s> Spawn<'s> for rayon::Scope<'s> {
@@ -633,6 +637,8 @@ struct Tasks {
     waker: AtomicWaker,
     /// How many tasks are running, plus one until the filter is dropped.
     users: AtomicUsize,
+    /// Set when the filter is dropped.
+    cancelled: AtomicBool,
     /// Frees the filter's memory, this included.
     free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -665,6 +671,10 @@ impl Spawn<'static> for &'static Tasks {
         if self.unwritten[band].fetch_sub(1, Ordering::AcqRel) == 1 {
             self.waker.wake();
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -765,7 +775,8 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
         let layout = &self.layout;
         let filtered = layout.filtered;
         let mut scratch = self.scratch(column);
-        loop {
+        // A dropped filter's tasks stop after their current tile.
+        while !spawner.cancelled() {
             let tile = Tile {
                 layout,
                 band,
@@ -814,6 +825,9 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
     /// Writes a tile's solutions back over its output pixels, and starts
     /// the tile that waited for its slot of the ring.
     fn write_back<'s, S: Spawn<'s>>(&'s self, spawner: &S, band: usize, column: usize) {
+        if spawner.cancelled() {
+            return;
+        }
         let layout = &self.layout;
         let channels = layout.channels;
         let cols = layout.column_cols(column);
@@ -957,6 +971,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
                 waker: AtomicWaker::new(),
                 // The filter itself.
                 users: AtomicUsize::new(1),
+                cancelled: AtomicBool::new(false),
                 free: Mutex::new(None),
             },
         }));
@@ -1008,8 +1023,9 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     for Streaming<P, O, A>
 {
     fn drop(&mut self) {
-        // Running tasks finish without waiting for the filter, and the last
-        // of them frees its memory.
+        // Running tasks stop after their current tile, and the last of them
+        // frees the filter's memory.
+        self.tasks.cancelled.store(true, Ordering::Relaxed);
         self.tasks.release();
     }
 }
