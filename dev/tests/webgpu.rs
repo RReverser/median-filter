@@ -26,8 +26,8 @@ static GPU: LazyLock<GpuFilter> =
 static WITHOUT_SUBGROUPS: LazyLock<GpuFilter> = LazyLock::new(|| {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
+        // `WGPU_ADAPTER_NAME`'s adapter, as `GpuFilter::new` takes.
+        let adapter = wgpu::util::initialize_adapter_from_env_or_default(&instance, None)
             .await
             .expect("a GPU adapter");
         let (device, queue) = adapter

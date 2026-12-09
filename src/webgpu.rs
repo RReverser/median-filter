@@ -587,16 +587,20 @@ impl GpuFilter {
     /// Returns [`GpuError::Adapter`] or [`GpuError::Device`] if there's no
     /// suitable GPU.
     pub async fn new() -> Result<Self, GpuError> {
-        // With wgpu's environment variables, such as `WGPU_BACKEND`, to pick a backend.
+        // With wgpu's environment variables, such as `WGPU_BACKEND`, to pick a
+        // backend, and `WGPU_ADAPTER_NAME`, an adapter.
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-            .map_err(GpuError::Adapter)?;
+        let adapter = match wgpu::util::initialize_adapter_from_env(&instance, None).await {
+            Ok(adapter) => adapter,
+            Err(_) => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                })
+                .await
+                .map_err(GpuError::Adapter)?,
+        };
         let supported = adapter.limits();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
