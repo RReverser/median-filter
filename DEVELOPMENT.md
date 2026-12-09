@@ -267,13 +267,21 @@ git worktree add ../median-filter-main main
 pnpm bench --baseline ../median-filter-main
 ```
 
-`--sources` instead times this build given the image each way it lists,
-against the first: `imagedata`; `bitmap`, an `ImageBitmap`, which the
-worker reads a strip at a time from a canvas; `webgl`, read through WebGL,
-unless it draws in software, as in a machine without a GPU; `blob`, the
-encoded file, which takes decoding it as well; and `decoder`, the file
-decoded with `ImageDecoder`, also read a strip at a time. `--format jpeg`
-encodes the image as a JPEG first:
+`--sources` instead times this build given the image in each way listed,
+against the first:
+
+- `imagedata`: the default export given `ImageData`.
+- `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`, which reads
+  it a strip at a time from a canvas.
+- `webgl`: the bitmap given to `percentileFilterWebGl`, which reads it
+  through WebGL. A browser that renders WebGL in software, as on a machine
+  without a GPU, doesn't have it.
+- `blob`: the encoded file given to `percentileFilterCanvas`, so the time
+  includes decoding it.
+- `decoder`: the file given to `percentileFilterDecoder`, which decodes it
+  with `ImageDecoder`.
+
+`--format jpeg` encodes the image as a JPEG first:
 
 ```bash
 pnpm bench --sources blob,decoder --format jpeg

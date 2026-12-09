@@ -14,13 +14,13 @@
   // Also filters the image as an `ImageBitmap`, which the worker reads a
   // strip at a time through a canvas, counts the samples where that differs
   // from the `ImageData` output, which should be none, and checks that the
-  // bitmap is left open.
+  // bitmap is left open. And filters the PNG file itself, as a `Blob`, which
+  // the worker decodes, with `ImageDecoder` where it can, and counts the same.
   try {
     const { default: percentileFilter } = await import('/js/index.js');
-    const bitmap = async (name) => {
-      const blob = await (await fetch(`/dev/examples/${name}`)).blob();
-      return createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-    };
+    const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
+    const bitmap = async (name) =>
+      createImageBitmap(await file(name), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const imageData = (bitmap) => {
       const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
       context.drawImage(bitmap, 0, 0);
@@ -34,12 +34,15 @@
     const strips = imageData(await percentileFilter(source, 50));
     const differingBitmap = strips.data.filter((value, i) => value !== output.data[i]).length;
     const bitmapOpen = source.width === input.width;
+    const decoded = imageData(await percentileFilter(await file('rincon.png'), 50));
+    const differingBlob = decoded.data.filter((value, i) => value !== output.data[i]).length;
     window.results = {
       isolated: crossOriginIsolated,
       threads: navigator.hardwareConcurrency,
       differing,
       differingBitmap,
       bitmapOpen,
+      differingBlob,
     };
   } catch (error) {
     window.results = { error: String(error?.stack ?? error) };
