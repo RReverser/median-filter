@@ -55,6 +55,23 @@ fn one_thread_pool() {
     pool.install(|| check!(Luma<u8>, u8, (200, 600, 1), 20));
 }
 
+/// A radius of zero, which leaves the image as it is, and empty images, which
+/// the random sizes rarely hit.
+#[test]
+fn edge_cases() {
+    for (width, height, radius) in [
+        (200, 300, 0),
+        (0, 300, 5),
+        (200, 0, 5),
+        (0, 0, 0),
+        (1, 1, 0),
+    ] {
+        check!(Luma<u8>, u8, (width, height, 1), radius);
+        check!(Luma<u16>, u16, (width, height, 1), radius);
+        check!(Rgba<u8>, u8, (width, height, 1), radius);
+    }
+}
+
 fn size() -> impl Strategy<Value = (u32, u32, u64)> {
     (0u32..=300, 0u32..=300, any::<u64>())
 }

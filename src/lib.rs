@@ -294,15 +294,8 @@ impl MedianFilter {
         height: u32,
     ) -> StripFilter<P> {
         let (width, height) = (width as usize, height as usize);
-        let row_len = width * usize::from(P::CHANNEL_COUNT);
-        let driver: Box<dyn filter::StripDriver<P::Subpixel>> =
-            if self.radius() == 0 || width == 0 || height == 0 {
-                Box::new(filter::Unfiltered::new(row_len, height))
-            } else {
-                self.strip_driver::<P>(width, height)
-            };
         StripFilter {
-            driver,
+            driver: self.strip_driver::<P>(width, height),
             height,
             given: 0,
             finished: 0,

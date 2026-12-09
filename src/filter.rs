@@ -1056,56 +1056,6 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     }
 }
 
-/// A `StripDriver` that leaves the image as it is, for a radius of zero or
-/// an empty image.
-pub struct Unfiltered<C> {
-    row_len: usize,
-    rows: usize,
-    buffer: Vec<C>,
-    arrived: usize,
-}
-
-impl<C: OrdinalType> Unfiltered<C> {
-    /// Rows of each strip.
-    const ROWS: usize = 16;
-
-    pub fn new(row_len: usize, height: usize) -> Self {
-        let rows = min(Self::ROWS, height);
-        Self {
-            row_len,
-            rows,
-            buffer: bytemuck::zeroed_vec(row_len * rows),
-            arrived: 0,
-        }
-    }
-}
-
-impl<C: OrdinalType> StripDriver<C> for Unfiltered<C> {
-    fn buffer_rows(&self) -> usize {
-        self.rows
-    }
-
-    fn strip_rows(&self) -> usize {
-        self.rows
-    }
-
-    fn rows(&self, first: usize, count: usize) -> &[C] {
-        &self.buffer[first * self.row_len..(first + count) * self.row_len]
-    }
-
-    fn rows_mut(&mut self, first: usize, count: usize) -> &mut [C] {
-        &mut self.buffer[first * self.row_len..(first + count) * self.row_len]
-    }
-
-    fn arrive(&mut self, rows: usize) {
-        self.arrived += rows;
-    }
-
-    fn poll_final(&mut self, _finished: usize, _waker: &Waker) -> Poll<usize> {
-        Poll::Ready(self.arrived)
-    }
-}
-
 /// A tile to solve, and where its solutions go.
 struct Tile<'a, C> {
     /// The image's row and column of its first output pixel.
