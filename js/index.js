@@ -1,63 +1,40 @@
-// A circular-window percentile filter, the median by default, for images,
-// run on a Web Worker. The page must be cross-origin isolated, as the
-// filter's threads share memory.
+// A circular-window percentile filter for images, the median by default.
+// It runs on a thread pool, which this module starts, and never blocks the
+// thread that calls it: it awaits the pool's work instead. The pool's
+// threads share memory, so the page must be cross-origin isolated.
+//
+// Not every engine has relaxed SIMD, and one that doesn't rejects a module
+// that uses it, so the filter is built both with and without it; see
+// `package.json`.
 import * as detect from 'wasm-feature-detect';
 
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-const started = Promise.withResolvers();
-worker.addEventListener('message', ({ data }) => started.resolve(data), { once: true });
-worker.addEventListener('error', started.reject, { once: true });
-// Detected here rather than in the worker, which can't use the page's import
-// map to find `wasm-feature-detect`.
-detect.relaxedSimd().then((relaxed) => worker.postMessage({ relaxed }), started.reject);
-const ready = await started.promise;
+const relaxed = await detect.relaxedSimd();
+const filter = relaxed
+  ? await import('../pkg-relaxed/median_filter.js')
+  : await import('../pkg/median_filter.js');
+await filter.default();
+await filter.initThreadPool(navigator.hardwareConcurrency);
 
 /** The largest radius `percentileFilter` accepts. */
-export const { maxRadius } = ready;
+export const maxRadius = filter.maxRadius();
 /** Whether the build in use has relaxed SIMD, which this engine supports. */
-export const { relaxed: relaxedSimd } = ready;
+export const relaxedSimd = relaxed;
 
-const pending = new Map();
-let nextId = 0;
-// The worker asks for a strip to `read`, gives back rows to `write`, or ends
-// a call with its output or error.
-worker.onmessage = ({ data: { id, read, write, output, error } }) => {
-  const call = pending.get(id);
-  if (read) {
-    call.read(...read);
-    worker.postMessage({ id, read: true });
-  } else if (write) {
-    call.write(...write);
-  } else {
-    pending.delete(id);
-    if (error === undefined) call.resolve(output);
-    else call.reject(error);
+// Filters a bitmap of `image` with `filterBitmap`, then closes it. Not
+// premultiplied, as WebGL takes its colours as they are.
+const withBitmap = (filterBitmap) => async (image, radius, percentile = 0.5) => {
+  const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
+  try {
+    return await filterBitmap(bitmap, radius, percentile);
+  } finally {
+    bitmap.close();
   }
 };
 
-// Has the worker filter `image` its `method`'s way, taking `transfer`, and
-// resolves to the output. `strips` handles the strips the worker asks for
-// and the rows it gives back, if it does.
-const call = (method, image, radius, percentile, transfer = [], strips = {}) => {
-  const id = nextId++;
-  const result = Promise.withResolvers();
-  pending.set(id, { ...result, ...strips });
-  worker.postMessage({ id, method, image, radius, percentile }, transfer);
-  return result.promise;
-};
-
-// Has the worker filter a bitmap of `image`, which it takes, leaving `image`
-// to the caller, its `method`'s way. Not premultiplied, as WebGL takes its
-// colours as they are.
-const callWithBitmap = async (method, image, radius, percentile) => {
-  const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
-  return call(method, bitmap, radius, percentile, [bitmap]);
-};
-
 /**
- * `percentileFilter` of an `ImageData`, a strip of rows at a time: the worker
- * asks for each strip, which is copied straight into its memory, and gives
- * back the rows each finishes, which are copied into the new `ImageData`.
+ * `percentileFilter` of an `ImageData`, a strip of rows at a time: each strip
+ * is copied straight into the filter's memory, and the rows it finishes
+ * straight out of it into the new `ImageData`.
  *
  * @param {ImageData} imageData
  * @param {number} radius
@@ -67,45 +44,84 @@ const callWithBitmap = async (method, image, radius, percentile) => {
 export const percentileFilterImageData = async ({ width, height, data, colorSpace }, radius, percentile = 0.5) => {
   const rowLen = width * 4;
   const output = new Uint8ClampedArray(data.length);
-  await call('imageData', { width, height }, radius, percentile, [], {
-    read: (y, rows, view) => view.set(data.subarray(y * rowLen, (y + rows) * rowLen)),
-    write: (y, rows) => output.set(rows, y * rowLen),
-  });
+  await filter.percentileFilterStrips(
+    width,
+    height,
+    radius,
+    percentile,
+    (y, rows, view) => view.set(data.subarray(y * rowLen, (y + rows) * rowLen)),
+    (y, rows, view) => output.set(view, y * rowLen),
+  );
   return new ImageData(output, width, height, { colorSpace });
 };
 
 /**
- * `percentileFilter` of anything `createImageBitmap` takes, which the worker
- * draws into a canvas and reads a strip of rows at a time.
+ * `percentileFilter` of anything `createImageBitmap` takes, drawn into a
+ * canvas that's read a strip of rows at a time.
  *
  * @param {ImageBitmapSource} image
  * @param {number} radius
  * @param {number} [percentile]
  * @returns {Promise<ImageBitmap>}
  */
-export const percentileFilterCanvas = (image, radius, percentile = 0.5) =>
-  callWithBitmap('canvas', image, radius, percentile);
+export const percentileFilterCanvas = withBitmap(async (bitmap, radius, percentile) => {
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+  canvas.getContext('2d', { willReadFrequently: true }).drawImage(bitmap, 0, 0);
+  await filter.percentileFilterCanvas(canvas, radius, percentile);
+  return canvas.transferToImageBitmap();
+});
+
+// A WebGL context that draws in hardware, if there is one, made once, and
+// the last call through it, which the next waits for, as they share its
+// state.
+let webGl = filter.WebGl.create();
+let webGlCall = Promise.resolve();
+const filterWebGl = withBitmap((bitmap, radius, percentile) => webGl.filter(bitmap, radius, percentile));
 
 /**
- * `percentileFilter` of anything `createImageBitmap` takes, which the worker
- * uploads to a WebGL texture and reads a strip of rows at a time, or
- * `undefined` if WebGL 2 is unavailable or draws in software.
+ * `percentileFilter` of anything `createImageBitmap` takes, uploaded to a
+ * WebGL texture that's read a strip of rows at a time, or `undefined` if
+ * WebGL 2 is unavailable or draws in software. Once the context is lost, it
+ * reads from a canvas, as `percentileFilterCanvas` does.
  *
  * @type {((image: ImageBitmapSource, radius: number, percentile?: number) => Promise<ImageBitmap>) | undefined}
  */
-export const percentileFilterWebGl = ready.webgl
-  ? (image, radius, percentile = 0.5) => callWithBitmap('webgl', image, radius, percentile)
+export const percentileFilterWebGl = webGl
+  ? (image, radius, percentile = 0.5) => {
+      const call = webGlCall.then(async () => {
+        const output = webGl && (await filterWebGl(image, radius, percentile));
+        if (output) return output;
+        webGl?.free();
+        webGl = undefined;
+        return percentileFilterCanvas(image, radius, percentile);
+      });
+      webGlCall = call.catch(() => {});
+      return call;
+    }
   : undefined;
 
 /**
- * `percentileFilter` of an encoded image, which the worker decodes with
- * `ImageDecoder` and reads a strip of rows at a time, or `undefined` if
- * `ImageDecoder` is unavailable. Rejects if it can't decode `blob`'s type.
+ * `percentileFilter` of an encoded image, decoded with `ImageDecoder` without
+ * premultiplying its colours, and read a strip of rows at a time, or
+ * `undefined` if `ImageDecoder` is unavailable. Rejects if it can't decode
+ * `blob`'s type.
  *
  * @type {((blob: Blob, radius: number, percentile?: number) => Promise<ImageBitmap>) | undefined}
  */
-export const percentileFilterDecoder = ready.decoder
-  ? (blob, radius, percentile = 0.5) => call('decoder', blob, radius, percentile)
+export const percentileFilterDecoder = globalThis.ImageDecoder
+  ? async (blob, radius, percentile = 0.5) => {
+      const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
+      try {
+        const { image } = await decoder.decode();
+        try {
+          return await filter.percentileFilterFrame(image, radius, percentile);
+        } finally {
+          image.close();
+        }
+      } finally {
+        decoder.close();
+      }
+    }
   : undefined;
 
 // The fastest ways this browser has to filter a bitmap and an encoded image,
@@ -131,11 +147,11 @@ const filterBlob = percentileFilterDecoder
  *
  * Resolves to a new `ImageData` for an `ImageData`, and to a new
  * `ImageBitmap` for anything else `createImageBitmap` takes, such as an
- * `ImageBitmap`, a canvas, an `<img>` or a `Blob`. Those are faster, and need
- * about half the memory: the worker reads them a strip of rows at a time,
- * and writes the rows it filters back, rather than copy the whole image in
- * and out. It reads them through WebGL where that draws in hardware, or else
- * from a canvas, and decodes a `Blob` with `ImageDecoder` where it can.
+ * `ImageBitmap`, a canvas, an `<img>` or a `Blob`. Either way, the filter
+ * reads the image a strip of rows at a time and writes back the rows it
+ * filters, rather than copy the whole image in and out. It reads a bitmap
+ * through WebGL where that draws in hardware, or else from a canvas, and
+ * decodes a `Blob` with `ImageDecoder` where it can.
  *
  * @overload
  * @param {ImageData} image

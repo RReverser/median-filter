@@ -85,7 +85,7 @@ const rendererPeak = async (browser) => {
 const visit = async (build) => {
   const browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
-  // An error the page can't catch, as in its worker, ends the visit, rather
+  // An error the page can't catch, as in the thread pool, ends the visit, rather
   // than leave it waiting.
   page.on('pageerror', (error) => {
     console.log('page error:', error.message);
