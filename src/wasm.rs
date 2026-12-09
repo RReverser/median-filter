@@ -89,20 +89,24 @@ pub async fn percentile_filter_strips(
         let mut strips = filter.strips::<Rgba<u8>>(width, height);
         // The next row to read.
         let mut given = 0;
-        while let Some(mut strip) = strips.next_strip() {
+        loop {
+            let strip = strips.next_strip();
+            if strip.is_empty() {
+                break;
+            }
             #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
             let rows = (strip.len() / row_len) as u32;
             let reading = read.call3(
                 &JsValue::UNDEFINED,
                 &given.into(),
                 &rows.into(),
-                &view(ptr::from_mut(&mut *strip)),
+                &view(ptr::from_mut(strip)),
             )?;
             if let Some(reading) = reading.dyn_ref::<js_sys::Promise>() {
                 wasm_bindgen_futures::JsFuture::from(reading.clone()).await?;
             }
             given += rows;
-            for run in strip.commit().await.runs() {
+            for run in strips.commit().await.runs() {
                 write.call1(&JsValue::UNDEFINED, &view(run))?;
             }
         }

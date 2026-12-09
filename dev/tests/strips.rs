@@ -24,22 +24,33 @@ macro_rules! check {
                 ImageBuffer::<P, _>::from_vec(width, height, pixels.clone()).unwrap();
             filter.apply(&mut expected);
 
-            let mut filter = filter.strips::<P>(width, height);
-            let mut given = 0;
-            let mut actual = Vec::with_capacity(len);
-            while let Some(mut strip) = filter.next_strip() {
-                let n = strip.len();
-                strip.copy_from_slice(&pixels[given..given + n]);
-                given += n;
-                for row in strip.commit().wait().rows() {
-                    assert_eq!(row.len(), row_len);
-                    actual.extend_from_slice(row);
+            // Each strip whole, or in every part the filter lends out before
+            // a commit.
+            for parts in [false, true] {
+                let mut filter = filter.strips::<P>(width, height);
+                let mut pixels = &pixels[..];
+                let mut actual = Vec::with_capacity(len);
+                loop {
+                    let mut strip = filter.next_strip();
+                    if strip.is_empty() {
+                        break;
+                    }
+                    while !strip.is_empty() {
+                        let (given, rest) = pixels.split_at(strip.len());
+                        strip.copy_from_slice(given);
+                        pixels = rest;
+                        strip = if parts { filter.next_strip() } else { &mut [] };
+                    }
+                    for row in filter.commit().wait().rows() {
+                        assert_eq!(row.len(), row_len);
+                        actual.extend_from_slice(row);
+                    }
                 }
+                assert!(
+                    actual == *expected.as_raw(),
+                    "{width}×{height}, r={radius}, {edges:?}, parts: {parts}"
+                );
             }
-            assert!(
-                actual == *expected.as_raw(),
-                "{width}×{height}, r={radius}, {edges:?}"
-            );
         }
     }};
 }
@@ -70,6 +81,40 @@ fn edge_cases() {
         check!(Luma<u16>, u16, (width, height, 1), radius);
         check!(Rgba<u8>, u8, (width, height, 1), radius);
     }
+}
+
+/// Commits dropped before they complete give up their rows, but the filter
+/// goes on: the last commit returns the image's last rows, as `apply` gives
+/// them.
+#[test]
+fn dropped_commits() {
+    let (width, height, radius) = (200, 600, 20);
+    let mut random = SmallRng::seed_from_u64(1);
+    let pixels = (0..width * height)
+        .map(|_| random.random::<u8>())
+        .collect::<Vec<_>>();
+    let filter = MedianFilter::new(radius).unwrap();
+    let mut expected = ImageBuffer::<Luma<u8>, _>::from_vec(width, height, pixels.clone()).unwrap();
+    filter.apply(&mut expected);
+
+    let mut filter = filter.strips::<Luma<u8>>(width, height);
+    let mut pixels = &pixels[..];
+    let mut last = Vec::new();
+    loop {
+        let strip = filter.next_strip();
+        if strip.is_empty() {
+            break;
+        }
+        let (given, rest) = pixels.split_at(strip.len());
+        strip.copy_from_slice(given);
+        pixels = rest;
+        let commit = filter.commit();
+        if pixels.is_empty() {
+            last = commit.wait().rows().flatten().copied().collect();
+        }
+    }
+    assert!(!last.is_empty());
+    assert!(last == expected.as_raw()[expected.len() - last.len()..]);
 }
 
 fn size() -> impl Strategy<Value = (u32, u32, u64)> {
