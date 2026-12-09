@@ -256,9 +256,11 @@ cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --b
 
 `pnpm bench` times the JavaScript bindings in Chromium, after `pnpm build`.
 It runs `percentileFilter` from `js/index.js` on the same image, read from
-one canvas as RGBA `ImageData` and put into another, as a page would. It
-prints the median time at each radius, and the peak memory of the page's
-renderer process from a memory dump of Chrome's.
+one canvas as RGBA `ImageData` and drawn into another, as a page would, and
+reads a pixel back after each run, so that drawing the browser defers is
+timed too. It prints the median time at each radius, and the peak memory of
+the page's renderer process from a memory dump of Chrome's, which leaves out
+what WebGL holds in the GPU process.
 
 To compare builds, give it another checkout, after its own `pnpm build`. The
 two are timed in ABBA order, each in a browser of its own, and it checks
