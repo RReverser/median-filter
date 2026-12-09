@@ -107,10 +107,11 @@ keeps 16-bit histograms in a map. On the same machine, it takes:
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
 `js/index.js` exports
-`percentileFilter(image, radius, percentile = 0.5, { signal } = {})` as its
-default. It filters the red, green and blue of an image on a thread
-pool, and keeps alpha. It never blocks the thread that calls it, so it can
-run on the page's main thread.
+`percentileFilter(image, canvas, radius, percentile = 0.5, { signal } = {})`
+as its default. It filters the red, green and blue of an image on a thread
+pool, keeps alpha, and draws the output into `canvas`, an `HTMLCanvasElement`
+or `OffscreenCanvas`, resized to the image. It never blocks the thread that
+calls it, so it can run on the page's main thread.
 
 `image` can be an `ImageData`, an `ImageBitmap`, a canvas, an `<img>`, a
 `Blob`, or anything else `createImageBitmap` takes. The filter reads it a
@@ -118,21 +119,27 @@ strip of rows at a time: it decodes a `Blob` with `ImageDecoder` where it
 can, reads other bitmaps through WebGL where that renders in hardware, and
 otherwise reads them from a canvas.
 
-It's an async generator of the output's rows, top to bottom. Each run of
-rows is yielded as an `ImageData` as soon as it's final:
+It draws each run of rows, top to bottom, as soon as it's final, so a canvas
+on the page shows the output as it's filtered, and resolves once all of it is
+drawn:
 
 ```js
-let y = 0;
-for await (const rows of percentileFilter(image, 25)) {
-  context.putImageData(rows, 0, y);
-  y += rows.height;
-}
+await percentileFilter(image, canvas, 25);
 ```
 
-Breaking out of the loop stops the filter. That can only happen when rows
-arrive, so to stop it at any time, such as when the settings change, pass an
-`AbortSignal`: the loop then throws its reason as soon as the filter has
-stopped.
+A canvas without a context yet is drawn into the way the filter reads
+bitmaps: through WebGL 2 where that renders in hardware, uploading the rows
+straight from the filter's memory, and otherwise through a 2D context, by
+putting them in as `ImageData`. A canvas that already has one of those
+contexts is drawn into through it, and one with any other context is
+rejected. A WebGL 2 context the canvas already has is used as it is, so it
+should keep its drawing buffer (`preserveDrawingBuffer: true`), or it may
+show only the last rows. A canvas already of the image's size keeps what it
+shows until the new rows are drawn over it.
+
+To stop the filter, such as when the settings change, pass an
+`AbortSignal`: the promise then rejects with its reason as soon as the
+filter has stopped.
 
 The threads share memory, so the page has to be
 [cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
