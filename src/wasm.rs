@@ -259,60 +259,107 @@ fn gl_int(value: u32) -> i32 {
     i32::try_from(value).expect("within WebGL's limits")
 }
 
-/// Filters `bitmap` as `percentileFilter` does an `ImageData`, through WebGL,
-/// and returns a new `ImageBitmap`.
-///
-/// Uploads `bitmap` to a texture, reads a strip of rows at a time from it
-/// with `readPixels` straight into the module's memory, and writes the rows
-/// each strip finishes with `texSubImage2D` straight from it into another
-/// texture, which it draws into a canvas at the end.
-///
-/// `bitmap`'s colours must not be premultiplied by alpha, as WebGL uploads
-/// an `ImageBitmap` as it is: make it with `premultiplyAlpha: 'none'`.
-///
-/// Returns `undefined`, for the caller to filter `bitmap` some other way,
-/// if WebGL 2 is unavailable or draws in software, which is slower than a
-/// canvas.
-///
-/// # Errors
-///
-/// Throws as `percentileFilter` does.
-#[wasm_bindgen(js_name = percentileFilterWebGl)]
-pub fn percentile_filter_webgl(
-    bitmap: &ImageBitmap,
-    radius: u32,
-    percentile: f32,
-) -> Result<Option<ImageBitmap>, JsValue> {
-    let filter = filter(radius, percentile)?;
-    let (width, height) = (bitmap.width(), bitmap.height());
-    let (w, h) = (gl_int(width), gl_int(height));
-    let canvas = OffscreenCanvas::new(width, height)?;
-    let options = js_sys::Object::new();
-    for (option, value) in [
-        // As blitting into a multisampled framebuffer can't flip the image.
-        ("antialias", false),
-        // As the filter's output isn't premultiplied.
-        ("premultipliedAlpha", false),
-        // Refuses software rendering, where the browser knows of it.
-        ("failIfMajorPerformanceCaveat", true),
-    ] {
-        js_sys::Reflect::set(&options, &option.into(), &value.into())?;
+/// A WebGL 2 context that draws in hardware, made once and kept to filter
+/// bitmaps through.
+#[wasm_bindgen]
+pub struct WebGl {
+    canvas: OffscreenCanvas,
+    gl: Gl,
+}
+
+#[wasm_bindgen]
+impl WebGl {
+    /// Makes a context, or returns `undefined` if WebGL 2 is unavailable or
+    /// draws in software, which is slower than a canvas.
+    ///
+    /// # Errors
+    ///
+    /// Throws if the canvas does.
+    pub fn create() -> Result<Option<Self>, JsValue> {
+        let canvas = OffscreenCanvas::new(1, 1)?;
+        let options = js_sys::Object::new();
+        for (option, value) in [
+            // As blitting into a multisampled framebuffer can't flip the image.
+            ("antialias", false),
+            // As the filter's output isn't premultiplied.
+            ("premultipliedAlpha", false),
+            // Refuses software rendering, where the browser knows of it.
+            ("failIfMajorPerformanceCaveat", true),
+        ] {
+            js_sys::Reflect::set(&options, &option.into(), &value.into())?;
+        }
+        let Some(gl) = canvas.get_context_with_context_options("webgl2", &options)? else {
+            return Ok(None);
+        };
+        let gl: Gl = gl.unchecked_into();
+        Ok((!is_software(&gl)).then_some(Self { canvas, gl }))
     }
-    let Some(gl) = canvas.get_context_with_context_options("webgl2", &options)? else {
-        return Ok(None);
-    };
-    let gl: Gl = gl.unchecked_into();
-    if is_software(&gl) {
-        return Ok(None);
+
+    /// Filters `bitmap` as `percentileFilter` does an `ImageData`, and returns
+    /// a new `ImageBitmap`, or `undefined` if the context has been lost, for
+    /// the caller to filter `bitmap` some other way, and stop using it.
+    ///
+    /// Uploads `bitmap` to a texture, reads a strip of rows at a time from it
+    /// with `readPixels` straight into the module's memory, and writes the
+    /// rows each strip finishes with `texSubImage2D` straight from it into
+    /// another texture, which it draws into the canvas at the end.
+    ///
+    /// `bitmap`'s colours must not be premultiplied by alpha, as WebGL
+    /// uploads an `ImageBitmap` as it is: make it with
+    /// `premultiplyAlpha: 'none'`.
+    ///
+    /// # Errors
+    ///
+    /// Throws as `percentileFilter` does.
+    pub fn filter(
+        &self,
+        bitmap: &ImageBitmap,
+        radius: u32,
+        percentile: f32,
+    ) -> Result<Option<ImageBitmap>, JsValue> {
+        if self.gl.is_context_lost() {
+            return Ok(None);
+        }
+        let filter = filter(radius, percentile)?;
+        let (width, height) = (bitmap.width(), bitmap.height());
+        self.canvas.set_width(width);
+        self.canvas.set_height(height);
+        let mut made = Made {
+            gl: &self.gl,
+            textures: Vec::new(),
+            framebuffers: Vec::new(),
+        };
+        filter_webgl(&filter, &mut made, bitmap, (width, height))?;
+        self.canvas.transfer_to_image_bitmap().map(Some)
     }
-    let no_texture = || JsError::new("WebGL could not make a texture");
-    let no_framebuffer = || JsError::new("WebGL could not make a framebuffer");
-    // A framebuffer of a new texture of the image's size.
-    let framebuffer = |target: u32| -> Result<_, JsValue> {
-        let texture = gl.create_texture().ok_or_else(no_texture)?;
+}
+
+/// The textures and framebuffers one filtering makes, deleted when it ends.
+struct Made<'a> {
+    gl: &'a Gl,
+    textures: Vec<web_sys::WebGlTexture>,
+    framebuffers: Vec<web_sys::WebGlFramebuffer>,
+}
+
+impl Made<'_> {
+    /// A framebuffer of a new texture of `w` by `h`, bound to `target`, with
+    /// the texture bound to `TEXTURE_2D`.
+    fn framebuffer(
+        &mut self,
+        target: u32,
+        (w, h): (i32, i32),
+    ) -> Result<web_sys::WebGlFramebuffer, JsValue> {
+        let gl = self.gl;
+        let texture = gl
+            .create_texture()
+            .ok_or_else(|| JsError::new("WebGL could not make a texture"))?;
+        self.textures.push(texture.clone());
         gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
         gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, w, h);
-        let framebuffer = gl.create_framebuffer().ok_or_else(no_framebuffer)?;
+        let framebuffer = gl
+            .create_framebuffer()
+            .ok_or_else(|| JsError::new("WebGL could not make a framebuffer"))?;
+        self.framebuffers.push(framebuffer.clone());
         gl.bind_framebuffer(target, Some(&framebuffer));
         gl.framebuffer_texture_2d(
             target,
@@ -322,10 +369,33 @@ pub fn percentile_filter_webgl(
             0,
         );
         Ok(framebuffer)
-    };
+    }
+}
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        for framebuffer in &self.framebuffers {
+            self.gl.delete_framebuffer(Some(framebuffer));
+        }
+        for texture in &self.textures {
+            self.gl.delete_texture(Some(texture));
+        }
+    }
+}
+
+/// Filters `bitmap` of `width` by `height` through `made`'s context, into
+/// its canvas.
+fn filter_webgl(
+    filter: &MedianFilter,
+    made: &mut Made<'_>,
+    bitmap: &ImageBitmap,
+    (width, height): (u32, u32),
+) -> Result<(), JsValue> {
+    let gl = made.gl;
+    let (w, h) = (gl_int(width), gl_int(height));
     // The input, read from, and the output, the texture bound last, written
     // to. Row `y` of either is the image's row `y`, from the top.
-    framebuffer(Gl::READ_FRAMEBUFFER)?;
+    made.framebuffer(Gl::READ_FRAMEBUFFER, (w, h))?;
     gl.tex_sub_image_2d_with_u32_and_u32_and_image_bitmap(
         Gl::TEXTURE_2D,
         0,
@@ -335,9 +405,9 @@ pub fn percentile_filter_webgl(
         Gl::UNSIGNED_BYTE,
         bitmap,
     )?;
-    let output = framebuffer(Gl::DRAW_FRAMEBUFFER)?;
+    let output = made.framebuffer(Gl::DRAW_FRAMEBUFFER, (w, h))?;
     filter_strips(
-        &filter,
+        filter,
         (width, height),
         |y, rows, strip| {
             gl.read_pixels_with_opt_u8_array(
@@ -368,7 +438,7 @@ pub fn percentile_filter_webgl(
     gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&output));
     gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
     gl.blit_framebuffer(0, 0, w, h, 0, h, w, 0, Gl::COLOR_BUFFER_BIT, Gl::NEAREST);
-    canvas.transfer_to_image_bitmap().map(Some)
+    Ok(())
 }
 
 /// Whether `gl` draws with a software rasterizer that the browser doesn't

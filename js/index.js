@@ -71,7 +71,7 @@ export default async function percentileFilter(
     image instanceof ImageData
       ? [{ imageData: image }, []]
       : decoder && image instanceof Blob
-        ? [{ blob: image }, []]
+        ? [{ blob: image, webgl }, []]
         : // Not premultiplied, as WebGL takes its colours as they are.
           await createImageBitmap(image, { premultiplyAlpha: 'none' }).then((bitmap) => [
             { bitmap, webgl },
