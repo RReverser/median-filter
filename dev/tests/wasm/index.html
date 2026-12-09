@@ -11,11 +11,11 @@
   // decode the 16-bit input to 8 bits by keeping the high byte, where `image`
   // rounds, so input samples differ by up to 1. Both are monotonic, and a
   // median commutes with those, so the outputs differ by up to 1 as well.
-  // Also filters the image as an `ImageBitmap`, which the worker reads a
+  // Also filters the image as an `ImageBitmap`, which the filter reads a
   // strip at a time through a canvas, counts the samples where that differs
   // from the `ImageData` output, which should be none, and checks that the
   // bitmap is left open. And filters the PNG file itself, as a `Blob`, which
-  // the worker decodes, with `ImageDecoder` where it can, and counts the same.
+  // the filter decodes, with `ImageDecoder` where it can, and counts the same.
   try {
     const { default: percentileFilter } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();

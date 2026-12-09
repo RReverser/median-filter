@@ -24,7 +24,7 @@ if (!relaxed) {
     }),
   );
 }
-// Which build the worker loads, to check the detection's choice.
+// Which build the page loads, to check the detection's choice.
 const builds = new Set();
 page.context().on('request', (request) => {
   const build = new URL(request.url()).pathname.match(/^\/(pkg|pkg-relaxed)\/median_filter\.js$/);

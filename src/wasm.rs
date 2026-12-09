@@ -1,7 +1,7 @@
 //! JavaScript bindings, for `wasm32` builds.
 //!
-//! `js/index.js` wraps these for use from a page: it runs them on a Web
-//! Worker, after starting the thread pool there. Threads need atomics, so
+//! `js/index.js` wraps these for use from a page, on its main thread: they
+//! never block it, but await the thread pool's work. Threads need atomics, so
 //! the module is built with nightly Rust, which rebuilds the standard library
 //! with the target features `.cargo/config.toml` sets, and pages that use it
 //! need cross-origin isolation. `pnpm build` builds it with and without
@@ -77,15 +77,15 @@ async fn filter_strips(
     .await
 }
 
-/// A view of `slice` in the module's memory, which can be posted to another
-/// thread.
-fn memory_view(slice: &mut [u8]) -> js_sys::Uint8Array {
+/// A view of `slice` in the module's memory, for JavaScript to use only
+/// while `slice` is borrowed.
+fn memory_view(slice: &[u8]) -> js_sys::Uint8Array {
     let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
     // Of the memory's current buffer, as the memory may have grown.
     #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
     js_sys::Uint8Array::new_with_byte_offset_and_length(
         &memory.buffer(),
-        slice.as_mut_ptr() as u32,
+        slice.as_ptr() as u32,
         slice.len() as u32,
     )
 }
@@ -100,10 +100,9 @@ fn memory_view(slice: &mut [u8]) -> js_sys::Uint8Array {
 /// largest.
 ///
 /// `read(y, rows, view)` copies the image's `rows` rows from row `y` into
-/// `view`, a view of the module's memory, which can be posted to another
-/// thread, and returns a promise that resolves once it has. `write(y, rows,
-/// array)` takes the filtered rows from row `y` on, in a `Uint8Array` of
-/// their own, in order.
+/// `view`, and `write(y, rows, view)` copies the filtered rows from row `y`
+/// on out of `view`, in order. Each `view` is of the module's memory, and
+/// only to be used during the call.
 ///
 /// # Errors
 ///
@@ -124,15 +123,21 @@ pub async fn percentile_filter_strips(
         &filter,
         (width, height),
         |y, rows, strip| {
-            let view = memory_view(strip);
-            Ok(Some(
-                read.call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), &view)?
-                    .unchecked_into(),
-            ))
+            read.call3(
+                &JsValue::UNDEFINED,
+                &y.into(),
+                &rows.into(),
+                &memory_view(strip),
+            )?;
+            Ok(None)
         },
         |y, rows, run| {
-            let array = js_sys::Uint8Array::from(run);
-            write.call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), &array)?;
+            write.call3(
+                &JsValue::UNDEFINED,
+                &y.into(),
+                &rows.into(),
+                &memory_view(run),
+            )?;
             Ok(())
         },
     )

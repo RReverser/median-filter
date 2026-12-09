@@ -254,13 +254,15 @@ emrun passes the arguments in the page's address, so they can't contain
 cargo +nightly bench --target wasm32-unknown-emscripten -p median-filter-dev --bench median_bench -- "rust|cpp"
 ```
 
-`pnpm bench` times the JavaScript bindings in Chromium after `pnpm build`:
-`percentileFilter` from `js/index.js` on the same image as RGBA `ImageData`,
-through its worker, as a page calls it, from a canvas to a canvas. It prints
-the median time at each radius and the peak memory of the page's renderer
-process, from a memory dump of Chrome's. Give it another checkout, after its
-own `pnpm build`, to time against in ABBA order, each build in a browser of
-its own; it also checks that both give the same output:
+`pnpm bench` times the JavaScript bindings in Chromium, after `pnpm build`.
+It runs `percentileFilter` from `js/index.js` on the same image, read from
+one canvas as RGBA `ImageData` and put into another, as a page would. It
+prints the median time at each radius, and the peak memory of the page's
+renderer process from a memory dump of Chrome's.
+
+To compare builds, give it another checkout, after its own `pnpm build`. The
+two are timed in ABBA order, each in a browser of its own, and it checks
+that both give the same output:
 
 ```bash
 git worktree add ../median-filter-main main
