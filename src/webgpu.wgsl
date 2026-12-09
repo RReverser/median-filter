@@ -711,12 +711,21 @@ fn sort_tile(lid: u32) {
             }
         }
     }
-    atomicMax(&highest, thread_highest);
-    atomicMax(&lowest_below_top, NUM_BINS - 1u - thread_lowest);
+    if TRACK_RANGE {
+        atomicMax(&highest, thread_highest);
+        atomicMax(&lowest_below_top, NUM_BINS - 1u - thread_lowest);
+    }
+    // A buffer's table needs the storage barrier too.
+    if !TABLE_ON_CHIP {
+        storageBarrier();
+    }
     workgroupBarrier();
-    storageBarrier();
-    let first_bin = NUM_BINS - 1u - atomicLoad(&lowest_below_top);
-    let end_bin = atomicLoad(&highest) + 1u;
+    var first_bin = 0u;
+    var end_bin = NUM_BINS;
+    if TRACK_RANGE {
+        first_bin = NUM_BINS - 1u - atomicLoad(&lowest_below_top);
+        end_bin = atomicLoad(&highest) + 1u;
+    }
 
     // Exclusive prefix sum of the counts: each thread sums a run of the table,
     // the threads' sums are scanned, and each thread then fills in its run.
@@ -755,9 +764,10 @@ fn sort_tile(lid: u32) {
             }
         }
     }
-    // Both, as the table is in workgroup memory or in a buffer.
+    if !TABLE_ON_CHIP {
+        storageBarrier();
+    }
     workgroupBarrier();
-    storageBarrier();
 
     // Places each pixel, and writes its block to the ordinal image as it goes:
     // each pixel's block in the omnigram, unquantized in the buffer, as in
@@ -811,8 +821,11 @@ fn sort_tile(lid: u32) {
         }
         omnigram[tile.first_block + (at >> SHIFT)][at % BLOCK] = pack_coord(vec2<u32>(0u));
     }
-    // Both, as the ordinal image is in a buffer or in workgroup memory.
-    storageBarrier();
+    // The storage barrier only for an ordinal image in a buffer, which the
+    // seeds read next: the omnigram is next read after the seeds' own.
+    if !ORDINAL_ON_CHIP {
+        storageBarrier();
+    }
     workgroupBarrier();
 }
 
@@ -897,19 +910,17 @@ fn filter_tile(lid: u32) {
         write_output(out, entry_value(omnigram[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]));
         seed_rows[seed.y][out.x] = pivot;
     }
-    // Clears the thread's part of the histogram for the next tile, once every
-    // thread is done with it: the even seed's threads clear the word their
-    // seed shares with the next.
-    workgroupBarrier();
-    storageBarrier();
-    if seed_index % 2u == 0u {
-        for (var j = 0u; j < MAX_PER_PART; j++) {
-            let block = part_start + j;
-            if block >= part_end {
-                break;
-            }
-            atomicStore(&histograms[tile.first_block + block][seed_index / 2u], 0u);
+    // Clears the thread's part of its seed's histogram for the next tile,
+    // now that it's done with it: only its seed's half of each word, which
+    // no other thread reads, so that it needn't wait for the seed it shares
+    // the words with.
+    let others = ~(((1u << HALF_BITS) - 1u) << (seed_index % 2u * HALF_BITS));
+    for (var j = 0u; j < MAX_PER_PART; j++) {
+        let block = part_start + j;
+        if block >= part_end {
+            break;
         }
+        atomicAnd(&histograms[tile.first_block + block][seed_index / 2u], others);
     }
     workgroupBarrier();
 
