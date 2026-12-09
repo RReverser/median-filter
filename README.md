@@ -110,7 +110,9 @@ with a thread pool, and keeps alpha. Give it an `ImageData` for an
 `ImageData` back, or an `ImageBitmap`, canvas, `<img>` or anything else
 `createImageBitmap` takes for an `ImageBitmap` back, which is faster and needs
 about half the memory: the worker then reads the image a strip of rows at a
-time. The threads share memory, so the page has to be
+time, through WebGL where that draws in hardware, or else from a canvas, and
+decodes a `Blob` with `ImageDecoder` where it can. Each of those ways is
+exported on its own too. The threads share memory, so the page has to be
 [cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
 with
 

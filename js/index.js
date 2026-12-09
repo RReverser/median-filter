@@ -1,6 +1,6 @@
-// A circular-window percentile filter, the median by default, for
-// `ImageData`, run on a Web Worker. The page must be
-// cross-origin isolated, as the filter's threads share memory.
+// A circular-window percentile filter, the median by default, for images,
+// run on a Web Worker. The page must be cross-origin isolated, as the
+// filter's threads share memory.
 import * as detect from 'wasm-feature-detect';
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
@@ -26,6 +26,84 @@ worker.onmessage = ({ data: { id, output, error } }) => {
   else reject(error);
 };
 
+// Has the worker filter `image` its `method`'s way, taking `transfer`, and
+// resolves to the output.
+const call = (method, image, radius, percentile, transfer = []) => {
+  const id = nextId++;
+  const result = Promise.withResolvers();
+  pending.set(id, result);
+  worker.postMessage({ id, method, image, radius, percentile }, transfer);
+  return result.promise;
+};
+
+// Has the worker filter a bitmap of `image`, which it takes, leaving `image`
+// to the caller, its `method`'s way. Not premultiplied, as WebGL takes its
+// colours as they are.
+const callWithBitmap = async (method, image, radius, percentile) => {
+  const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
+  return call(method, bitmap, radius, percentile, [bitmap]);
+};
+
+/**
+ * `percentileFilter` of an `ImageData`, copied to the worker whole and the
+ * result back.
+ *
+ * @param {ImageData} imageData
+ * @param {number} radius
+ * @param {number} [percentile]
+ * @returns {Promise<ImageData>}
+ */
+export const percentileFilterImageData = (imageData, radius, percentile = 0.5) =>
+  call('imageData', imageData, radius, percentile);
+
+/**
+ * `percentileFilter` of anything `createImageBitmap` takes, which the worker
+ * draws into a canvas and reads a strip of rows at a time.
+ *
+ * @param {ImageBitmapSource} image
+ * @param {number} radius
+ * @param {number} [percentile]
+ * @returns {Promise<ImageBitmap>}
+ */
+export const percentileFilterCanvas = (image, radius, percentile = 0.5) =>
+  callWithBitmap('canvas', image, radius, percentile);
+
+/**
+ * `percentileFilter` of anything `createImageBitmap` takes, which the worker
+ * uploads to a WebGL texture and reads a strip of rows at a time, or
+ * `undefined` if WebGL 2 is unavailable or draws in software.
+ *
+ * @type {((image: ImageBitmapSource, radius: number, percentile?: number) => Promise<ImageBitmap>) | undefined}
+ */
+export const percentileFilterWebGl = ready.webgl
+  ? (image, radius, percentile = 0.5) => callWithBitmap('webgl', image, radius, percentile)
+  : undefined;
+
+/**
+ * `percentileFilter` of an encoded image, which the worker decodes with
+ * `ImageDecoder` and reads a strip of rows at a time, or `undefined` if
+ * `ImageDecoder` is unavailable. Rejects if it can't decode `blob`'s type.
+ *
+ * @type {((blob: Blob, radius: number, percentile?: number) => Promise<ImageBitmap>) | undefined}
+ */
+export const percentileFilterDecoder = ready.decoder
+  ? (blob, radius, percentile = 0.5) => call('decoder', blob, radius, percentile)
+  : undefined;
+
+// The fastest ways this browser has to filter a bitmap and an encoded image,
+// chosen once. Whether `ImageDecoder` decodes a type is asked the first time
+// it's met.
+const filterBitmap = percentileFilterWebGl ?? percentileFilterCanvas;
+const decodable = new Map();
+const filterBlob = percentileFilterDecoder
+  ? async (blob, radius, percentile) => {
+      if (!decodable.has(blob.type)) decodable.set(blob.type, ImageDecoder.isTypeSupported(blob.type));
+      return (await decodable.get(blob.type))
+        ? percentileFilterDecoder(blob, radius, percentile)
+        : filterBitmap(blob, radius, percentile);
+    }
+  : filterBitmap;
+
 /**
  * Filters the red, green and blue of `image`, each channel on its own: each
  * pixel's value becomes the value at `percentile` among that channel's values
@@ -36,9 +114,10 @@ worker.onmessage = ({ data: { id, output, error } }) => {
  * Resolves to a new `ImageData` for an `ImageData`, and to a new
  * `ImageBitmap` for anything else `createImageBitmap` takes, such as an
  * `ImageBitmap`, a canvas, an `<img>` or a `Blob`. Those are faster, and need
- * about half the memory: the worker reads them from a canvas a strip of rows
- * at a time, and writes the rows it filters back, rather than copy the whole
- * image in and out.
+ * about half the memory: the worker reads them a strip of rows at a time,
+ * and writes the rows it filters back, rather than copy the whole image in
+ * and out. It reads them through WebGL where that draws in hardware, or else
+ * from a canvas, and decodes a `Blob` with `ImageDecoder` where it can.
  *
  * @overload
  * @param {ImageData} image
@@ -57,29 +136,8 @@ worker.onmessage = ({ data: { id, output, error } }) => {
  * @param {number} [percentile]
  * @returns {Promise<ImageData | ImageBitmap>}
  */
-export default async function percentileFilter(
-  image,
-  radius,
-  percentile = 0.5,
-  { webgl = false, decoder = false } = {},
-) {
-  // An `ImageData` is copied to the worker, and anything else copied to a
-  // bitmap the worker takes, which leaves `image` to the caller. TEMPORARY:
-  // `webgl` has the worker read and write bitmaps through WebGL, and
-  // `decoder` decode a `Blob` with `ImageDecoder`, to compare.
-  const [message, transfer] =
-    image instanceof ImageData
-      ? [{ imageData: image }, []]
-      : decoder && image instanceof Blob
-        ? [{ blob: image, webgl }, []]
-        : // Not premultiplied, as WebGL takes its colours as they are.
-          await createImageBitmap(image, { premultiplyAlpha: 'none' }).then((bitmap) => [
-            { bitmap, webgl },
-            [bitmap],
-          ]);
-  const id = nextId++;
-  const result = Promise.withResolvers();
-  pending.set(id, result);
-  worker.postMessage({ id, radius, percentile, ...message }, transfer);
-  return result.promise;
+export default function percentileFilter(image, radius, percentile = 0.5) {
+  if (image instanceof ImageData) return percentileFilterImageData(image, radius, percentile);
+  if (image instanceof Blob) return filterBlob(image, radius, percentile);
+  return filterBitmap(image, radius, percentile);
 }
