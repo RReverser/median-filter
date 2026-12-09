@@ -610,7 +610,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> Buffers<P, O> {
 
 /// Where the tasks of an `InPlace` filter run: in a `rayon::Scope` that
 /// waits for them all, or for an image filtered a strip at a time, on
-/// Rayon's pool, each counted in `Tasks`.
+/// Rayon's pool, each counted in `Detached`.
 trait Spawn<'s>: Sync {
     fn spawn(&self, task: impl FnOnce(&Self) + Send + 's);
     /// Marks a column of `band` written back.
@@ -630,7 +630,7 @@ impl<'s> Spawn<'s> for rayon::Scope<'s> {
 /// What a `Streaming` filter shares with its tasks. Its tasks run on
 /// Rayon's pool, detached, and the last of them to finish frees the
 /// filter's memory.
-struct Tasks {
+struct Detached {
     /// How many columns of each band are still to be written back. The
     /// task that writes back a band's last column wakes `waker`.
     unwritten: Vec<AtomicUsize>,
@@ -643,7 +643,7 @@ struct Tasks {
     free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-impl Tasks {
+impl Detached {
     /// Called when a task finishes, or the filter is dropped. The last call
     /// frees the memory.
     fn release(&self) {
@@ -656,14 +656,14 @@ impl Tasks {
     }
 }
 
-impl Spawn<'static> for &'static Tasks {
+impl Spawn<'static> for &'static Detached {
     fn spawn(&self, task: impl FnOnce(&Self) + Send + 'static) {
-        let tasks = *self;
+        let detached = *self;
         // Can't free the memory meanwhile: the caller is a user too.
-        tasks.users.fetch_add(1, Ordering::Relaxed);
+        detached.users.fetch_add(1, Ordering::Relaxed);
         rayon::spawn(move || {
-            task(&tasks);
-            tasks.release();
+            task(&detached);
+            detached.release();
         });
     }
 
@@ -888,7 +888,7 @@ struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
     buffers: Buffers<P, O>,
     tiles_waiting: Vec<AtomicUsize>,
     write_backs_waiting: Vec<AtomicUsize>,
-    tasks: Tasks,
+    detached: Detached,
 }
 
 /// Filters an image of pixels `P`, with ordinal type `O`, that arrives a
@@ -897,9 +897,9 @@ struct Owned<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType> {
 /// to arrive.
 struct Streaming<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> {
     /// The tasks' state, which borrows the `Owned` buffers. Both are freed
-    /// by `Tasks::release`.
+    /// by `Detached::release`.
     state: &'static InPlace<'static, P, O, A>,
-    tasks: &'static Tasks,
+    detached: &'static Detached,
     /// Rows of the image that have arrived.
     arrived: usize,
     /// How many of the buffer's first rows it repeats after its end, so
@@ -964,7 +964,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             buffers: Buffers::new(&layout),
             tiles_waiting,
             write_backs_waiting,
-            tasks: Tasks {
+            detached: Detached {
                 unwritten: (0..layout.bands())
                     .map(|_| AtomicUsize::new(layout.columns()))
                     .collect(),
@@ -987,7 +987,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
                 },
             tiles_waiting,
             write_backs_waiting,
-            tasks,
+            detached,
         } = unsafe { &mut *owned };
         let state = Box::into_raw(Box::new(InPlace {
             filter,
@@ -1004,13 +1004,13 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             owned: NonNull::new(owned).expect("a box"),
             state: NonNull::new(state).expect("a box"),
         };
-        // SAFETY: `Tasks::release` calls it once nothing uses the memory.
-        *tasks.free.get_mut().expect("not shared yet") =
+        // SAFETY: `Detached::release` calls it once nothing uses the memory.
+        *detached.free.get_mut().expect("not shared yet") =
             Some(Box::new(move || unsafe { leaked.free() }));
         Self {
             // SAFETY: just leaked, and freed only once nothing uses it.
             state: unsafe { &*state },
-            tasks,
+            detached,
             arrived: 0,
             mirrored,
             next_band: 0,
@@ -1025,8 +1025,8 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     fn drop(&mut self) {
         // Running tasks stop after their current tile, and the last of them
         // frees the filter's memory.
-        self.tasks.cancelled.store(true, Ordering::Relaxed);
-        self.tasks.release();
+        self.detached.cancelled.store(true, Ordering::Relaxed);
+        self.detached.release();
     }
 }
 
@@ -1084,7 +1084,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     }
 
     fn arrive(&mut self, rows: usize) {
-        let (state, tasks) = (self.state, self.tasks);
+        let (state, detached) = (self.state, self.detached);
         let layout = state.layout;
         let row_len = self.row_len();
         // Rows that arrived in the buffer's first rows, repeated after its end.
@@ -1109,7 +1109,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             for (column, count) in zip(0.., state.band(state.tiles_waiting, self.next_band)) {
                 if InPlace::<P, O, A>::done(count) {
                     let band = self.next_band;
-                    tasks.spawn(move |tasks| state.tile(tasks, band, column));
+                    detached.spawn(move |detached| state.tile(detached, band, column));
                 }
             }
             self.next_band += 1;
@@ -1117,16 +1117,16 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     }
 
     fn poll_final(&mut self, finished: usize, waker: &Waker) -> Poll<usize> {
-        let (layout, tasks) = (self.state.layout, self.tasks);
+        let (layout, detached) = (self.state.layout, self.detached);
         let finished = if self.arrived == layout.height {
             layout.height
         } else {
             finished
         };
         // Registered first, so that a band written back from now on wakes it.
-        tasks.waker.register(waker);
+        detached.waker.register(waker);
         // A band is final once all its columns are written back.
-        self.finished_bands += tasks.unwritten[self.finished_bands..]
+        self.finished_bands += detached.unwritten[self.finished_bands..]
             .iter()
             .take_while(|unwritten| unwritten.load(Ordering::Acquire) == 0)
             .count();
