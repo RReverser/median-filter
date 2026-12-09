@@ -19,19 +19,22 @@
 //!   values stays in workgroup memory, with subgroups ranking each round's
 //!   pixels where the device has them: two more passes over the pixels cost
 //!   less there than a walk over every 16-bit value.
-//! - **Global memory instead of shared memory** for the ordinal image, the
-//!   seed pixels' histograms and the 16-bit sort's table. WebGPU only
-//!   promises 16 KiB of workgroup memory, and an input tile's ordinal image
-//!   takes more at most radii. Workgroup memory also limits how many workgroups a
-//!   GPU keeps resident: the histograms, which fit at small radii, cut that
-//!   by half or more and cost more than they save, in Chrome and natively.
+//! - **Global memory instead of shared memory** for the ordinal image and
+//!   the 16-bit sort's table. WebGPU only promises 16 KiB of workgroup
+//!   memory, and an input tile's ordinal image takes more at most radii.
 //!   The 8-bit table, of 1 KiB, stays in workgroup memory.
+//! - **Seeds' histograms in two small passes**, so that they stay in
+//!   workgroup memory: the CUDA code's histogram of every block of the tile
+//!   per seed takes more than it has, and one in global memory spends most
+//!   of its time on the atomics. Each seed counts its window's pixels by
+//!   superblock, a run of blocks, then counts again only those in the
+//!   superblock with its result, by block.
 //! - **256 threads per workgroup**, the most WebGPU promises, each taking
 //!   several of the CUDA code's threads' windows in turn.
 //! - **No 8- or 16-bit storage**, so the shader packs 16-bit fields into
 //!   words itself: two pixels' ordinals, and two seeds' counts in the seeds'
-//!   histograms. That halves their scratch memory, and so the reads from the
-//!   GPU's memory that bound the filter at large radii. The sorted
+//!   histograms. That halves their memory, and so the reads from the GPU's
+//!   memory that bound the filter at large radii. The sorted
 //!   pixels keep only their coordinates, and a result's value is read back
 //!   from the image. The image's samples stay packed into words as its bytes
 //!   are, both ways, so the shader unpacks them and ORs its results in.
@@ -154,6 +157,10 @@ struct Variant {
     out_tile: u32,
     shift: u32,
     seed_rows: u32,
+    /// log2 of the blocks in a superblock of the seeds' histograms, and the
+    /// tile's superblocks, as `Variant::supers` picks them.
+    super_shift: u32,
+    supers: u32,
     /// The input tile's side where its ordinal image goes in workgroup
     /// memory, a byte a pixel, as `Variant::ordinal_on_chip` picks; 0 where
     /// it stays in a buffer.
@@ -314,27 +321,34 @@ impl Variant {
         let radix = Self::radix(sample_bits, elements);
         let fixed = Self::fixed_bytes(sample_bits, radix);
         // The ordinal image goes in workgroup memory where it fits beside a
-        // seed row: the sweeps then read their ordinals on chip, as the CUDA
-        // code's do from shared memory.
-        let on_chip = fixed + Self::ordinal_bytes(in_tile) + Self::ROW_BYTES * out_tile <= storage;
+        // seed row and its histograms: the sweeps then read their ordinals on
+        // chip, as the CUDA code's do from shared memory.
+        let support = u32::try_from(kernel.support).expect("a window fits u32");
+        let byte_shift = Self::least_byte_shift(elements - if clip { rank } else { support });
+        let on_chip = fixed
+            + Self::ordinal_bytes(in_tile)
+            + Self::ROW_BYTES * out_tile
+            + Self::seed_bytes(1, elements.div_ceil(1 << byte_shift))
+            <= storage;
         let (seed_rows, shift) = if on_chip {
-            let support = u32::try_from(kernel.support).expect("a window fits u32");
-            let span = elements - if clip { rank } else { support };
             Self::layout(
                 out_tile,
                 radius,
                 storage - fixed - Self::ordinal_bytes(in_tile),
-                Self::least_byte_shift(span),
+                byte_shift,
             )
         } else {
             Self::layout(out_tile, radius, storage - fixed, u32::BITS.ilog2())
         };
+        let (super_shift, supers) = Self::supers(elements.div_ceil(1 << shift));
         Self {
             sample_bits,
             radix,
             out_tile,
             shift,
             seed_rows,
+            super_shift,
+            supers,
             on_chip_in_tile: if on_chip { in_tile } else { 0 },
             texture,
         }
@@ -359,45 +373,68 @@ impl Variant {
     ///   workgroup, each step reading a pixel either side of each window row
     ///   and testing at least a block's pixels in the search;
     /// - counts its share of the seeds' window rows' pixels, a window row at
-    ///   a time per round;
-    /// - sums its part of a seed's histogram, shared among the workgroup's
-    ///   threads, adds up the sums of the parts before it, and may search its
-    ///   part again, a block at a time.
+    ///   a time per round, twice: by superblock, then by block;
+    /// - if it's a seed's, scans the seed's two histograms.
     ///
     /// More rows shorten the sweeps up and down, but add seeds, and can
     /// leave the last round mostly idle. Smaller blocks shorten each step's
-    /// search, but lengthen the seeds'. Blocks are whole words of the
-    /// windows' bitmasks, and rows powers of two, which divide every tile,
-    /// that fit the `room` bytes of workgroup memory left. Blocks are of at
-    /// least `1 << least_shift` pixels.
+    /// search, but lengthen the seeds' histograms. Blocks are whole words of
+    /// the windows' bitmasks, and rows powers of two, which divide every
+    /// tile, whose seed rows and histograms fit the `room` bytes of
+    /// workgroup memory left. Blocks are of at least `1 << least_shift`
+    /// pixels.
     fn layout(out_tile: u32, radius: u32, room: u32, least_shift: u32) -> (u32, u32) {
         let kernel = CircularKernel::new(radius as usize);
         let window_rows = 2 * radius + 1;
         let support = u32::try_from(kernel.support).expect("a window fits u32");
         let elements = Self::elements(out_tile + 2 * radius, &kernel);
-        let fits = room / (Self::ROW_BYTES * out_tile);
-        let rounds = |items: u32| items.div_ceil(Self::workgroup());
+        let rounds = |items: u32| u64::from(items.div_ceil(Self::workgroup()));
         let cost = |(rows, shift): (u32, u32)| {
-            let step = 2 * window_rows + (1 << shift);
-            let across = (out_tile / Self::SEED_COLUMNS).div_ceil(2);
-            let down = rounds(2 * rows * out_tile) * (out_tile / rows).div_ceil(2);
-            let seeds = rounds(Self::SEED_COLUMNS * rows * window_rows) * (support / window_rows);
-            let seed_threads = Self::workgroup() / (Self::SEED_COLUMNS * rows);
-            let search = 2 * (elements >> shift).div_ceil(seed_threads) + seed_threads;
-            (across + down) * step + seeds + search
+            let step = u64::from(2 * window_rows) + (1 << shift);
+            let across = u64::from((out_tile / Self::SEED_COLUMNS).div_ceil(2));
+            let down = rounds(2 * rows * out_tile) * u64::from((out_tile / rows).div_ceil(2));
+            let seeds =
+                rounds(Self::SEED_COLUMNS * rows * window_rows) * u64::from(support / window_rows);
+            let search = 2 * u64::from(Self::seed_bins(elements.div_ceil(1 << shift)));
+            (across + down) * step + 2 * seeds + search
         };
-        let rows = (0..=Self::SEED_COLUMNS.ilog2())
-            .map(|power| 1 << power)
-            .filter(|&rows| rows <= fits);
+        let rows = (0..=Self::SEED_COLUMNS.ilog2()).map(|power| 1 << power);
         let shifts = least_shift..=elements.ilog2().max(least_shift);
         rows.flat_map(|rows| shifts.clone().map(move |shift| (rows, shift)))
+            .filter(|&(rows, shift)| {
+                Self::ROW_BYTES * out_tile * rows
+                    + Self::seed_bytes(rows, elements.div_ceil(1 << shift))
+                    <= room
+            })
             .min_by_key(|&layout| cost(layout))
             .unwrap_or((1, least_shift))
     }
 
-    /// Seed pixels, the shader's `NUM_SEEDS`.
-    const fn seeds(self) -> u32 {
-        Self::SEED_COLUMNS * self.seed_rows
+    /// log2 of the blocks in each superblock of the seeds' histograms, and
+    /// the superblocks, for a tile of `num_blocks` blocks: superblocks of
+    /// about the square root of the blocks, so that both histograms, of the
+    /// superblocks and of a superblock's blocks, are about as small.
+    const fn supers(num_blocks: u32) -> (u32, u32) {
+        let super_shift = num_blocks.next_power_of_two().ilog2().div_ceil(2);
+        (super_shift, num_blocks.div_ceil(1 << super_shift))
+    }
+
+    /// The counts in each of a seed's histograms, the shader's `SEED_BINS`.
+    const fn seed_bins(num_blocks: u32) -> u32 {
+        let (super_shift, supers) = Self::supers(num_blocks);
+        if supers > 1 << super_shift {
+            supers
+        } else {
+            1 << super_shift
+        }
+    }
+
+    /// Bytes of the shader's `seed_bins`, a 16-bit count per seed and bin,
+    /// and `seed_supers`, a `Pivot` per seed, for `rows` seed rows of a tile
+    /// of `num_blocks` blocks.
+    const fn seed_bytes(rows: u32, num_blocks: u32) -> u32 {
+        let seeds = Self::SEED_COLUMNS * rows;
+        seeds / 2 * Self::seed_bins(num_blocks) * 4 + seeds * Self::ROW_BYTES
     }
 
     /// The shader, with the prefix sum for a device with or without
@@ -448,6 +485,8 @@ fn read_sample(at: vec2<u32>) -> u32 {
             .replace("{{SHIFT}}", &self.shift.to_string())
             .replace("{{SEED_COLUMNS}}", &Self::SEED_COLUMNS.to_string())
             .replace("{{SEED_ROWS}}", &self.seed_rows.to_string())
+            .replace("{{SUPER_SHIFT}}", &self.super_shift.to_string())
+            .replace("{{NUM_SUPERS}}", &self.supers.to_string())
             .replace("{{MAX_RADIUS}}", &MAX_RADIUS.to_string())
             .replace(
                 "{{ORDINAL_ON_CHIP}}",
@@ -595,7 +634,6 @@ impl GpuFilter {
                     storage(5, false),
                     storage(6, false),
                     storage(7, false),
-                    storage(8, false),
                 ],
             })
         });
@@ -1269,11 +1307,11 @@ impl Plan {
         }
     }
 
-    /// Words per tile of `table`, `histograms`, `omnigram`, `ordinal` and
-    /// `pairs`: none of `table` where it's in workgroup memory, two seeds'
-    /// counts or two pixels' ordinals to a word, and `pairs` only for the
-    /// two-pass sort, two words per sorted pixel and per input tile pixel.
-    fn scratch_words_per_tile(&self) -> [u64; 5] {
+    /// Words per tile of `table`, `omnigram`, `ordinal` and `pairs`: none of
+    /// `table` where it's in workgroup memory, two pixels' ordinals to a
+    /// word, and `pairs` only for the two-pass sort, two words per sorted
+    /// pixel and per input tile pixel.
+    fn scratch_words_per_tile(&self) -> [u64; 4] {
         let blocks = u64::from(self.dims.num_blocks);
         let block = 1 << self.variant.shift;
         let sample_bits = self.variant.sample_bits;
@@ -1284,7 +1322,6 @@ impl Plan {
             } else {
                 1 << sample_bits
             },
-            blocks * u64::from(self.variant.seeds()) / 2,
             blocks * block,
             pixels / 2,
             if self.variant.radix {

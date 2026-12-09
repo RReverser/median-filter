@@ -81,8 +81,14 @@ const COORD_BITS: u32 = HALF_BITS;
 // gaps between seeds, and the seed rows are fewer.
 const SEEDS: vec2<u32> = vec2<u32>({{SEED_COLUMNS}}u, {{SEED_ROWS}}u);
 const NUM_SEEDS: u32 = SEEDS.x * SEEDS.y;
-// Threads that search each seed's histogram together.
-const SEED_THREADS: u32 = WORKGROUP / NUM_SEEDS;
+// A seed's window's pixels are counted by superblock, a run of
+// `SUPER_BLOCKS` omnigram blocks, of which the tile has `NUM_SUPERS`, then by
+// the blocks of the superblock with the seed's result: two histograms small
+// enough for workgroup memory, `SEED_BINS` counts each.
+const SUPER_SHIFT: u32 = {{SUPER_SHIFT}}u;
+const SUPER_BLOCKS: u32 = 1u << SUPER_SHIFT;
+const NUM_SUPERS: u32 = {{NUM_SUPERS}}u;
+const SEED_BINS: u32 = max(NUM_SUPERS, SUPER_BLOCKS);
 const SPACING: vec2<u32> = OUT_TILE / SEEDS;
 const SEED_OFFSET: vec2<u32> = SPACING / 2u;
 
@@ -171,17 +177,14 @@ const TABLE_ON_CHIP: bool = {{TABLE_ON_CHIP}};
 // in order of their low bytes, between its passes, then each input tile
 // pixel's block, in `x`. A binding of its own, rather than the table's,
 // which must start each tile as zeros after a call with the other sort.
-@group(0) @binding(8) var<storage, read_write> pairs: array<vec2<u32>>;
-// Per omnigram block of each slot: the seed pixels' windows' pixels in it, as
-// 16-bit counts, two seeds' to a word, the even seed's in the low half.
-@group(0) @binding(5) var<storage, read_write> histograms: array<array<atomic<u32>, NUM_SEEDS / 2u>>;
+@group(0) @binding(7) var<storage, read_write> pairs: array<vec2<u32>>;
 // Per omnigram block of each slot: the sorted pixels' coordinates. A result's
 // value is read back from the input at its pixel, rather than kept here.
-@group(0) @binding(6) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
+@group(0) @binding(5) var<storage, read_write> omnigram: array<array<u32, BLOCK>>;
 // Per slot: the ordinal block of each input tile pixel, in rows of the
 // radius's input tile, 16 bits each, two pixels side by side to a word, the
 // left one's in the low half; unused where the ordinal image is on chip.
-@group(0) @binding(7) var<storage, read_write> ordinal: array<u32>;
+@group(0) @binding(6) var<storage, read_write> ordinal: array<u32>;
 // The on-chip ordinal image, where `ORDINAL_ON_CHIP`: each pixel's block as a
 // byte relative to `dims.low_block`, four pixels side by side to a word, the
 // leftmost in the low byte.
@@ -212,6 +215,11 @@ var<private> tile: Tile;
 
 // Each seed row's pivots.
 var<workgroup> seed_rows: array<array<Pivot, OUT_TILE>, SEEDS.y>;
+// The seeds' windows' pixels, by superblock, then by block of a superblock, as
+// 16-bit counts, two seeds' to a word, the even seed's in the low half.
+var<workgroup> seed_bins: array<array<atomic<u32>, SEED_BINS>, NUM_SEEDS / 2u>;
+// Each seed's superblock, and its window's pixels below it.
+var<workgroup> seed_supers: array<Pivot, NUM_SEEDS>;
 // A word per thread, for the prefix sum's and the seeds' searches' sums.
 var<workgroup> partial_sums: array<u32, WORKGROUP>;
 // The tile's highest value, and how far below the highest possible its lowest
@@ -333,9 +341,46 @@ fn entry_value(entry: u32) -> u32 {
     return read_input(unpack_coord(entry));
 }
 
-// Seed `seed`'s count in a word of `histograms`.
-fn seed_count(word: u32, seed: u32) -> u32 {
-    return extractBits(word, seed % 2u * HALF_BITS, HALF_BITS);
+// Seed `seed`'s count in bin `bin` of `seed_bins`.
+fn seed_count(seed: u32, bin: u32) -> u32 {
+    return extractBits(atomicLoad(&seed_bins[seed / 2u][bin]), seed % 2u * HALF_BITS, HALF_BITS);
+}
+
+// One-based rank of the result in seed `seed`'s window.
+fn seed_rank(seed: u32) -> u32 {
+    return window_rank(vec2<i32>(seed_output(seed_at(seed)) + tile.radius));
+}
+
+// Counts the seeds' windows' pixels into `seed_bins`, a row of a window at a
+// time, by their blocks in the ordinal image: by superblock if `by_super`,
+// and otherwise by block of the seed's superblock alone, as `seed_supers`
+// has it.
+fn count_seed_windows(lid: u32, by_super: bool) {
+    let diameter = 2u * tile.radius + 1u;
+    for (var round = 0u; round < (NUM_SEEDS * MAX_DIAMETER + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let item = round * WORKGROUP + lid;
+        if item >= NUM_SEEDS * diameter {
+            break;
+        }
+        let seed = item % NUM_SEEDS;
+        let k = item / NUM_SEEDS;
+        let super_block = seed_supers[seed].block;
+        // Window row `k`, inset as the window's, from the window's bounding
+        // square at the seed, which starts at the seed's output pixel.
+        let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
+        let inset = insets[k];
+        for (var j = 0u; j < MAX_DIAMETER; j++) {
+            let x = row.x + inset + j;
+            if x >= row.x + diameter - inset {
+                break;
+            }
+            let block = ordinal_block(vec2<u32>(x, row.y));
+            let bin = select(block & (SUPER_BLOCKS - 1u), block >> SUPER_SHIFT, by_super);
+            if by_super || block >> SUPER_SHIFT == super_block {
+                atomicAdd(&seed_bins[seed / 2u][bin], 1u << (seed % 2u * HALF_BITS));
+            }
+        }
+    }
 }
 
 fn unpack_coord(coord: u32) -> vec2<u32> {
@@ -876,91 +921,54 @@ fn filter_tile(lid: u32) {
     let num_blocks = dims.num_blocks;
 
     // The crate's `solve_first_pixel`: counts each seed's window's pixels by
-    // their blocks in the ordinal image, a row of a window at a time, where
-    // the CUDA code's `SolveSeedPixels` tests every pixel of the tile against
-    // the window. The histograms are all zeros on the way in, as the table
-    // is.
-    let diameter = 2u * radius + 1u;
-    for (var round = 0u; round < (NUM_SEEDS * MAX_DIAMETER + WORKGROUP - 1u) / WORKGROUP; round++) {
-        let item = round * WORKGROUP + lid;
-        if item >= NUM_SEEDS * diameter {
-            break;
-        }
-        let seed = item % NUM_SEEDS;
-        let k = item / NUM_SEEDS;
-        // Window row `k`, inset as the window's, from the window's bounding
-        // square at the seed, which starts at the seed's output pixel.
-        let row = seed_output(seed_at(seed)) + vec2<u32>(0u, k);
-        let inset = insets[k];
-        for (var j = 0u; j < MAX_DIAMETER; j++) {
-            let x = row.x + inset + j;
-            if x >= row.x + diameter - inset {
-                break;
-            }
-            let block = ordinal_block(vec2<u32>(x, row.y));
-            atomicAdd(&histograms[tile.first_block + block][seed / 2u], 1u << (seed % 2u * HALF_BITS));
-        }
-    }
-    // Both: with the storage barrier alone, NVIDIA's Vulkan driver has let a
-    // seed's search read its histogram before every thread's counts landed.
-    storageBarrier();
+    // their blocks in the ordinal image, where the CUDA code's
+    // `SolveSeedPixels` tests every pixel of the tile against the window. In
+    // two passes, so that the counts stay in workgroup memory: by superblock,
+    // to find each seed's superblock, a thread per seed, then by block within
+    // that superblock alone, to find its block. `seed_bins` starts the tile
+    // as zeros, as workgroup memory does.
+    count_seed_windows(lid, true);
     workgroupBarrier();
-
-    // Finds the block with each seed's result, across the seed's share of the
-    // workgroup rather than on one thread: each thread sums its part of the
-    // seed's histogram, and the one whose part holds the rank, by the sums
-    // of the parts before it, searches that part alone and solves the seed.
-    let seed_index = lid / SEED_THREADS;
-    let part = lid % SEED_THREADS;
-    let per_part = (num_blocks + SEED_THREADS - 1u) / SEED_THREADS;
-    let part_start = min(part * per_part, num_blocks);
-    let part_end = min(part_start + per_part, num_blocks);
-    const MAX_PER_PART: u32 = (MAX_BLOCKS + SEED_THREADS - 1u) / SEED_THREADS;
-    var part_sum = 0u;
-    for (var j = 0u; j < MAX_PER_PART; j++) {
-        let block = part_start + j;
-        if block >= part_end {
-            break;
-        }
-        part_sum += seed_count(atomicLoad(&histograms[tile.first_block + block][seed_index / 2u]), seed_index);
-    }
-    partial_sums[lid] = part_sum;
-    workgroupBarrier();
-    var below = 0u;
-    for (var j = 0u; j < SEED_THREADS; j++) {
-        if j >= part {
-            break;
-        }
-        below += partial_sums[lid - part + j];
-    }
-    let rank = window_rank(vec2<i32>(seed_output(seed_at(seed_index)) + radius));
-    if below < rank && rank <= below + part_sum {
-        var pivot = Pivot(part_start, below);
-        for (var j = 0u; j < MAX_PER_PART; j++) {
-            let n = seed_count(atomicLoad(&histograms[tile.first_block + pivot.block][seed_index / 2u]), seed_index);
+    if lid < NUM_SEEDS {
+        let rank = seed_rank(lid);
+        var pivot = Pivot(0u, 0u);
+        for (var j = 0u; j < NUM_SUPERS - 1u; j++) {
+            let n = seed_count(lid, pivot.block);
             if pivot.count + n >= rank {
                 break;
             }
             pivot.count += n;
             pivot.block++;
         }
-        let seed = seed_at(seed_index);
+        seed_supers[lid] = pivot;
+    }
+    workgroupBarrier();
+    for (var round = 0u; round < (NUM_SEEDS / 2u * SEED_BINS + WORKGROUP - 1u) / WORKGROUP; round++) {
+        let bin = round * WORKGROUP + lid;
+        if bin < NUM_SEEDS / 2u * SEED_BINS {
+            atomicStore(&seed_bins[bin / SEED_BINS][bin % SEED_BINS], 0u);
+        }
+    }
+    workgroupBarrier();
+    count_seed_windows(lid, false);
+    workgroupBarrier();
+    if lid < NUM_SEEDS {
+        let rank = seed_rank(lid);
+        let super_block = seed_supers[lid];
+        var pivot = Pivot(super_block.block << SUPER_SHIFT, super_block.count);
+        for (var j = 0u; j < SUPER_BLOCKS - 1u; j++) {
+            let n = seed_count(lid, j);
+            if pivot.count + n >= rank {
+                break;
+            }
+            pivot.count += n;
+            pivot.block++;
+        }
+        let seed = seed_at(lid);
         let out = seed_output(seed);
         let mask = block_mask(pivot.block, vec2<i32>(out + radius));
         write_output(out, entry_value(omnigram[tile.first_block + pivot.block][mask_nth_set_bit(mask, rank - pivot.count)]));
         seed_rows[seed.y][out.x] = pivot;
-    }
-    // Clears the thread's part of its seed's histogram for the next tile,
-    // now that it's done with it: only its seed's half of each word, which
-    // no other thread reads, so that it needn't wait for the seed it shares
-    // the words with.
-    let others = ~(((1u << HALF_BITS) - 1u) << (seed_index % 2u * HALF_BITS));
-    for (var j = 0u; j < MAX_PER_PART; j++) {
-        let block = part_start + j;
-        if block >= part_end {
-            break;
-        }
-        atomicAnd(&histograms[tile.first_block + block][seed_index / 2u], others);
     }
     workgroupBarrier();
 
