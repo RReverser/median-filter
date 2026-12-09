@@ -243,6 +243,30 @@ runs anything slower than five seconds only once:
 RUSTFLAGS="-C target-cpu=native" cargo bench --bench median_bench --features median-filter-dev/itk -- --quick itk
 ```
 
+`pnpm bench:native` times this crate alone at several revisions, in ABBA
+order, at the thread counts given, which shows how a change scales with
+cores. It checks each revision out under `target/compare` and builds it
+into a small program that filters the same image, so any revision can be
+timed, and prints and saves every run as it ends. Each case runs once to
+warm up before it is timed, so that what a revision does only on first use,
+such as a browser compiling its code or growing memory for its buffers,
+counts against no case. Thread counts above the cores the system keeps
+running time threads waiting for a parked core: Windows parks low-power
+cores under its balanced plans, which the `Parking Status` counters of
+`Processor Information` show. A kind such as
+`rgba8/strips` filters through `MedianFilter::strips` instead, filling each
+strip the filter asks for with the image's next rows, as a decoder would,
+and reading every finished row, as an encoder would; `rgba16` is the 16-bit
+RGBA kind. `--chrome` builds each revision for Emscripten and runs it in
+headless Chrome through emrun instead, as the Emscripten tests do, after
+loading Emscripten's environment. A kind such as
+`rgba8@300` filters the image's left 300 columns, which leave fewer columns
+of tiles than most machines have threads:
+
+```bash
+pnpm bench:native --revs main,HEAD --threads 4,20 --kinds rgba8/strips,gray16/strips,rgba8@300 --native
+```
+
 The benchmarks run in headless Chrome as well, with the C++ reference built
 by Emscripten, as for the tests. Criterion saves its results in the
 browser's origin private file system, in Chrome's profile in `/tmp`, and
