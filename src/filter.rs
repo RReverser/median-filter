@@ -371,22 +371,24 @@ impl MedianFilter {
         } else {
             0..0
         };
+        let planes: &mut [_; N] = buffers
+            .input
+            .first_chunk_mut()
+            .expect("a plane per channel");
         let kept_end = if kept.is_empty() {
             image_rows.start
         } else {
             let start = (kept.start - held.rows.start) * image_cols.len();
-            for plane in &mut buffers.input[..N] {
+            for plane in &mut *planes {
                 plane.copy_within(start..start + kept.len() * image_cols.len(), 0);
             }
             kept.end
         };
         {
             let start = (kept_end - image_rows.start) * image_cols.len();
-            let mut planes = buffers.input.iter_mut();
-            let mut planes: [_; N] = array::from_fn(|_| {
-                planes.next().expect("a plane per channel")[start..plane_len]
-                    .chunks_exact_mut(image_cols.len())
-            });
+            let mut planes = planes
+                .each_mut()
+                .map(|plane| plane[start..plane_len].chunks_exact_mut(image_cols.len()));
             for y in kept_end..image_rows.end {
                 let values = planes
                     .each_mut()
@@ -406,7 +408,7 @@ impl MedianFilter {
         // Where the bordered image's rows and columns start in a plane.
         let above = image_rows.start + radius - tile_rows.start;
         let before = image_cols.start + radius - tile_cols.start;
-        for (k, plane) in buffers.input[..N].iter().enumerate() {
+        for (k, plane) in zip(first.., &*planes) {
             let plane = &plane[..plane_len];
             let input_tile = PaddedView::new(View::new(plane, image_cols.len()), radius).sub(
                 radius - above..radius - above + tile_rows.len(),
@@ -414,7 +416,7 @@ impl MedianFilter {
             );
             let (has_previous_tile, has_next_tile) = (rows.start > 0, tile.has_next());
             let clip = self.clip(tile);
-            let (output, forwarded) = tile.channel(first + k);
+            let (output, forwarded) = tile.channel(k);
             // Each channel forwards its own row from tile to tile.
             mem::swap(&mut scratch.filter.forwarded, forwarded);
             let ordinal = Omnigram::transform(input_tile, &mut scratch.tile, arch);
@@ -1163,10 +1165,9 @@ fn split_channels<P: Pixel<Subpixel: OrdinalType>, const N: usize>(
     if const { P::CHANNEL_COUNT == 4 && size_of::<P::Subpixel>() == 1 } && first == 0 {
         // Each pixel as a word, read whole: a vectorized loop that skipped
         // alpha would leave its last pixels to a scalar one.
-        let pixels = &bytemuck::cast_slice::<_, u32>(pixels)[..len];
         let mut planes = planes.map(bytemuck::cast_slice_mut::<_, u8>);
-        for j in 0..len {
-            let word = u32::from_le(pixels[j]);
+        for (j, &word) in bytemuck::cast_slice::<_, u32>(pixels).iter().enumerate() {
+            let word = u32::from_le(word);
             for (k, plane) in planes.iter_mut().enumerate() {
                 #[expect(clippy::cast_possible_truncation, reason = "the channel's byte")]
                 {
@@ -1176,11 +1177,10 @@ fn split_channels<P: Pixel<Subpixel: OrdinalType>, const N: usize>(
         }
         return;
     }
-    let pixels = &pixels[..len * channels];
     with_first(first, |first| {
-        for j in 0..len {
-            for (k, plane) in planes.iter_mut().enumerate() {
-                plane[j] = pixels[j * channels + first + k];
+        for (j, pixel) in pixels.chunks_exact(channels).enumerate() {
+            for (plane, &value) in zip(&mut planes, &pixel[first..][..N]) {
+                plane[j] = value;
             }
         }
     });
@@ -1223,23 +1223,24 @@ fn join_channels<P: Pixel<Subpixel: OrdinalType>, const N: usize>(
     if const { P::CHANNEL_COUNT == 4 && size_of::<P::Subpixel>() == 1 } && first == 0 {
         // Each pixel as a word, with the planes' bytes in place of the
         // group's, which vectorizes without shuffles.
-        let pixels = &mut bytemuck::cast_slice_mut::<_, u32>(pixels)[..len];
         let planes = planes.map(bytemuck::cast_slice::<_, u8>);
         let kept = u32::MAX << (8 * N);
-        for j in 0..len {
-            let mut word = u32::from_le(pixels[j]) & kept;
+        for (j, pixel) in bytemuck::cast_slice_mut::<_, u32>(pixels)
+            .iter_mut()
+            .enumerate()
+        {
+            let mut word = u32::from_le(*pixel) & kept;
             for (k, plane) in planes.iter().enumerate() {
                 word |= u32::from(plane[j]) << (8 * k);
             }
-            pixels[j] = word.to_le();
+            *pixel = word.to_le();
         }
         return;
     }
-    let pixels = &mut pixels[..len * channels];
     with_first(first, |first| {
-        for j in 0..len {
-            for (k, plane) in planes.iter().enumerate() {
-                pixels[j * channels + first + k] = plane[j];
+        for (j, pixel) in pixels.chunks_exact_mut(channels).enumerate() {
+            for (value, plane) in zip(&mut pixel[first..][..N], &planes) {
+                *value = plane[j];
             }
         }
     });
