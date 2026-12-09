@@ -104,7 +104,8 @@ use image::{ImageBuffer, Pixel};
 use std::cmp::min;
 use std::error::Error;
 use std::fmt::{self, Debug};
-use std::ops::{Deref, DerefMut, Range};
+use std::mem;
+use std::ops::DerefMut;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 
@@ -293,12 +294,10 @@ impl MedianFilter {
         width: u32,
         height: u32,
     ) -> StripFilter<P> {
-        let (width, height) = (width as usize, height as usize);
         StripFilter {
-            driver: self.strip_driver::<P>(width, height),
-            height,
-            given: 0,
+            driver: self.strip_driver::<P>(width as usize, height as usize),
             finished: 0,
+            lent: 0,
         }
     }
 }
@@ -317,9 +316,13 @@ impl MedianFilter {
 /// # fn decode(_: &mut [u8]) {}
 /// # fn encode(_: &[u8]) {}
 /// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480);
-/// while let Some(mut strip) = filter.next_strip() {
-///     decode(&mut strip);
-///     for row in strip.commit().wait().rows() {
+/// loop {
+///     let strip = filter.next_strip();
+///     if strip.is_empty() {
+///         break;
+///     }
+///     decode(strip);
+///     for row in filter.commit().wait().rows() {
 ///         encode(row);
 ///     }
 /// }
@@ -327,107 +330,105 @@ impl MedianFilter {
 /// ```
 pub struct StripFilter<P: Pixel> {
     driver: Box<dyn filter::StripDriver<P::Subpixel>>,
-    height: usize,
-    /// Rows of the image given so far, and rows returned as final so far.
-    given: usize,
+    /// Rows from the top of the image that are final and returned, or given
+    /// up by a commit dropped before it completed.
     finished: usize,
+    /// Rows `next_strip` lent out after those given, until they're
+    /// committed.
+    lent: usize,
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
-    /// The next strip to fill with the image's rows, or `None` once every
-    /// row has been given. A strip holds whole rows of pixels; its length
-    /// says how many.
-    pub fn next_strip(&mut self) -> Option<StripMut<'_, P>> {
-        let rows = self.strip_len(self.given);
+    /// The subpixels of the next strip to fill with the image's rows: those
+    /// after any it lent out already. A strip holds whole rows of pixels;
+    /// its length says how many. Fill it, then [`commit`](Self::commit) it.
+    ///
+    /// Empty once every row has been given, or until the rows lent out are
+    /// committed: the filter lends out at most one of its strips at a time,
+    /// in two parts where its buffer wraps around.
+    pub fn next_strip(&mut self) -> &mut [P::Subpixel] {
+        let first = self.driver.arrived() + self.lent;
+        let rows = self.strip_len(first);
         if rows == 0 {
-            return None;
+            return &mut [];
         }
-        let capacity = self.driver.buffer_rows();
-        debug_assert!(
-            self.given + rows <= self.finished + capacity,
-            "the strip fits beside rows the filter still needs"
-        );
-        Some(StripMut { filter: self, rows })
+        // The rows the strip overwrites must be final first. They are once
+        // the last commit has completed; if it was dropped before then, this
+        // waits for them, spinning.
+        let needed = self.overwritten(first + rows);
+        if self.finished < needed {
+            let cx = Context::from_waker(Waker::noop());
+            filter::spin_until(|| {
+                self.driver
+                    .poll_final(needed, cx.waker())
+                    .is_ready()
+                    .then_some(())
+            });
+            self.finished = needed;
+        }
+        self.lent += rows;
+        self.driver.rows_mut(first, rows)
     }
 
-    /// Rows of the strip from the image's row `y`: at most what the filter
-    /// asks for, and none past the image's end or the buffer's.
+    /// Hands the rows [`Self::next_strip`] lent out to the filter, which
+    /// starts on whatever it can filter now. Returns a future of the rows
+    /// this makes final, which may be none.
+    #[must_use = "the rows it returns are overwritten by the next strip"]
+    pub fn commit(&mut self) -> Commit<'_, P> {
+        self.driver.arrive(mem::take(&mut self.lent));
+        Commit { filter: Some(self) }
+    }
+
+    /// Rows of a strip from the image's row `y`, after those lent out: at
+    /// most what the filter asks for in all, and none past the image's end
+    /// or the buffer's.
     fn strip_len(&self, y: usize) -> usize {
-        if y == self.height {
+        let (height, buffer_rows) = (self.driver.height(), self.driver.buffer_rows());
+        if y == height {
             return 0;
         }
-        let to_end = self.driver.buffer_rows() - self.slot(y);
-        min(min(self.driver.strip_rows(), to_end), self.height - y)
-    }
-
-    /// The buffer's row that holds the image's row `y`.
-    fn slot(&self, y: usize) -> usize {
-        y % self.driver.buffer_rows()
+        let to_end = buffer_rows - y % buffer_rows;
+        let left = self.driver.strip_rows() - self.lent;
+        min(min(left, to_end), height - y)
     }
 }
 
-/// A strip of the image's rows, returned by [`StripFilter::next_strip`].
+impl<P: Pixel> StripFilter<P> {
+    /// Rows from the top of the image that rows of the image up to `end`
+    /// overwrite in the buffer.
+    fn overwritten(&self, end: usize) -> usize {
+        end.saturating_sub(self.driver.buffer_rows())
+    }
+}
+
+/// A future of the rows a [`StripFilter::commit`] makes final.
 ///
-/// It dereferences to the rows' subpixels: fill them, then
-/// [`commit`](Self::commit) it.
-pub struct StripMut<'a, P: Pixel> {
-    filter: &'a mut StripFilter<P>,
-    rows: usize,
-}
-
-impl<'a, P: Pixel<Subpixel: OrdinalType> + 'static> StripMut<'a, P> {
-    /// Starts filtering what the rows given so far allow, and returns the
-    /// rows of the image this makes final, which may be none, once they are.
-    #[must_use = "the rows it returns are overwritten by the next strip"]
-    pub fn commit(self) -> Commit<'a, P> {
-        let filter = self.filter;
-        filter.given += self.rows;
-        filter.driver.arrive(self.rows);
-        // The rows the next strip overwrites must be final, and returned.
-        let next = filter.strip_len(filter.given);
-        let needed = (filter.given + next).saturating_sub(filter.driver.buffer_rows());
-        Commit {
-            first: filter.finished,
-            needed,
-            filter: Some(filter),
-        }
-    }
-}
-
-/// The rows of the image a [`StripMut::commit`] makes final, once they are:
-/// a future, which [`Commit::wait`] blocks on.
-///
-/// Dropped before it's ready, it waits for them, spinning.
+/// Await it, or block on it with [`Commit::wait`]. Dropping it gives up
+/// those rows.
 pub struct Commit<'a, P: Pixel> {
-    /// The filter, until it's ready.
+    /// The filter, until the future completes.
     filter: Option<&'a mut StripFilter<P>>,
-    first: usize,
-    needed: usize,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl<'a, P: Pixel> Commit<'a, P> {
     /// Blocks until the rows are final, and returns them.
     ///
     /// Not available in the browser, whose main thread can't block: await
     /// the future there instead.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[must_use = "the rows it returns are overwritten by the next strip"]
     pub fn wait(mut self) -> Finished<'a, P> {
         // On a thread of the Rayon pool the filter runs on, blocking could
         // deadlock if the pool has no other thread, so it spins, running the
         // filter's tasks itself meanwhile.
         if rayon::current_thread_index().is_some() {
-            return self.spin();
+            let mut cx = Context::from_waker(Waker::noop());
+            return filter::spin_until(|| match Pin::new(&mut self).poll(&mut cx) {
+                Poll::Ready(finished) => Some(finished),
+                Poll::Pending => None,
+            });
         }
         pollster::block_on(self)
-    }
-
-    fn spin(&mut self) -> Finished<'a, P> {
-        let mut cx = Context::from_waker(Waker::noop());
-        filter::spin_until(|| match Pin::new(&mut *self).poll(&mut cx) {
-            Poll::Ready(finished) => Some(finished),
-            Poll::Pending => None,
-        })
     }
 }
 
@@ -437,67 +438,45 @@ impl<'a, P: Pixel> Future for Commit<'a, P> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let filter = this.filter.as_mut().expect("polled once ready");
-        let finished = ready!(filter.driver.poll_final(this.needed, cx.waker()));
+        // The rows the next strip overwrites, in both its parts, must be
+        // final, and returned.
+        let (given, height) = (filter.driver.arrived(), filter.driver.height());
+        let needed = filter.overwritten(given + min(filter.driver.strip_rows(), height - given));
+        let finished = ready!(filter.driver.poll_final(needed, cx.waker()));
         let filter = this.filter.take().expect("polled once ready");
-        filter.finished = finished;
+        let first = mem::replace(&mut filter.finished, finished);
+        let filter = &*filter;
         Poll::Ready(Finished {
-            rows: this.first..finished,
-            filter,
+            runs: filter.driver.rows(first..finished),
+            row_len: filter.driver.row_len(),
         })
     }
 }
 
-impl<P: Pixel> Drop for Commit<'_, P> {
-    fn drop(&mut self) {
-        // The next strip overwrites rows that must be final first.
-        if self.filter.is_some() {
-            self.spin();
-        }
-    }
-}
-
-impl<P: Pixel<Subpixel: OrdinalType> + 'static> Deref for StripMut<'_, P> {
-    type Target = [P::Subpixel];
-
-    fn deref(&self) -> &Self::Target {
-        let filter = &self.filter;
-        filter.driver.rows(filter.slot(filter.given), self.rows)
-    }
-}
-
-impl<P: Pixel<Subpixel: OrdinalType> + 'static> DerefMut for StripMut<'_, P> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        let first = self.filter.slot(self.filter.given);
-        self.filter.driver.rows_mut(first, self.rows)
-    }
-}
-
-/// The rows a [`StripMut::commit`] made final, which its [`Commit`]
+/// The rows a [`StripFilter::commit`] made final, which its [`Commit`]
 /// resolves to.
 pub struct Finished<'a, P: Pixel> {
-    filter: &'a StripFilter<P>,
-    rows: Range<usize>,
+    /// The rows' subpixels, in two runs where the filter's buffer wraps
+    /// around.
+    runs: [&'a [P::Subpixel]; 2],
+    row_len: usize,
 }
 
-impl<P: Pixel<Subpixel: OrdinalType> + 'static> Finished<'_, P> {
+impl<P: Pixel> Finished<'_, P> {
     /// The rows' subpixels as at most two slices, split where the filter's
     /// buffer wraps around.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn runs(&self) -> impl Iterator<Item = &[P::Subpixel]> {
-        let (filter, first) = (self.filter, self.filter.slot(self.rows.start));
-        let len = self.rows.len();
-        let before_end = min(len, filter.driver.buffer_rows() - first);
-        [(first, before_end), (0, len - before_end)]
-            .into_iter()
-            .filter(|&(_, count)| count > 0)
-            .map(move |(first, count)| filter.driver.rows(first, count))
+        self.runs.into_iter().filter(|run| !run.is_empty())
     }
 
     /// Each row's subpixels, top to bottom.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[P::Subpixel]> {
-        let filter = self.filter;
-        self.rows
-            .clone()
-            .map(move |y| filter.driver.rows(filter.slot(y), 1))
+    pub fn rows(&self) -> impl Iterator<Item = &[P::Subpixel]> {
+        // An image without columns has rows without subpixels, all of them
+        // in empty runs, which hold no rows of any length.
+        let row_len = self.row_len.max(1);
+        self.runs
+            .into_iter()
+            .flat_map(move |run| run.chunks_exact(row_len))
     }
 }

@@ -160,9 +160,13 @@ macro_rules! compare {
                 decode_rows(format, &file, channels, row_len, |decode| {
                     let mut filter = filter.strips::<P>(width, height);
                     let mut total = 0;
-                    while let Some(mut strip) = filter.next_strip() {
-                        decode(&mut strip);
-                        total += strip.commit().wait().rows().map(sum).sum::<u64>();
+                    loop {
+                        let strip = filter.next_strip();
+                        if strip.is_empty() {
+                            break;
+                        }
+                        decode(strip);
+                        total += filter.commit().wait().rows().map(sum).sum::<u64>();
                     }
                     total
                 })

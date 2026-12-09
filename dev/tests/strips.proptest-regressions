@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 90dc53259cb424017fc32100aece26a5ec6d7542979c6677c32c4ade04f06b6e # shrinks to Luma8Args = Luma8Args { arg0: (1, 160, 0), radius: 0 }
+cc 939b3b04af5dc784c17752b03d738835607cd5fdebe3b2c69b1fa5410546c799 # shrinks to Luma16Args = Luma16Args { arg0: (1, 238, 0), radius: 0 }
+cc 97753949e7ab8b114fe3b6990b90e635e6eabe9c5c7113c0dbbcc0ac71738daf # shrinks to Rgba8Args = Rgba8Args { arg0: (1, 165, 0), radius: 0 }
