@@ -171,6 +171,89 @@ fn put_rows(
     context.put_image_data(&image, 0.0, f64::from(y))
 }
 
+/// Filters `frame`, a `VideoFrame` such as `ImageDecoder` decodes, as
+/// `percentileFilter` does an `ImageData`, and returns a new `ImageBitmap`.
+///
+/// Converts a strip of rows at a time to RGBA with `copyTo`, straight into
+/// the module's memory, and puts the rows each strip finishes into a canvas
+/// with `putImageData`, so the whole image is never in RGBA but in the
+/// canvas. Decode `frame` with `premultiplyAlpha: 'none'`.
+///
+/// # Errors
+///
+/// Throws as `percentileFilter` does, and if `copyTo` does.
+#[wasm_bindgen(js_name = percentileFilterFrame)]
+#[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+pub async fn percentile_filter_frame(
+    frame: JsValue,
+    radius: u32,
+    percentile: f32,
+) -> Result<ImageBitmap, JsValue> {
+    let get = |object: &JsValue, key: &str| js_sys::Reflect::get(object, &key.into());
+    let int = |object: &JsValue, key: &str| -> Result<u32, JsValue> {
+        #[expect(clippy::cast_possible_truncation, reason = "a size or position")]
+        #[expect(clippy::cast_sign_loss, reason = "a size or position")]
+        Ok(get(object, key)?.as_f64().unwrap_or_default() as u32)
+    };
+    let filter = filter(radius, percentile)?;
+    let visible = get(&frame, "visibleRect")?;
+    let (x, top) = (int(&visible, "x")?, int(&visible, "y")?);
+    let (width, height) = (int(&visible, "width")?, int(&visible, "height")?);
+    let copy_to: js_sys::Function = get(&frame, "copyTo")?.unchecked_into();
+    let canvas = OffscreenCanvas::new(width, height)?;
+    let context: OffscreenCanvasRenderingContext2d = canvas
+        .get_context("2d")?
+        .ok_or_else(|| JsError::new("could not make a 2D canvas"))?
+        .unchecked_into();
+    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+    let row_len = width * 4;
+    // A layout of rows of the image's width, without padding.
+    let plane = js_sys::Object::new();
+    js_sys::Reflect::set(&plane, &"offset".into(), &0.into())?;
+    js_sys::Reflect::set(&plane, &"stride".into(), &row_len.into())?;
+    let layout = js_sys::Array::of1(&plane);
+
+    let mut strips = filter.strips::<Rgba<u8>>(width, height);
+    // The next row to read, and to write: rows finish in order.
+    let (mut given, mut at) = (0, 0);
+    while let Some(mut strip) = strips.next_strip() {
+        #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
+        let rows = (strip.len() / row_len as usize) as u32;
+        let rect = js_sys::Object::new();
+        for (key, value) in [
+            ("x", x),
+            ("y", top + given),
+            ("width", width),
+            ("height", rows),
+        ] {
+            js_sys::Reflect::set(&rect, &key.into(), &value.into())?;
+        }
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"rect".into(), &rect)?;
+        js_sys::Reflect::set(&options, &"layout".into(), &layout)?;
+        js_sys::Reflect::set(&options, &"format".into(), &"RGBA".into())?;
+        // A view of the strip in the module's memory, which `copyTo` fills
+        // while this waits, and nothing else touches. Of its buffer now, as
+        // the memory may have grown since.
+        #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &memory.buffer(),
+            strip.as_mut_ptr() as u32,
+            strip.len() as u32,
+        );
+        let copied: js_sys::Promise = copy_to.call2(&frame, &view, &options)?.unchecked_into();
+        wasm_bindgen_futures::JsFuture::from(copied).await?;
+        given += rows;
+        for run in strip.commit().runs() {
+            #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
+            let rows = (run.len() / row_len as usize) as u32;
+            put_rows(&context, width, at, rows, run)?;
+            at += rows;
+        }
+    }
+    canvas.transfer_to_image_bitmap()
+}
+
 /// A size or position as WebGL takes it.
 fn gl_int(value: u32) -> i32 {
     i32::try_from(value).expect("within WebGL's limits")

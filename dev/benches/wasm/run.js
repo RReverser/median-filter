@@ -2,7 +2,7 @@
 //
 // Usage, from the repository root, after `pnpm build`:
 //
-//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--rounds <n>] [--runs <n>] [--radii <r,...>]
+//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--format png|jpeg] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
 // from a canvas to a canvas through RGBA `ImageData`, and prints the median
@@ -15,7 +15,9 @@
 // is timed the same way in ABBA order, `--rounds` times, and the ratio of the
 // two printed, with whether their outputs match. With `--sources`, the same
 // build is timed giving `percentileFilter` each of the sources `index.html`
-// lists in turn, the same way, and each compared with the first.
+// lists in turn, the same way, and each compared with the first. With
+// `--format jpeg`, the image is encoded as a JPEG first, and all of them
+// given that.
 //
 // Each build is timed in a browser of its own, opened and closed in turn, so
 // that the builds' thread pools never share the processor. Needs the
@@ -33,6 +35,7 @@ const { values: options } = parseArgs({
     rounds: { type: 'string', default: '1' },
     runs: { type: 'string', default: '5' },
     radii: { type: 'string', default: '3,5,10,25,50,100' },
+    format: { type: 'string', default: 'png' },
   },
 });
 const rounds = Number(options.rounds);
@@ -88,7 +91,13 @@ const visit = async (build) => {
     console.log('page error:', error.message);
     browser.close();
   });
-  const query = new URLSearchParams({ root: build.root, source: build.source, radii: options.radii, runs: options.runs });
+  const query = new URLSearchParams({
+    root: build.root,
+    source: build.source,
+    format: options.format,
+    radii: options.radii,
+    runs: options.runs,
+  });
   await page.goto(`${server.origin}/dev/benches/wasm/index.html?${query}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 30 * 60 * 1000 })

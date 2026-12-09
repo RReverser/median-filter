@@ -6,15 +6,19 @@
 </script>
 <script type="module">
   // Times the filter from the `js/index.js` under `?root=` on
-  // `dev/examples/rincon.png`, `?runs=` times after one to warm up at each
+  // `dev/examples/rincon.png`, or with `?format=jpeg` that encoded as a JPEG
+  // first, `?runs=` times after one to warm up at each
   // radius in `?radii=`, the same way a page calls it: through its worker,
   // from a canvas holding the image to another holding the result. With
   // `?source=imagedata`, the whole image is read with `getImageData` and
   // given to `percentileFilter`, and its result put with `putImageData`. With
   // `?source=bitmap`, the image is given as an `ImageBitmap`, which the
   // worker reads a strip at a time, and its result drawn; with
-  // `?source=webgl`, read through WebGL. A page times one build, so that no
-  // other build's thread pool competes for the processor; see `run.js`.
+  // `?source=webgl`, read through WebGL. With `?source=blob`, the PNG file
+  // itself is given, as a `Blob`, which takes decoding it as well; with
+  // `?source=decoder`, decoded with `ImageDecoder`. A page times one build,
+  // so that no other build's thread pool competes for the processor; see
+  // `run.js`.
   try {
     const params = new URLSearchParams(location.search);
     const radii = params.get('radii').split(',').map(Number);
@@ -22,7 +26,15 @@
     const source = params.get('source') ?? 'imagedata';
     const { default: percentileFilter } = await import(`${params.get('root')}js/index.js`);
 
-    const bitmap = await createImageBitmap(await (await fetch('/dev/examples/rincon.png')).blob());
+    let blob = await (await fetch('/dev/examples/rincon.png')).blob();
+    if (params.get('format') === 'jpeg') {
+      const png = await createImageBitmap(blob);
+      const canvas = new OffscreenCanvas(png.width, png.height);
+      canvas.getContext('2d').drawImage(png, 0, 0);
+      png.close();
+      blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+    }
+    const bitmap = await createImageBitmap(blob);
     const { width, height } = bitmap;
     const input = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     input.drawImage(bitmap, 0, 0);
@@ -39,6 +51,16 @@
       },
       async webgl(radius) {
         const result = await percentileFilter(bitmap, radius, 0.5, { webgl: true });
+        output.drawImage(result, 0, 0);
+        result.close();
+      },
+      async blob(radius) {
+        const result = await percentileFilter(blob, radius);
+        output.drawImage(result, 0, 0);
+        result.close();
+      },
+      async decoder(radius) {
+        const result = await percentileFilter(blob, radius, 0.5, { decoder: true });
         output.drawImage(result, 0, 0);
         result.close();
       },
