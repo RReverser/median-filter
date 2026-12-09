@@ -263,8 +263,7 @@ impl<O: OrdinalType> Pivots<'_, O> {
         let vectors = counts.len();
         // The span arrays are filled by loops rather than `array::map`, which
         // LLVM can leave out of line, and sliced to exactly `vectors` up
-        // front, as are the values, so that indexing them all by vector
-        // needs no bounds checks.
+        // front, so that indexing them by vector needs no bounds checks.
         let mut vector_spans = [(&[][..], &[][..]); K];
         for (slot, (leaving, entering)) in zip(&mut vector_spans, spans) {
             *slot = (
@@ -272,11 +271,9 @@ impl<O: OrdinalType> Pivots<'_, O> {
                 &entering.as_chunks().0[..vectors],
             );
         }
-        let values = &values[..vectors];
         // Fills the span arrays until they are overwritten.
         let placeholder = [O::Stored::default(); N];
-        for vector in 0..vectors {
-            let (count, value) = (&mut counts[vector], &values[vector]);
+        for (vector, (count, value)) in zip(counts, values).enumerate() {
             let mut spans = [(&placeholder, &placeholder); K];
             for (slot, (leaving, entering)) in zip(&mut spans, vector_spans) {
                 debug_assert!(vector < leaving.len() && vector < entering.len());
@@ -443,9 +440,10 @@ impl VectorUpdate<64> for ByteLanes {
         let change = Native::default().byte_count_changes(&value, span_bytes::<O, 64, K>(spans));
         // Widened by halves: `wide` has no wider vectors to widen into.
         let [low, high]: [i8x32; 2] = bytemuck::must_cast(change);
-        let changes: [u16x32; 2] = bytemuck::must_cast([i16x32::from(low), i16x32::from(high)]);
-        let counts: [u16x32; 2] = bytemuck::must_cast(*count);
-        *count = bytemuck::must_cast([counts[0] + changes[0], counts[1] + changes[1]]);
+        let [low_change, high_change]: [u16x32; 2] =
+            bytemuck::must_cast([i16x32::from(low), i16x32::from(high)]);
+        let [low_count, high_count]: [u16x32; 2] = bytemuck::must_cast(*count);
+        *count = bytemuck::must_cast([low_count + low_change, high_count + high_change]);
     }
 }
 
