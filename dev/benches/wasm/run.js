@@ -2,13 +2,14 @@
 //
 // Usage, from the repository root, after `pnpm build`:
 //
-//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--format png|jpeg] [--rounds <n>] [--runs <n>] [--radii <r,...>]
+//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--format png|jpeg] [--context 2d] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
-// from a canvas to a canvas through RGBA `ImageData`, and prints the median
-// time at each radius, and the most memory the page's renderer process held:
-// its peak resident set, from a memory dump of Chrome's, with the page's own
-// memory and its workers', their JavaScript, Wasm and canvases. Each visit to
+// as RGBA `ImageData` read from a canvas, drawn into another, and prints the
+// median time at each radius, and the most memory the page's renderer process
+// held: its peak resident set, from a memory dump of Chrome's, with the
+// page's own memory and its workers', their JavaScript, Wasm and 2D canvases,
+// but not what WebGL holds in the GPU process. Each visit to
 // the page runs in a browser of its own, so that the peak is the page's
 // alone, and times `--runs` runs at each radius, after one to warm up. With
 // `--baseline`, a checkout of another revision, after its own `pnpm build`,
@@ -17,7 +18,8 @@
 // build is timed giving `percentileFilter` each of the sources `index.html`
 // lists in turn, the same way, and each compared with the first. With
 // `--format jpeg`, the image is encoded as a JPEG first, and all of them
-// given that.
+// given that. With `--context 2d`, a filter that draws into a canvas is given
+// one with a 2D context, rather than the context it would pick.
 //
 // Each build is timed in a browser of its own, opened and closed in turn, so
 // that the builds' thread pools never share the processor. Needs the
@@ -36,6 +38,7 @@ const { values: options } = parseArgs({
     runs: { type: 'string', default: '5' },
     radii: { type: 'string', default: '3,5,10,25,50,100' },
     format: { type: 'string', default: 'png' },
+    context: { type: 'string', default: '' },
   },
 });
 const rounds = Number(options.rounds);
@@ -95,6 +98,7 @@ const visit = async (build) => {
     root: build.root,
     source: build.source,
     format: options.format,
+    context: options.context,
     radii: options.radii,
     runs: options.runs,
   });

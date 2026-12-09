@@ -8,8 +8,10 @@
   // Times the filter from the `js/index.js` under `?root=` on
   // `dev/examples/rincon.png`, or on that encoded as a JPEG with
   // `?format=jpeg`. At each radius in `?radii=`, it warms up once, then
-  // times `?runs=` runs. Each run filters the image as a page would, putting
-  // the rows it yields into an output canvas. `?source=` picks the input:
+  // times `?runs=` runs. Each run filters the image as a page would, into
+  // an output canvas, through the context the filter picks for it, or a 2D
+  // one with `?context=2d`. Each run ends by reading a pixel back, so that
+  // drawing the browser defers is timed too. `?source=` picks the input:
   //
   // - `imagedata`: the whole image, read from a canvas with `getImageData`,
   //   given to the default export.
@@ -40,29 +42,26 @@
     const { width, height } = bitmap;
     const input = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     input.drawImage(bitmap, 0, 0);
-    const output = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-    // Puts what `percentileFilter` gives for `image` into the output: the
-    // rows it yields, or what it resolves to, from a baseline checkout from
-    // before it yielded rows.
+    // The output, and what reads a pixel of it back.
+    const output = new OffscreenCanvas(width, height);
+    if (params.get('context') === '2d') output.getContext('2d');
+    let readPixel;
+    // Has `percentileFilter` draw `image` into the output.
     const draw = (percentileFilter, image) => {
       if (!percentileFilter) throw new Error(`${source} is unavailable in this browser`);
       return async (radius) => {
-        const result = percentileFilter(typeof image === 'function' ? image() : image, radius);
-        if (Symbol.asyncIterator in result) {
-          let y = 0;
-          for await (const rows of result) {
-            output.putImageData(rows, 0, y);
-            y += rows.height;
-          }
-        } else {
-          const whole = await result;
-          if (whole instanceof ImageData) output.putImageData(whole, 0, 0);
-          else output.drawImage(whole, 0, 0), whole.close();
+        await percentileFilter(typeof image === 'function' ? image() : image, output, radius);
+        if (!readPixel) {
+          const gl = output.getContext('webgl2');
+          const pixel = new Uint8Array(4);
+          readPixel = gl
+            ? () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
+            : () => output.getContext('2d').getImageData(0, 0, 1, 1);
         }
+        readPixel();
       };
     };
     const filter = {
-      // Through the default export, which a baseline checkout has too.
       imagedata: () => draw(filters.default, () => input.getImageData(0, 0, width, height)),
       bitmap: () => draw(filters.percentileFilterCanvas, bitmap),
       webgl: () => draw(filters.percentileFilterWebGl, bitmap),
@@ -75,7 +74,9 @@
       // The warm-up's output, hashed (FNV-1a), to compare builds by.
       let hash = 0x811c9dc5;
       await filter(radius);
-      for (const value of output.getImageData(0, 0, width, height).data) {
+      const pixels = new OffscreenCanvas(width, height).getContext('2d');
+      pixels.drawImage(output, 0, 0);
+      for (const value of pixels.getImageData(0, 0, width, height).data) {
         hash = Math.imul(hash ^ value, 0x01000193);
       }
       const times = [];
