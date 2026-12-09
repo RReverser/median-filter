@@ -1,8 +1,8 @@
-//! `StripFilter` gives the same pixels as `percentile_filter_with_edges` on
+//! `MedianFilter::strips` gives the same pixels as `MedianFilter::apply` on
 //! the whole image, with either edges, whatever the strips' height.
 
 use image::{ImageBuffer, Luma, Pixel, Rgba};
-use median_filter::{Edges, StripFilter, percentile_filter_with_edges};
+use median_filter::{Edges, MedianFilter};
 use proptest::prelude::*;
 use proptest::property_test;
 use rand::rngs::SmallRng;
@@ -20,21 +20,20 @@ macro_rules! check {
         let pixels = (0..len).map(|_| random.random::<$C>()).collect::<Vec<_>>();
         let row_len = width as usize * usize::from(P::CHANNEL_COUNT);
         for edges in [Edges::Zero, Edges::Clip] {
+            let filter = MedianFilter::new(radius).unwrap().edges(edges);
             let mut expected =
                 ImageBuffer::<P, _>::from_vec(width, height, pixels.clone()).unwrap();
-            percentile_filter_with_edges(&mut expected, radius, 0.5, edges).unwrap();
+            filter.apply(&mut expected);
 
-            let mut filter =
-                StripFilter::<P>::new(width, height, radius, 0.5, edges, strip_rows).unwrap();
+            let mut filter = filter.strips::<P>(width, height, strip_rows);
             let mut given = 0;
             let mut actual = Vec::with_capacity(len);
             while let Some(mut strip) = filter.next_strip() {
                 let n = strip.len();
                 strip.copy_from_slice(&pixels[given..given + n]);
                 given += n;
-                let finished = strip.commit();
-                assert_eq!(finished.first_row() * row_len, actual.len());
-                for row in finished.rows() {
+                for row in strip.commit().rows() {
+                    assert_eq!(row.len(), row_len);
                     actual.extend_from_slice(row);
                 }
             }

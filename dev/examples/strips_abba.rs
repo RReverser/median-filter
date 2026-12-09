@@ -1,4 +1,5 @@
-//! Times `StripFilter` against `percentile_filter` of the whole image on
+//! Times `MedianFilter::strips` against `MedianFilter::apply` to the whole
+//! image on
 //! `rincon.png`, in ABBA order, and the peak memory each allocates.
 //!
 //! Whole image: the decoded image is copied into a buffer of its own, as a
@@ -7,7 +8,7 @@
 //!
 //! Run with `cargo run --release --example strips_abba [strip rows] [rounds]`.
 
-use median_filter::{Edges, StripFilter, percentile_filter};
+use median_filter::MedianFilter;
 use peak_alloc::PeakAlloc;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -42,14 +43,15 @@ macro_rules! compare {
         let row_len = image.as_raw().len() / height as usize;
         let strip_rows = $strip_rows;
         for radius in [3, 5, 10, 25, 50, 100] {
+            let filter = MedianFilter::new(radius).unwrap();
             let a = || {
                 let mut copy = image.clone();
 
-                percentile_filter(&mut copy, radius, 0.5).unwrap();
+                filter.apply(&mut copy);
                 copy.chunks(row_len).map(sum).sum::<u64>()
             };
             let b = || {
-                let mut filter = StripFilter::<$P>::new(width, height, radius, 0.5, Edges::Zero, strip_rows).unwrap();
+                let mut filter = filter.strips::<$P>(width, height, strip_rows);
                 let mut given = 0;
                 let mut total = 0;
                 while let Some(mut strip) = filter.next_strip() {

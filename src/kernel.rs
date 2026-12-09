@@ -5,6 +5,7 @@ use crate::MAX_RADIUS;
 use crate::geometry::{CircularRegion, TileCoord, Vec2};
 
 /// Stores the radius-derived geometry shared by all filter tiles.
+#[derive(Clone)]
 pub struct CircularKernel {
     pub radius: usize,
     /// Squared-distance cutoff used to include pixels in the support.
@@ -52,8 +53,9 @@ impl CircularKernel {
             }
         }
 
-        // The kernel shouldn't be a perfect square!
-        debug_assert!(insets[0] > 0);
+        // The kernel shouldn't be a perfect square, but for the single pixel
+        // of radius zero, which filters nothing.
+        debug_assert!(radius == 0 || insets[0] > 0);
 
         // The bounding square, less what each row loses on both sides.
         let support = window_width.pow(2) - 2 * trimmed;

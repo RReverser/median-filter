@@ -1,7 +1,7 @@
 //! With `Edges::Clip`, each pixel gets the value at the percentile of its
 //! window's pixels in the image alone, as a sort of those pixels gives it.
 use image::{ImageBuffer, Luma, Primitive};
-use median_filter::{Edges, FilterError, percentile_filter_with_edges};
+use median_filter::{Edges, MedianFilter};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 
@@ -65,11 +65,11 @@ fn at_percentile<T: Copy>(window: &[T], percentile: f32) -> T {
 /// largest image skips the largest radius, whose windows would take the
 /// test minutes to sort.
 ///
-/// `filter` is `percentile_filter_with_edges` for `T`, whose bound this test
-/// can't name.
+/// `apply` is `MedianFilter::apply` for `T`, whose bound this test can't
+/// name.
 fn check<T: Primitive + std::fmt::Debug>(
     max_level: u32,
-    filter: impl Fn(&mut ImageBuffer<Luma<T>, Vec<T>>, u32, f32, Edges) -> Result<(), FilterError>,
+    apply: impl Fn(&MedianFilter, &mut ImageBuffer<Luma<T>, Vec<T>>),
 ) {
     let sizes: [(u32, u32); 5] = [(1, 1), (5, 3), (37, 23), (23, 140), (300, 211)];
     for (width, height) in sizes {
@@ -84,8 +84,10 @@ fn check<T: Primitive + std::fmt::Debug>(
                 let data = samples::<T>((width * height) as usize, levels, seed);
                 let image = ImageBuffer::<Luma<T>, _>::from_raw(width, height, data).unwrap();
                 let outputs = PERCENTILES.map(|percentile| {
+                    let filter = MedianFilter::new(radius).unwrap();
+                    let filter = filter.percentile(percentile).unwrap().edges(Edges::Clip);
                     let mut output = image.clone();
-                    filter(&mut output, radius, percentile, Edges::Clip).unwrap();
+                    apply(&filter, &mut output);
                     output
                 });
                 for (x, y, _) in image.enumerate_pixels() {
@@ -106,10 +108,10 @@ fn check<T: Primitive + std::fmt::Debug>(
 
 #[test]
 fn bytes_match_the_clipped_window() {
-    check::<u8>(256, percentile_filter_with_edges);
+    check::<u8>(256, MedianFilter::apply);
 }
 
 #[test]
 fn words_match_the_clipped_window() {
-    check::<u16>(65_536, percentile_filter_with_edges);
+    check::<u16>(65_536, MedianFilter::apply);
 }

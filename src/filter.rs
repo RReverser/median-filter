@@ -1,5 +1,6 @@
 use std::any::type_name;
 use std::cmp::{max, min};
+use std::fmt::{self, Debug};
 use std::iter::zip;
 use std::ops::{DerefMut, Range};
 use std::ptr::{self, NonNull};
@@ -20,19 +21,35 @@ use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_TILE_SIDE};
 use crate::view::{PaddedView, Shared, View, ViewMut};
 use crate::{Edges, MAX_RADIUS};
 
-/// Applies the median filter using shared circular-kernel geometry.
+/// A circular-window percentile filter, the median by default, of whole
+/// images or of images that arrive a strip of rows at a time.
+///
+/// [`MedianFilter::new`] takes the radius, [`MedianFilter::percentile`] and
+/// [`MedianFilter::edges`] set the rest, and the same filter can then be
+/// applied to any number of images.
+#[derive(Clone)]
 pub struct MedianFilter {
     kernel: CircularKernel,
     /// Which of each window's values to select, from 0 for the smallest to 1
     /// for the largest.
-    percentile: f32,
+    pub(crate) percentile: f32,
     /// What the windows of pixels near the image's edges hold.
-    edges: Edges,
+    pub(crate) edges: Edges,
+}
+
+impl Debug for MedianFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MedianFilter")
+            .field("radius", &self.kernel.radius)
+            .field("percentile", &self.percentile)
+            .field("edges", &self.edges)
+            .finish()
+    }
 }
 
 impl MedianFilter {
     /// Output tile sides are multiples of this.
-    pub const TILE_SIDE_ALIGNMENT: usize = 8;
+    pub(crate) const TILE_SIDE_ALIGNMENT: usize = 8;
 
     /// Scale of the output tile side, which grows as this times the
     /// two-thirds power of the radius.
@@ -55,16 +72,22 @@ impl MedianFilter {
     const TILE_SIDE_SCALE: usize = 8;
 
     /// Most columns an output tile can have: those a radius of one leaves.
-    pub const MAX_OUTPUT_TILE_COLS: usize =
+    pub(crate) const MAX_OUTPUT_TILE_COLS: usize =
         (MAX_TILE_SIDE - 2) / Self::TILE_SIDE_ALIGNMENT * Self::TILE_SIDE_ALIGNMENT;
 
-    /// Creates a filter configured for `radius`, `percentile` and `edges`.
-    pub fn new(radius: usize, percentile: f32, edges: Edges) -> Self {
+    /// A filter of `radius`, `percentile` and `edges`, which the public
+    /// constructor and setters check.
+    pub(crate) fn with_options(radius: usize, percentile: f32, edges: Edges) -> Self {
         Self {
             kernel: CircularKernel::new(radius),
             percentile,
             edges,
         }
+    }
+
+    /// The radius of the filter's windows.
+    pub(crate) const fn radius(&self) -> usize {
+        self.kernel.radius
     }
 
     /// Which of `tile`'s input pixels are in an image of `width` by `height`,
@@ -209,16 +232,17 @@ impl MedianFilter {
 
     /// A filter of an image of `width` by `height` pixels `P` that arrives,
     /// and is filtered in place, a strip of at most `strip_rows` rows at a
-    /// time; see `StripDriver`.
-    pub fn strips<P: Pixel<Subpixel: OrdinalType> + 'static>(
-        self,
+    /// time; see `StripDriver`. It keeps a copy of this filter.
+    pub(crate) fn strip_driver<P: Pixel<Subpixel: OrdinalType> + 'static>(
+        &self,
         width: usize,
         height: usize,
         strip_rows: usize,
     ) -> Box<dyn StripDriver<P::Subpixel>> {
+        let filter = self.clone();
         match arch::fast_pdep() {
-            Some(arch) => self.strips_with::<P, _>(arch, width, height, strip_rows),
-            None => self.strips_with::<P, _>(Native::default(), width, height, strip_rows),
+            Some(arch) => filter.strips_with::<P, _>(arch, width, height, strip_rows),
+            None => filter.strips_with::<P, _>(Native::default(), width, height, strip_rows),
         }
     }
 
@@ -443,20 +467,19 @@ impl MedianFilter {
         }
     }
 
-    /// Applies the filter to `img` in place.
-    ///
-    /// Treats the image as surrounded by zeros, without copying it into a
-    /// padded one, and selects the value at the filter's percentile. Filters
-    /// each channel on its own, but for alpha, which it leaves alone; see
-    /// `crate::percentile_filter`.
+    /// Applies the filter to `img` in place, without copying it into a padded
+    /// image; see `MedianFilter::apply`.
     #[tracing::instrument(level = "debug", skip_all, fields(P = type_name::<P>()))]
-    pub fn apply<P: Pixel<Subpixel: OrdinalType>, Container: DerefMut<Target = [P::Subpixel]>>(
+    pub(crate) fn apply_image<
+        P: Pixel<Subpixel: OrdinalType>,
+        Container: DerefMut<Target = [P::Subpixel]>,
+    >(
         &self,
         img: &mut ImageBuffer<P, Container>,
     ) {
         let (width, height) = img.dimensions();
         let (width, height) = (width as usize, height as usize);
-        if width == 0 || height == 0 {
+        if self.radius() == 0 || width == 0 || height == 0 {
             return;
         }
         let image = &mut (**img)[..width * height * usize::from(P::CHANNEL_COUNT)];
