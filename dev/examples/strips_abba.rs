@@ -161,12 +161,14 @@ macro_rules! compare {
                     let mut filter = filter.strips::<P>(width, height);
                     let mut total = 0;
                     loop {
-                        let strip = filter.next_strip();
-                        if strip.is_empty() {
+                        let mut strip = filter.next_strip();
+                        if strip.height() == 0 {
                             break;
                         }
-                        decode(strip);
-                        total += filter.commit().wait().rows().map(sum).sum::<u64>();
+                        decode(&mut strip);
+                        for rows in filter.commit().wait() {
+                            total += sum(&rows);
+                        }
                     }
                     total
                 })

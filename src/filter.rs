@@ -858,16 +858,16 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: OrdinalType, A: Arch> InPlace<'_, P, O,
 pub trait StripDriver<C>: Send {
     /// Rows of the image, and subpixels of each.
     fn height(&self) -> usize;
-    fn row_len(&self) -> usize;
+    fn width(&self) -> usize;
     /// Rows of the image that have arrived.
     fn arrived(&self) -> usize;
     /// Rows of the image the buffer holds.
     fn buffer_rows(&self) -> usize;
     /// The most rows of the image a strip should have.
     fn strip_rows(&self) -> usize;
-    /// Final rows of the image, which no task reaches, in two runs where
-    /// they wrap around the buffer's end.
-    fn rows(&self, rows: Range<usize>) -> [&[C]; 2];
+    /// `count` final rows of the image from `first`, which no task reaches,
+    /// before the buffer's end.
+    fn rows(&self, first: usize, count: usize) -> &[C];
     /// `count` rows of the image from `first`, for them to arrive in: rows
     /// of the buffer the filter no longer needs, before its end.
     fn rows_mut(&mut self, first: usize, count: usize) -> &mut [C];
@@ -1017,6 +1017,11 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             finished_bands: 0,
         }
     }
+
+    /// Subpixels in a row of the image.
+    const fn row_len(&self) -> usize {
+        self.state.layout.width * self.state.layout.channels
+    }
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'static> Drop
@@ -1037,8 +1042,8 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
         self.state.layout.height
     }
 
-    fn row_len(&self) -> usize {
-        self.state.layout.width * self.state.layout.channels
+    fn width(&self) -> usize {
+        self.state.layout.width
     }
 
     fn arrived(&self) -> usize {
@@ -1053,23 +1058,19 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
         self.state.layout.band_height()
     }
 
-    fn rows(&self, rows: Range<usize>) -> [&[P::Subpixel]; 2] {
-        if rows.is_empty() {
-            return [&[]; 2];
+    fn rows(&self, first: usize, count: usize) -> &[P::Subpixel] {
+        if count == 0 {
+            return &[];
         }
-        let first = rows.start % self.buffer_rows();
-        let before_end = min(rows.len(), self.buffer_rows() - first);
+        let first = first % self.buffer_rows();
         let row_len = self.row_len();
-        let slots = |first: usize, count: usize| {
-            // SAFETY: final rows, which no task reaches, as the caller
-            // guarantees.
-            unsafe {
-                self.state
-                    .image
-                    .get(first * row_len..(first + count) * row_len)
-            }
-        };
-        [slots(first, before_end), slots(0, rows.len() - before_end)]
+        // SAFETY: final rows, which no task reaches, as the caller
+        // guarantees.
+        unsafe {
+            self.state
+                .image
+                .get(first * row_len..(first + count) * row_len)
+        }
     }
 
     fn rows_mut(&mut self, first: usize, count: usize) -> &mut [P::Subpixel] {

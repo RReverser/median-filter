@@ -19,8 +19,8 @@ fn filter(strips: usize) {
         .unwrap()
         .strips::<Luma<u8>>(width, height);
     for _ in 0..strips {
-        let strip = filter.next_strip();
-        if strip.is_empty() {
+        let mut strip = filter.next_strip();
+        if strip.height() == 0 {
             break;
         }
         strip.fill(7);

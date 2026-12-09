@@ -105,7 +105,7 @@ use std::cmp::min;
 use std::error::Error;
 use std::fmt::{self, Debug};
 use std::mem;
-use std::ops::DerefMut;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 
@@ -311,19 +311,25 @@ impl MedianFilter {
 /// many rows each strip has: usually one band of its work, and fewer where
 /// its buffer wraps around or the image ends.
 ///
+/// Strips, and the finished rows each commit returns, come as
+/// [`ImageBuffer`]s of the image's width, over the filter's own buffer: their
+/// height is how many rows they hold, and their subpixels are a slice through
+/// [`Deref`]. They come top to bottom, each after the last, so a caller knows
+/// where each goes by counting rows.
+///
 /// ```no_run
 /// # use median_filter::MedianFilter;
 /// # fn decode(_: &mut [u8]) {}
 /// # fn encode(_: &[u8]) {}
 /// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480);
 /// loop {
-///     let strip = filter.next_strip();
-///     if strip.is_empty() {
+///     let mut strip = filter.next_strip();
+///     if strip.height() == 0 {
 ///         break;
 ///     }
-///     decode(strip);
-///     for row in filter.commit().wait().rows() {
-///         encode(row);
+///     decode(&mut strip);
+///     for rows in filter.commit().wait() {
+///         encode(&rows);
 ///     }
 /// }
 /// # Ok::<_, median_filter::FilterError>(())
@@ -339,18 +345,18 @@ pub struct StripFilter<P: Pixel> {
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
-    /// The subpixels of the next strip to fill with the image's rows: those
-    /// after any it lent out already. A strip holds whole rows of pixels;
-    /// its length says how many. Fill it, then [`commit`](Self::commit) it.
+    /// The next strip to fill with the image's rows: those after any it lent
+    /// out already. Fill it, then [`commit`](Self::commit) it.
     ///
-    /// Empty once every row has been given, or until the rows lent out are
-    /// committed: the filter lends out at most one of its strips at a time,
-    /// in two parts where its buffer wraps around.
-    pub fn next_strip(&mut self) -> &mut [P::Subpixel] {
+    /// Has no rows once every row has been given, or until the rows lent out
+    /// are committed: the filter lends out at most one of its strips at a
+    /// time, in two parts where its buffer wraps around.
+    pub fn next_strip(&mut self) -> ImageBuffer<P, &mut [P::Subpixel]> {
+        let width = self.width();
         let first = self.driver.arrived() + self.lent;
         let rows = self.strip_len(first);
         if rows == 0 {
-            return &mut [];
+            return image(width, 0, &mut []);
         }
         // The rows the strip overwrites must be final first. They are once
         // the last commit has completed; if it was dropped before then, this
@@ -367,7 +373,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
             self.finished = needed;
         }
         self.lent += rows;
-        self.driver.rows_mut(first, rows)
+        image(width, rows, self.driver.rows_mut(first, rows))
     }
 
     /// Hands the rows [`Self::next_strip`] lent out to the filter, which
@@ -399,6 +405,21 @@ impl<P: Pixel> StripFilter<P> {
     fn overwritten(&self, end: usize) -> usize {
         end.saturating_sub(self.driver.buffer_rows())
     }
+
+    fn width(&self) -> u32 {
+        u32::try_from(self.driver.width()).expect("made from a `u32`")
+    }
+}
+
+/// An image of `width` by `rows` pixels `P` over `subpixels`, which hold
+/// exactly that many.
+fn image<P: Pixel, C: Deref<Target = [P::Subpixel]>>(
+    width: u32,
+    rows: usize,
+    subpixels: C,
+) -> ImageBuffer<P, C> {
+    let rows = u32::try_from(rows).expect("rows of a `u32` height");
+    ImageBuffer::from_raw(width, rows, subpixels).expect("whole rows")
 }
 
 /// A future of the rows a [`StripFilter::commit`] makes final.
@@ -446,37 +467,40 @@ impl<'a, P: Pixel> Future for Commit<'a, P> {
         let filter = this.filter.take().expect("polled once ready");
         let first = mem::replace(&mut filter.finished, finished);
         let filter = &*filter;
+        // Split where the rows wrap around the buffer's end.
+        let rows = finished - first;
+        let before_end = if rows == 0 {
+            0
+        } else {
+            let buffer_rows = filter.driver.buffer_rows();
+            min(rows, buffer_rows - first % buffer_rows)
+        };
+        let run = |first, rows| image(filter.width(), rows, filter.driver.rows(first, rows));
         Poll::Ready(Finished {
-            runs: filter.driver.rows(first..finished),
-            row_len: filter.driver.row_len(),
+            runs: [
+                run(first, before_end),
+                run(first + before_end, rows - before_end),
+            ],
         })
     }
 }
 
 /// The rows a [`StripFilter::commit`] made final, which its [`Commit`]
-/// resolves to.
+/// resolves to: iterate over it for them, top to bottom, in at most two
+/// images, split where the filter's buffer wraps around.
 pub struct Finished<'a, P: Pixel> {
-    /// The rows' subpixels, in two runs where the filter's buffer wraps
-    /// around.
-    runs: [&'a [P::Subpixel]; 2],
-    row_len: usize,
+    runs: [Rows<'a, P>; 2],
 }
 
-impl<P: Pixel> Finished<'_, P> {
-    /// The rows' subpixels as at most two slices, split where the filter's
-    /// buffer wraps around.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn runs(&self) -> impl Iterator<Item = &[P::Subpixel]> {
-        self.runs.into_iter().filter(|run| !run.is_empty())
-    }
+/// Rows of the filter's buffer, which [`Finished`] yields.
+pub type Rows<'a, P> = ImageBuffer<P, &'a [<P as Pixel>::Subpixel]>;
 
-    /// Each row's subpixels, top to bottom.
-    pub fn rows(&self) -> impl Iterator<Item = &[P::Subpixel]> {
-        // An image without columns has rows without subpixels, all of them
-        // in empty runs, which hold no rows of any length.
-        let row_len = self.row_len.max(1);
-        self.runs
-            .into_iter()
-            .flat_map(move |run| run.chunks_exact(row_len))
+impl<'a, P: Pixel> IntoIterator for Finished<'a, P> {
+    type Item = Rows<'a, P>;
+    type IntoIter =
+        std::iter::Filter<std::array::IntoIter<Rows<'a, P>, 2>, fn(&Rows<'a, P>) -> bool>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.runs.into_iter().filter(|rows| rows.height() > 0)
     }
 }

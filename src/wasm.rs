@@ -163,30 +163,32 @@ pub async fn percentile_filter_strips(
     // their futures to be unwind-safe: this one is, as the panic drops it,
     // and with it the filter, which nothing then sees.
     AssertUnwindSafe(async move {
-        let row_len = width as usize * 4;
+        // Nothing to read or write, and `ImageData` can't be empty.
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
         let mut strips = filter.strips::<Rgba<u8>>(width, height);
         // The next row to read.
         let mut given = 0;
         loop {
             abort.check()?;
             let strip = strips.next_strip();
-            if strip.is_empty() {
+            let rows = strip.height();
+            if rows == 0 {
                 break;
             }
-            #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-            let rows = (strip.len() / row_len) as u32;
             let reading = read.call3(
                 &JsValue::UNDEFINED,
                 &given.into(),
                 &rows.into(),
-                &view(ptr::from_mut(strip)),
+                &view(ptr::from_mut(strip.into_raw())),
             )?;
             if let Some(reading) = reading.dyn_ref::<js_sys::Promise>() {
                 JsFuture::from(reading.clone()).await?;
             }
             given += rows;
-            for run in abort.or_abort(strips.commit()).await?.runs() {
-                write.call1(&JsValue::UNDEFINED, &view(run))?;
+            for rows in abort.or_abort(strips.commit()).await? {
+                write.call1(&JsValue::UNDEFINED, &view(rows.into_raw()))?;
             }
         }
         Ok(())
