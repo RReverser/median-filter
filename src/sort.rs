@@ -261,10 +261,11 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
     let mut entries = tables
         .each_mut()
         .map(|table| table[seen.clone()].iter_mut());
-    while let Some(first) = entries[0].next() {
-        position = position.wrapping_add(std::mem::replace(first, position));
-        for entries in &mut entries[1..] {
-            let entry = entries.next().unwrap();
+    let (first, rest) = entries.split_first_mut().expect("a band");
+    for entry in first {
+        position = position.wrapping_add(std::mem::replace(entry, position));
+        for entries in &mut *rest {
+            let entry = entries.next().expect("tables of the same length");
             position = position.wrapping_add(std::mem::replace(entry, position));
         }
     }
@@ -275,48 +276,19 @@ pub fn sort_in_bands<C: OrdinalType, O: OrdinalType, const K: usize>(
     let mut band_iters = bands.map(PaddedView::rows);
     let mut ordinal_rows = {
         let mut rest = &mut *ordinal_image;
-        std::array::from_fn::<_, K, _>(|band| {
-            let (this, next) = std::mem::take(&mut rest).split_at_mut(bands[band].rows * cols);
-            rest = next;
-            this.chunks_exact_mut(cols)
+        bands.each_ref().map(|band| {
+            rest.split_off_mut(..band.rows * cols)
+                .expect("ordinals for every row")
+                .chunks_exact_mut(cols)
         })
     };
     for step in 0..band_rows {
         let rows = band_iters.each_mut().map(Iterator::next);
-        let mut ordinals = ordinal_rows.each_mut().map(Iterator::next);
+        let ordinals = ordinal_rows.each_mut().map(Iterator::next);
         let ys: [usize; K] = std::array::from_fn(|band| band * band_rows + step);
-        if let Some(pixels) = same_shape(&rows) {
-            let before = rows[0].as_ref().unwrap().before;
-            for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
-                let ordinals = ordinals.as_deref_mut().unwrap();
-                place_zeros::<O>(&mut ordinals[..before], 0, y, &mut table[0], tuples);
-            }
-            for x in 0..pixels {
-                for (((table, row), ordinals), &y) in
-                    zip(zip(zip(&mut *tables, &rows), &mut ordinals), &ys)
-                {
-                    let pixel = row.as_ref().unwrap().pixels[x];
-                    let ordinal = &mut ordinals.as_deref_mut().unwrap()[before + x];
-                    place_pixel::<C, O>(
-                        pixel,
-                        ordinal,
-                        before + x,
-                        y,
-                        &mut table[pixel.pixel_value()],
-                        tuples,
-                    );
-                }
-            }
-            for ((table, ordinals), &y) in zip(zip(&mut *tables, &mut ordinals), &ys) {
-                let ordinals = ordinals.as_deref_mut().unwrap();
-                place_zeros::<O>(
-                    &mut ordinals[before + pixels..],
-                    before + pixels,
-                    y,
-                    &mut table[0],
-                    tuples,
-                );
-            }
+        if let Some(rows) = same_shape(&rows) {
+            let ordinals = ordinals.map(|ordinals| ordinals.expect("ordinals for every row"));
+            place_side_by_side::<C, O, K>(rows, ordinals, ys, tables, tuples);
         } else {
             for (((table, row), ordinals), &y) in zip(zip(zip(&mut *tables, rows), ordinals), &ys) {
                 if let (Some(row), Some(ordinals)) = (row, ordinals) {
@@ -342,11 +314,12 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
     let mut band_iters = bands.map(PaddedView::rows);
     for _ in 0..band_rows {
         let rows = band_iters.each_mut().map(Iterator::next);
-        if let Some(pixels) = same_shape(&rows) {
-            for x in 0..pixels {
-                for (table, row) in zip(&mut *tables, &rows) {
-                    let row = row.as_ref().unwrap();
-                    let count = &mut table[row.pixels[x].pixel_value()];
+        if let Some(rows) = same_shape(&rows) {
+            let len = rows[0].pixels.len();
+            let pixels = rows.map(|row| &row.pixels[..len]);
+            for x in 0..len {
+                for (table, pixels) in zip(&mut *tables, &pixels) {
+                    let count = &mut table[pixels[x].pixel_value()];
                     // Wraps only for a tile of one value; see `SortPosition`.
                     *count = count.wrapping_add(1);
                 }
@@ -374,17 +347,53 @@ fn count_in_bands<C: OrdinalType, const K: usize>(
     }
 }
 
-/// The number of image pixels in each of `rows`, if every band has a row
-/// and the rows share their layout, so they can be sorted side by side.
-fn same_shape<C>(rows: &[Option<PaddedRow<C>>]) -> Option<usize> {
-    let first = rows[0].as_ref()?;
+/// `rows`, if every band has a row and the rows share their layout, so
+/// they can be sorted side by side.
+fn same_shape<'a, C: Copy, const K: usize>(
+    rows: &[Option<PaddedRow<'a, C>>; K],
+) -> Option<[PaddedRow<'a, C>; K]> {
+    let first = rows.first()?.as_ref()?;
+    let same =
+        |row: &PaddedRow<C>| row.before == first.before && row.pixels.len() == first.pixels.len();
     rows.iter()
-        .all(|row| {
-            row.as_ref().is_some_and(|row| {
-                row.before == first.before && row.pixels.len() == first.pixels.len()
-            })
-        })
-        .then_some(first.pixels.len())
+        .all(|row| row.as_ref().is_some_and(same))
+        .then(|| rows.map(|row| row.expect("every band's row")))
+}
+
+/// Places row `ys[band]` of each band, `rows[band]` into
+/// `ordinals[band]`, all of the same shape, side by side: each band's zeros
+/// before the image, then the bands' pixels a column at a time, then each
+/// band's zeros after.
+fn place_side_by_side<C: OrdinalType, O: OrdinalType, const K: usize>(
+    rows: [PaddedRow<C>; K],
+    ordinals: [&mut [O::Stored]; K],
+    ys: [usize; K],
+    tables: &mut [C::PerValue<SortPosition>; K],
+    items: &mut [OmnigramItem],
+) {
+    let (before, len) = (rows[0].before, rows[0].pixels.len());
+    let after = before + len;
+    let mut parts = ordinals.map(|ordinals| {
+        let (zeros_before, rest) = ordinals.split_at_mut(before);
+        let (ordinals, zeros_after) = rest.split_at_mut(len);
+        (zeros_before, ordinals, zeros_after)
+    });
+    let pixels = rows.map(|row| &row.pixels[..len]);
+    for ((table, (zeros, ..)), &y) in zip(zip(&mut *tables, &mut parts), &ys) {
+        place_zeros::<O>(zeros, 0, y, &mut table[0], items);
+    }
+    for x in 0..len {
+        for (((table, pixels), (_, ordinals, _)), &y) in
+            zip(zip(zip(&mut *tables, &pixels), &mut parts), &ys)
+        {
+            let pixel = pixels[x];
+            let next = &mut table[pixel.pixel_value()];
+            place_pixel::<C, O>(pixel, &mut ordinals[x], before + x, y, next, items);
+        }
+    }
+    for ((table, (.., zeros)), &y) in zip(zip(&mut *tables, &mut parts), &ys) {
+        place_zeros::<O>(zeros, after, y, &mut table[0], items);
+    }
 }
 
 /// Places one pixel at column `x` of row `y`, taking its position from `next`.
