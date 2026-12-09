@@ -39,18 +39,18 @@ server.close();
 
 if (result.error) throw new Error(result.error);
 const expected = relaxed ? 'pkg-relaxed' : 'pkg';
-console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads, loaded ${[...builds]}`);
+console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads, loaded ${[...builds]}, drew through ${result.usedWebGl ? "WebGL 2" : "2D"}`);
 if (builds.size !== 1 || !builds.has(expected)) throw new Error(`expected only ${expected} to load`);
 if (result.differing) throw new Error(`${result.differing} samples differ from rincon.out.png`);
+if (result.differing2d) throw new Error(`${result.differing2d} samples differ between a 2D canvas and a new one`);
+if (result.differingWebGl === null) console.log("WebGL 2 is unavailable");
+else if (result.differingWebGl) throw new Error(`${result.differingWebGl} samples differ between a WebGL 2 canvas and a new one`);
 if (result.differingBitmap) throw new Error(`${result.differingBitmap} samples differ between the ImageBitmap and ImageData outputs`);
-if (!result.bitmapOpen) throw new Error('the ImageBitmap given was closed');
+if (!result.bitmapOpen) throw new Error("the ImageBitmap given was closed");
 if (result.differingBlob) throw new Error(`${result.differingBlob} samples differ between the Blob and ImageData outputs`);
-if (!result.rowsFit) throw new Error("the rows yielded don't add up to the image");
-if (result.firstOnly !== 1) throw new Error('breaking out of the loop went on');
-if (result.abortedBefore !== 'threw') throw new Error(`a signal aborted before the filter started: ${result.abortedBefore}`);
-if (result.abortedAfter.yielded !== 1 || !result.abortedAfter.threw)
-  throw new Error(`a signal aborted after the first run of rows: ${JSON.stringify(result.abortedAfter)}`);
-if (result.abortedWhile !== 'threw') throw new Error(`a signal aborted while filtering: ${result.abortedWhile}`);
+if (!result.sizeFits) throw new Error("a canvas wasn't resized to the image");
+if (result.abortedBefore !== "rejected") throw new Error(`a signal aborted before the filter started: ${result.abortedBefore}`);
+if (result.abortedWhile !== "rejected") throw new Error(`a signal aborted while filtering: ${result.abortedWhile}`);
 console.log(`stopped ${result.stopMs.toFixed(1)} ms after an abort, where a whole run takes ${result.runMs.toFixed(0)} ms`);
 if (result.differingAgain) throw new Error(`${result.differingAgain} samples differ after the aborted runs`);
-console.log('ok');
+console.log("ok");

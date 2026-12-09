@@ -6,106 +6,86 @@
 </script>
 <script type="module">
   // Filters `dev/examples/rincon.png` through the public wrapper at radius
-  // 50, and counts the samples that differ by more than 1 from
+  // 50 into a new canvas, which it draws into through WebGL 2 where that
+  // renders in hardware, and 2D otherwise, and counts the samples that differ by more than 1 from
   // `rincon.out.png`, which `dev/examples/rincon.rs` wrote natively; see
   // `run.js`. Browsers decode the 16-bit input to 8 bits by keeping the high
   // byte, where `image` rounds, so input samples differ by up to 1. Both
   // conversions are monotonic, and a median commutes with those, so the
   // outputs differ by up to 1 as well.
   //
-  // It also filters the image in the other forms the filter takes, and
-  // counts the samples that differ from the `ImageData` output, which should
-  // be none:
+  // It also counts the samples that differ from that output, which should
+  // be none, when it filters:
   //
+  // - into a canvas with a 2D context, which it draws into through
+  //   `ImageData`;
+  // - into a canvas with a WebGL 2 context, which it draws into through
+  //   that, where the browser has it, in hardware or not;
   // - an `ImageBitmap`, read through WebGL or a canvas, which must be left
   //   open;
   // - the PNG file itself, as a `Blob`, decoded with `ImageDecoder` where
   //   the browser can.
   //
-  // For each, it checks that the rows yielded are the image's width and add
-  // up to its height. Then it checks that breaking out of the loop after
-  // the first run of rows stops the filter, and that an `AbortSignal` stops
-  // it with its reason: one aborted before the filter starts, one after the
-  // first run of rows, and one as soon as a run waits for its first rows,
-  // which it times from the abort to the throw. Last, it filters the image once more, timed
-  // too, to check that the aborted runs left the filter as it was.
+  // Each time, it checks that the canvas was resized to the image. Then it
+  // checks that an `AbortSignal` stops the filter with its reason: one
+  // aborted before the filter starts, and one as soon as the filter waits
+  // for its first rows, which it times from the abort to the rejection.
+  // Last, it filters the image once more, timed too, to check that the
+  // aborted runs left the filter as it was.
   try {
     const { default: percentileFilter } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
     const bitmap = async (name) =>
       createImageBitmap(await file(name), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-    const imageData = (bitmap) => {
-      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
-      context.drawImage(bitmap, 0, 0);
-      return context.getImageData(0, 0, bitmap.width, bitmap.height);
+    // A canvas's pixels, whatever its context, drawn into a 2D one.
+    const pixelsOf = (canvas) => {
+      const context = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
+      context.drawImage(canvas, 0, 0);
+      return context.getImageData(0, 0, canvas.width, canvas.height);
     };
-    const pixels = async (name) => imageData(await bitmap(name));
+    const pixels = async (name) => pixelsOf(await bitmap(name));
     const [input, expected] = await Promise.all([pixels('rincon.png'), pixels('rincon.out.png')]);
-    // The rows `percentileFilter` yields for `image`, joined, and whether
-    // they fit the image.
-    let rowsFit = true;
-    const filtered = async (image) => {
-      const data = new Uint8ClampedArray(input.data.length);
-      let y = 0;
-      for await (const rows of percentileFilter(image, 50)) {
-        rowsFit &&= rows.width === input.width && y + rows.height <= input.height;
-        if (rowsFit) data.set(rows.data, y * input.width * 4);
-        y += rows.height;
-      }
-      rowsFit &&= y === input.height;
-      return data;
+    // What `percentileFilter` draws for `image` into `canvas`, and whether
+    // it resized the canvas to the image.
+    let sizeFits = true;
+    const filtered = async (image, canvas = new OffscreenCanvas(1, 1)) => {
+      await percentileFilter(image, canvas, 50);
+      sizeFits &&= canvas.width === input.width && canvas.height === input.height;
+      return pixelsOf(canvas).data;
     };
-    const output = await filtered(input);
+    const canvas = new OffscreenCanvas(1, 1);
+    const output = await filtered(input, canvas);
+    const usedWebGl = canvas.getContext('webgl2') !== null;
     const differing = output.filter((value, i) => Math.abs(value - expected.data[i]) > 1).length;
+    const flat = new OffscreenCanvas(1, 1);
+    flat.getContext('2d');
+    const differing2d = (await filtered(input, flat)).filter((value, i) => value !== output[i]).length;
+    const gpu = new OffscreenCanvas(1, 1);
+    const differingWebGl = gpu.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: true })
+      ? (await filtered(input, gpu)).filter((value, i) => value !== output[i]).length
+      : null;
     const source = await bitmap('rincon.png');
-    const strips = await filtered(source);
-    const differingBitmap = strips.filter((value, i) => value !== output[i]).length;
+    const differingBitmap = (await filtered(source)).filter((value, i) => value !== output[i]).length;
     const bitmapOpen = source.width === input.width;
     const decoded = await filtered(await file('rincon.png'));
     const differingBlob = decoded.filter((value, i) => value !== output[i]).length;
-    let firstOnly = 0;
-    for await (const _ of percentileFilter(input, 50)) {
-      firstOnly++;
-      break;
-    }
-    const before = new AbortController();
+    // How a filter with `signal` ended: whether it rejected with `reason`.
     const reason = new Error('aborted');
+    const endOf = (signal) =>
+      percentileFilter(input, new OffscreenCanvas(1, 1), 50, 0.5, { signal }).then(
+        () => 'resolved',
+        (error) => (error === reason ? 'rejected' : String(error)),
+      );
+    const before = new AbortController();
     before.abort(reason);
-    let abortedBefore;
-    try {
-      for await (const _ of percentileFilter(input, 50, 0.5, { signal: before.signal })) {
-        abortedBefore = 'yielded';
-        break;
-      }
-      abortedBefore ??= 'ended';
-    } catch (error) {
-      abortedBefore = error === reason ? 'threw' : String(error);
-    }
-    const after = new AbortController();
-    const abortedAfter = { yielded: 0, threw: false };
-    try {
-      for await (const _ of percentileFilter(input, 50, 0.5, { signal: after.signal })) {
-        if (++abortedAfter.yielded === 1) after.abort(reason);
-      }
-    } catch (error) {
-      abortedAfter.threw = error === reason;
-    }
+    const abortedBefore = await endOf(before.signal);
     const whileFiltering = new AbortController();
-    let abortedWhile;
     let abortedAt;
     setTimeout(() => {
       abortedAt = performance.now();
       whileFiltering.abort(reason);
     });
-    try {
-      for await (const _ of percentileFilter(input, 50, 0.5, { signal: whileFiltering.signal })) {
-        abortedWhile = 'yielded';
-        break;
-      }
-      abortedWhile ??= 'ended';
-    } catch (error) {
-      abortedWhile = error === reason ? 'threw' : String(error);
-    }
+    const abortedWhile = await endOf(whileFiltering.signal);
     const stopMs = performance.now() - abortedAt;
     const start = performance.now();
     const again = await filtered(input);
@@ -114,14 +94,15 @@
     window.results = {
       isolated: crossOriginIsolated,
       threads: navigator.hardwareConcurrency,
+      usedWebGl,
       differing,
+      differing2d,
+      differingWebGl,
       differingBitmap,
       bitmapOpen,
       differingBlob,
-      rowsFit,
-      firstOnly,
+      sizeFits,
       abortedBefore,
-      abortedAfter,
       abortedWhile,
       stopMs,
       runMs,
