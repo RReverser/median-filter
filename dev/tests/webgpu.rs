@@ -167,6 +167,114 @@ fn several_batches() {
     }
 }
 
+/// Filters `image` from one texture into another on `gpu`, and reads the
+/// target back.
+fn filter_texture(
+    gpu: &GpuFilter,
+    filter: &MedianFilter,
+    image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    use wgpu::util::DeviceExt;
+    let (device, queue) = (gpu.device(), gpu.queue());
+    let (width, height) = image.dimensions();
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = |usage, data: Option<&[u8]>| {
+        let descriptor = wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: &[],
+        };
+        match data {
+            Some(data) => device.create_texture_with_data(
+                queue,
+                &descriptor,
+                wgpu::util::TextureDataOrder::LayerMajor,
+                data,
+            ),
+            None => device.create_texture(&descriptor),
+        }
+    };
+    let source = texture(wgpu::TextureUsages::TEXTURE_BINDING, Some(image.as_raw()));
+    let target = texture(
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        None,
+    );
+    gpu.apply_texture(filter, &source, &target, false).unwrap();
+
+    // Rows padded to the alignment a copy out of a texture needs.
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = readback.get_mapped_range(..).unwrap();
+    let pixels = mapped
+        .chunks_exact(row as usize)
+        .flat_map(|padded| &padded[..width as usize * 4])
+        .copied()
+        .collect();
+    ImageBuffer::from_raw(width, height, pixels).unwrap()
+}
+
+/// Filtering a texture into a texture gives the CPU filter's output, with the
+/// source's alpha, on both devices, with either edges.
+#[test]
+fn texture() {
+    let photo = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/rincon.png")).unwrap();
+    let mut image = photo.crop_imm(900, 1000, 300, 260).to_rgba8();
+    // Alpha of every value, which the draw must keep as it is.
+    for (pixel, alpha) in image.pixels_mut().zip(samples::<u8>(300 * 260, 7)) {
+        pixel.channels_mut()[3] = alpha;
+    }
+    for (radius, edges) in [0, 1, 7, 30, 124]
+        .into_iter()
+        .flat_map(|radius| [(radius, Edges::Zero), (radius, Edges::Clip)])
+    {
+        let filter = MedianFilter::new(radius).unwrap().edges(edges);
+        let mut expected = image.clone();
+        filter.apply(&mut expected);
+        for (gpu, name) in [(&*GPU, "default"), (&*WITHOUT_SUBGROUPS, "subgroup-less")] {
+            let actual = filter_texture(gpu, &filter, &image);
+            let wrong = expected
+                .pixels()
+                .zip(actual.pixels())
+                .filter(|(e, a)| e != a)
+                .count();
+            assert_eq!(
+                wrong, 0,
+                "{wrong} pixels differ on the {name} device at radius {radius}, {edges:?} edges"
+            );
+        }
+    }
+}
+
 /// A photo's smooth areas and edges, rather than noise, with alpha.
 #[test]
 fn photo_rgba() {

@@ -81,7 +81,7 @@ use std::error::Error;
 use std::fmt;
 use std::iter::zip;
 use std::ops::DerefMut;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use futures_channel::oneshot;
 use image::{ImageBuffer, Pixel};
@@ -100,6 +100,8 @@ const SCRATCH_BUDGET: u64 = 128 << 20;
 const SHADER: &str = include_str!("webgpu.wgsl");
 const SCAN: &str = include_str!("webgpu_scan.wgsl");
 const SCAN_SUBGROUPS: &str = include_str!("webgpu_scan_subgroups.wgsl");
+const TEXTURE: &str = include_str!("webgpu_texture.wgsl");
+
 /// Why [`GpuFilter`] failed.
 #[derive(Debug)]
 pub enum GpuError {
@@ -113,6 +115,9 @@ pub enum GpuError {
     InvalidPercentile,
     /// A plane of the image doesn't fit the device's largest storage buffer.
     ImageTooLarge,
+    /// The source texture isn't of 8-bit RGBA or BGRA, or the target isn't
+    /// of its size.
+    Texture,
     /// Mapping the result for reading failed.
     Readback(wgpu::BufferAsyncError),
     /// Reading the mapped result failed.
@@ -127,6 +132,10 @@ impl fmt::Display for GpuError {
             Self::RadiusTooLarge => write!(f, "filter radius is above {MAX_RADIUS}"),
             Self::InvalidPercentile => write!(f, "filter percentile is outside 0 to 1"),
             Self::ImageTooLarge => write!(f, "image is too large for the GPU's buffers"),
+            Self::Texture => write!(
+                f,
+                "source texture isn't 8-bit RGBA or BGRA, or target isn't of its size"
+            ),
             Self::Readback(e) => write!(f, "reading the result back failed: {e}"),
             Self::MappedRange(e) => write!(f, "reading the result back failed: {e}"),
         }
@@ -149,6 +158,9 @@ struct Variant {
     /// memory, a byte a pixel, as `Variant::ordinal_on_chip` picks; 0 where
     /// it stays in a buffer.
     on_chip_in_tile: u32,
+    /// Whether the image is a texture's, of 8-bit RGBA, rather than samples
+    /// packed into a buffer.
+    texture: bool,
 }
 
 impl Variant {
@@ -278,7 +290,13 @@ impl Variant {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    fn new<C: OrdinalType>(radius: u32, rank: u32, clip: bool, storage: u32) -> Self {
+    fn new<C: OrdinalType>(
+        radius: u32,
+        rank: u32,
+        clip: bool,
+        texture: bool,
+        storage: u32,
+    ) -> Self {
         let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
         let sample_bits = 8 * size_of::<C>() as u32;
         // As large as a seed row's pivots and counts leave room for in the
@@ -318,6 +336,7 @@ impl Variant {
             shift,
             seed_rows,
             on_chip_in_tile: if on_chip { in_tile } else { 0 },
+            texture,
         }
     }
 
@@ -404,8 +423,22 @@ impl Variant {
         } else {
             "@group(0) @binding(4) var<storage, read_write> table: array<array<atomic<u32>, NUM_BINS>>;"
         };
+        // A unorm texel holds its byte over 255, exactly.
+        let input = if self.texture {
+            "@group(0) @binding(2) var input: texture_2d<f32>;
+fn read_sample(at: vec2<u32>) -> u32 {
+    return u32(round(textureLoad(input, at, 0)[tile.channel] * 255.0));
+}"
+        } else {
+            "@group(0) @binding(2) var<storage, read> input: array<u32>;
+fn read_sample(at: vec2<u32>) -> u32 {
+    let index = (at.y * dims.image_size.x + at.x) * dims.channels + tile.channel;
+    return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * SAMPLE_BITS, SAMPLE_BITS);
+}"
+        };
         [enable, SHADER, scan]
             .concat()
+            .replace("{{INPUT}}", input)
             .replace("{{TABLE}}", table)
             .replace("{{TABLE_ON_CHIP}}", &on_chip.to_string())
             .replace("{{RADIX}}", &self.radix.to_string())
@@ -450,10 +483,23 @@ struct Dims {
 pub struct GpuFilter {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
+    /// The bind group layouts, and pipeline layouts, of an image in a buffer
+    /// and in a texture, by `Variant::texture`.
+    layouts: [wgpu::BindGroupLayout; 2],
+    pipeline_layouts: [wgpu::PipelineLayout; 2],
     pipelines: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
+    /// `webgpu_texture.wgsl`'s pipelines, made by the first filter of a
+    /// texture.
+    texture_pipelines: OnceLock<TexturePipelines>,
     buffers: Mutex<Buffers>,
+}
+
+/// The pipelines that draw the filter's output into a target texture, one
+/// per target format, premultiplication, and whether they draw the source
+/// as it is instead.
+struct TexturePipelines {
+    module: wgpu::ShaderModule,
+    draws: Mutex<HashMap<(wgpu::TextureFormat, bool, bool), wgpu::RenderPipeline>>,
 }
 
 impl GpuFilter {
@@ -486,6 +532,8 @@ impl GpuFilter {
                     // For the tiles' ordinal images, on chip where they fit.
                     max_compute_workgroup_storage_size: supported
                         .max_compute_workgroup_storage_size,
+                    // For textures of the largest images the buffers hold.
+                    max_texture_dimension_2d: supported.max_texture_dimension_2d,
                     ..wgpu::Limits::default()
                 },
                 ..Default::default()
@@ -512,40 +560,59 @@ impl GpuFilter {
             },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("median-filter"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+        // The image, binding 2, from a buffer or a texture.
+        let layouts = [
+            storage(2, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
-                storage(1, true),
-                storage(2, true),
-                storage(3, false),
-                storage(4, false),
-                storage(5, false),
-                storage(6, false),
-                storage(7, false),
-                storage(8, false),
-            ],
+                count: None,
+            },
+        ]
+        .map(|input| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("median-filter"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    storage(1, true),
+                    input,
+                    storage(3, false),
+                    storage(4, false),
+                    storage(5, false),
+                    storage(6, false),
+                    storage(7, false),
+                    storage(8, false),
+                ],
+            })
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("median-filter"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+        let pipeline_layouts = layouts.each_ref().map(|layout| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("median-filter"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            })
         });
         Self {
             device,
             queue,
-            layout,
-            pipeline_layout,
+            layouts,
+            pipeline_layouts,
             pipelines: Mutex::new(HashMap::new()),
+            texture_pipelines: OnceLock::new(),
             buffers: Mutex::default(),
         }
     }
@@ -554,6 +621,12 @@ impl GpuFilter {
     #[must_use]
     pub const fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// The queue the filter submits its work to.
+    #[must_use]
+    pub const fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     fn pipeline(&self, variant: Variant) -> wgpu::ComputePipeline {
@@ -577,7 +650,7 @@ impl GpuFilter {
                 self.device
                     .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("median-filter"),
-                        layout: Some(&self.pipeline_layout),
+                        layout: Some(&self.pipeline_layouts[usize::from(variant.texture)]),
                         module: &module,
                         entry_point: Some("main"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -662,6 +735,7 @@ impl GpuFilter {
             self.device.limits().max_compute_workgroup_storage_size,
             [width, height],
             channels,
+            false,
         );
         let len = width as usize * height as usize * channels as usize;
         if (size_of_val(&(**img)[..len]) as u64).next_multiple_of(4) > self.binding_limit() {
@@ -672,6 +746,113 @@ impl GpuFilter {
         // copy, and all its channels in one dispatch.
         self.filter_samples(&plan, &mut (**img)[..len], filtered)
             .await
+    }
+
+    /// Filters the red, green and blue of `source`, as [`Self::apply`] does,
+    /// and draws them into `target` with `source`'s alpha, without copying
+    /// the image out of the GPU.
+    ///
+    /// `source` is a texture of 8-bit RGBA or BGRA, which the filter binds
+    /// with [`wgpu::TextureUsages::TEXTURE_BINDING`]. `target`, of the same
+    /// size, is drawn into with [`wgpu::TextureUsages::RENDER_ATTACHMENT`],
+    /// such as a surface's texture: its colours are premultiplied by alpha if
+    /// `premultiply`, as a surface composited as premultiplied needs. Submits
+    /// the work, and returns without waiting for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::Texture`] if the textures aren't as above, and
+    /// [`GpuError::ImageTooLarge`] if the image doesn't fit a storage buffer.
+    pub fn apply_texture(
+        &self,
+        filter: &MedianFilter,
+        source: &wgpu::Texture,
+        target: &wgpu::Texture,
+        premultiply: bool,
+    ) -> Result<(), GpuError> {
+        let size = source.size();
+        if !matches!(
+            source.format(),
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        ) || target.size() != size
+        {
+            return Err(GpuError::Texture);
+        }
+        let [width, height] = [size.width, size.height];
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        // The output's red, green and blue, a byte each, packed into a word
+        // per pixel as an RGBA image's bytes are.
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        if bytes > self.binding_limit() {
+            return Err(GpuError::ImageTooLarge);
+        }
+        let device = &self.device;
+        let pipelines = self.texture_pipelines();
+        let mut buffers =
+            std::mem::take(&mut *self.buffers.lock().unwrap_or_else(PoisonError::into_inner));
+        let output = reuse(
+            device,
+            &mut buffers.output,
+            "median-filter output",
+            bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("median-filter"),
+        });
+        // Radius 0 leaves the image as it is, which the shader doesn't take:
+        // the source is drawn as it is instead.
+        let copy = filter.radius() == 0;
+        if !copy {
+            let plan = Plan::new::<u8>(
+                filter,
+                device.limits().max_compute_workgroup_storage_size,
+                [width, height],
+                4,
+                true,
+            );
+            self.encode_filter(
+                &mut encoder,
+                &plan,
+                &wgpu::BindingResource::TextureView(&source_view),
+                &output,
+                3,
+                &mut buffers.scratch,
+            );
+        }
+        pipelines.encode_draw(
+            device,
+            &mut encoder,
+            &source_view,
+            &output,
+            target,
+            premultiply,
+            copy,
+        );
+        self.queue.submit([encoder.finish()]);
+        *self.buffers.lock().unwrap_or_else(PoisonError::into_inner) = buffers;
+        Ok(())
+    }
+
+    fn texture_pipelines(&self) -> &TexturePipelines {
+        self.texture_pipelines.get_or_init(|| {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("median-filter texture"),
+                    source: wgpu::ShaderSource::Wgsl(TEXTURE.into()),
+                });
+            TexturePipelines {
+                module,
+                draws: Mutex::default(),
+            }
+        })
     }
 
     fn binding_limit(&self) -> u64 {
@@ -695,11 +876,6 @@ impl GpuFilter {
         let mut buffers =
             std::mem::take(&mut *self.buffers.lock().unwrap_or_else(PoisonError::into_inner));
 
-        let insets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("median-filter insets"),
-            contents: bytemuck::cast_slice(&plan.insets),
-            usage: storage,
-        });
         // The shader reads the samples packed into words, in the order of
         // their bytes on a little-endian machine: the image's own bytes.
         let bytes: &[u8] = bytemuck::cast_slice(samples);
@@ -735,34 +911,17 @@ impl GpuFilter {
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         );
 
-        let (batch, scratch) = self.scratch(plan, filtered, &mut buffers.scratch);
-
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("median-filter"),
         });
-        encoder.clear_buffer(&output, 0, Some(size));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.pipeline(plan.variant));
-            for tile_base in (0..plan.num_tiles).step_by(batch as usize) {
-                let dims = Dims {
-                    tile_base,
-                    ..plan.dims
-                };
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("median-filter dims"),
-                    contents: bytemuck::bytes_of(&dims),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let buffers: Vec<_> = [&uniform, &insets, &input, &output]
-                    .into_iter()
-                    .chain(&scratch)
-                    .collect();
-                let group = self.bind_group(&buffers);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
-            }
-        }
+        self.encode_filter(
+            &mut encoder,
+            plan,
+            &input.as_entire_binding(),
+            &output,
+            filtered,
+            &mut buffers.scratch,
+        );
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
         self.read_back(encoder, &readback, size, |bytes| {
             let out: &[S] = bytemuck::cast_slice(&bytes[..size_of_val(samples)]);
@@ -782,6 +941,54 @@ impl GpuFilter {
         .await?;
         *self.buffers.lock().unwrap_or_else(PoisonError::into_inner) = buffers;
         Ok(())
+    }
+
+    /// Records the filter of the first `filtered` channels of `input`, a
+    /// buffer of samples packed into words or a texture's view, as the plan's
+    /// variant takes it, into `output`, packed as a buffer's samples are,
+    /// which it clears first, so that the shader ORs its samples into zeros.
+    fn encode_filter(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &Plan,
+        input: &wgpu::BindingResource<'_>,
+        output: &wgpu::Buffer,
+        filtered: u32,
+        scratch_slots: &mut Vec<Option<wgpu::Buffer>>,
+    ) {
+        let device = &self.device;
+        let insets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("median-filter insets"),
+            contents: bytemuck::cast_slice(&plan.insets),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let (batch, scratch) = self.scratch(plan, filtered, scratch_slots);
+        encoder.clear_buffer(output, 0, None);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&self.pipeline(plan.variant));
+        for tile_base in (0..plan.num_tiles).step_by(batch as usize) {
+            let dims = Dims {
+                tile_base,
+                ..plan.dims
+            };
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("median-filter dims"),
+                contents: bytemuck::bytes_of(&dims),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let resources: Vec<_> = [
+                uniform.as_entire_binding(),
+                insets.as_entire_binding(),
+                input.clone(),
+                output.as_entire_binding(),
+            ]
+            .into_iter()
+            .chain(scratch.iter().map(wgpu::Buffer::as_entire_binding))
+            .collect();
+            let group = self.bind_group(plan.variant.texture, resources);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(batch.min(plan.num_tiles - tile_base), filtered, 1);
+        }
     }
 
     /// How many tiles a dispatch filters, as many of each channel as fit the
@@ -816,17 +1023,20 @@ impl GpuFilter {
         (batch, scratch)
     }
 
-    fn bind_group(&self, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    /// The bind group of `resources`, in order of their bindings, with the
+    /// image in a texture if `texture`.
+    fn bind_group(
+        &self,
+        texture: bool,
+        resources: Vec<wgpu::BindingResource<'_>>,
+    ) -> wgpu::BindGroup {
         let entries: Vec<_> = (0..)
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            })
+            .zip(resources)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
             .collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("median-filter"),
-            layout: &self.layout,
+            layout: &self.layouts[usize::from(texture)],
             entries: &entries,
         })
     }
@@ -864,6 +1074,99 @@ impl GpuFilter {
         );
         readback.unmap();
         Ok(())
+    }
+}
+
+impl TexturePipelines {
+    /// Records the drawing of `output` into `target`, with `source`'s alpha,
+    /// or of `source` as it is if `copy`.
+    #[expect(clippy::too_many_arguments, reason = "what a draw takes")]
+    fn encode_draw(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        output: &wgpu::Buffer,
+        target: &wgpu::Texture,
+        premultiply: bool,
+        copy: bool,
+    ) {
+        let draw = self.draw(device, target.format(), premultiply, copy);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("median-filter draw"),
+            layout: &draw.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("median-filter draw"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&draw);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// The pipeline that draws the output, or the source if `copy`, into a
+    /// target of `format`.
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        premultiply: bool,
+        copy: bool,
+    ) -> wgpu::RenderPipeline {
+        let mut draws = self.draws.lock().unwrap_or_else(PoisonError::into_inner);
+        draws
+            .entry((format, premultiply, copy))
+            .or_insert_with(|| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("median-filter draw"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &self.module,
+                        entry_point: Some("cover"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.module,
+                        entry_point: Some("draw"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[
+                                ("PREMULTIPLY", f64::from(u8::from(premultiply))),
+                                ("COPY", f64::from(u8::from(copy))),
+                            ],
+                            ..Default::default()
+                        },
+                        targets: &[Some(format.into())],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone()
     }
 }
 
@@ -911,19 +1214,21 @@ struct Plan {
 
 impl Plan {
     /// `ComputeFastIsotropicMedianFilterParams`, for `filter` of an image of
-    /// `image_size` pixels of `C`, of `channels` samples each.
+    /// `image_size` pixels of `C`, of `channels` samples each, in a texture if
+    /// `texture`.
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn new<C: OrdinalType>(
         filter: &MedianFilter,
         storage: u32,
         image_size: [u32; 2],
         channels: u32,
+        texture: bool,
     ) -> Self {
         let radius = filter.radius() as u32;
         let kernel = CircularKernel::new(radius as usize);
         let rank = kernel.rank(filter.percentile);
         let clip = filter.edges == Edges::Clip;
-        let variant = Variant::new::<C>(radius, u32::from(rank), clip, storage);
+        let variant = Variant::new::<C>(radius, u32::from(rank), clip, texture, storage);
         let mut insets: Vec<u32> = kernel.insets().iter().copied().map(u32::from).collect();
         if clip {
             // The rank of a window clipped to `n` of its pixels, after the

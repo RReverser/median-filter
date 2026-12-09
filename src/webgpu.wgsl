@@ -156,8 +156,9 @@ struct Dims {
 // With `dims.clip`, the rank of the percentile among `n` pixels follows, at
 // `2 * radius + 1 + n`, for each `n` up to the window's.
 @group(0) @binding(1) var<storage, read> insets: array<u32>;
-// The image's samples, packed into words.
-@group(0) @binding(2) var<storage, read> input: array<u32>;
+// The image, and `read_sample` of its samples: packed into words of a
+// buffer, or a texture's texels.
+{{INPUT}}
 // The filtered samples, packed as the input's, into words that start as zeros.
 // Neighbouring samples of a word can come from other tiles' workgroups.
 @group(0) @binding(3) var<storage, read_write> output: array<atomic<u32>>;
@@ -236,8 +237,7 @@ fn read_input(pixel: vec2<u32>) -> u32 {
     if any(at < vec2<i32>(0)) || any(vec2<u32>(at) >= dims.image_size) {
         return 0u;
     }
-    let index = (u32(at.y) * dims.image_size.x + u32(at.x)) * dims.channels + tile.channel;
-    return extractBits(input[index / SAMPLES_PER_WORD], index % SAMPLES_PER_WORD * SAMPLE_BITS, SAMPLE_BITS);
+    return read_sample(vec2<u32>(at));
 }
 
 fn write_output(out: vec2<u32>, value: u32) {
