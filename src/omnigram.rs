@@ -29,10 +29,6 @@ unsafe impl<K: Axis> Pod for OmnigramItem<K> {}
 
 /// How the blocks of an axis's coordinates are stored and tested.
 pub trait BlockAxis: Axis {
-    /// Whether these are bytes, whose window tests some targets limit to
-    /// differences of `Arch::MAX_COORD_DIFF`.
-    const BYTES: bool;
-
     /// The coordinates of `CoordBlock::LEN` consecutive ordinals.
     type Block: Copy + Zeroable + Send + Sync;
 
@@ -48,8 +44,6 @@ pub trait BlockAxis: Axis {
 }
 
 impl BlockAxis for u8 {
-    const BYTES: bool = true;
-
     type Block = CoordBlock;
 
     #[inline]
@@ -91,8 +85,6 @@ impl WideBlock {
 }
 
 impl BlockAxis for u16 {
-    const BYTES: bool = false;
-
     type Block = WideBlock;
 
     #[inline]
