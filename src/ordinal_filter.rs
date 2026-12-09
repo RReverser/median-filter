@@ -8,17 +8,17 @@ use crate::arch::Arch;
 use crate::filter::MedianFilter;
 use crate::geometry::{CircularRegion, PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
-use crate::omnigram::Omnigram;
-use crate::ordinal::OrdinalType;
+use crate::omnigram::{BlockAxis, Omnigram};
+use crate::ordinal::{Ordinal, OrdinalType};
 use crate::pivot::{
     FilterScratch, FirstRowScratch, MAX_TRANSPOSED_PIXELS, Pivots, SolvedColumn, SolvedPixel,
     TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT,
 };
-use crate::tile::MAX_TILE_SIDE;
+use crate::tile::MAX_WIDE_TILE_SIDE;
 use crate::view::{View, ViewMut};
 
 /// Holds the kernel, rank, and inverse map used to scan an ordinal tile.
-pub struct OrdinalFilter<'a, A: Arch> {
+pub struct OrdinalFilter<'a, K: BlockAxis, A: Arch> {
     /// Circular geometry used to scan this tile.
     kernel: &'a CircularKernel,
     /// One-based position of the requested value within the window support.
@@ -28,9 +28,9 @@ pub struct OrdinalFilter<'a, A: Arch> {
     percentile: f32,
     /// Where the tile lies in the image, if windows leave out the pixels
     /// beyond its edges.
-    clip: Option<Clip>,
+    clip: Option<Clip<K>>,
     /// Sorted pixels and coordinates used to map ordinals back to source data.
-    omnigram: &'a Omnigram<'a>,
+    omnigram: &'a Omnigram<'a, K>,
     /// The processor's own ways of doing some steps.
     arch: A,
 }
@@ -39,16 +39,16 @@ pub struct OrdinalFilter<'a, A: Arch> {
 /// own pixels: those from `first` to `last` on both axes. The rest are the
 /// tile's zero padding.
 #[derive(Debug, Clone, Copy)]
-pub struct Clip {
+pub struct Clip<K: BlockAxis> {
     /// The image's first pixel, or the tile's first where the image starts
     /// before the tile.
-    pub first: TileCoord,
+    pub first: TileCoord<K>,
     /// The image's last pixel, or the tile's last where the image ends after
     /// the tile.
-    pub last: TileCoord,
+    pub last: TileCoord<K>,
 }
 
-impl<'a, A: Arch> OrdinalFilter<'a, A> {
+impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
     /// Prepares row buffers for the first horizontal window sweep.
     ///
     /// The first output row steps the circular kernel horizontally, adding
@@ -66,7 +66,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     ///   * * * * * * * * * * * * * A B C D E F G H             H H H H H H H H
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
-    fn transpose_first_rows<'s, O: OrdinalType>(
+    fn transpose_first_rows<'s, O: Ordinal<Axis = K>>(
         &self,
         ordinal_input: View<O::Stored>,
         leaving: &'s mut [O::Stored; MAX_TRANSPOSED_PIXELS],
@@ -99,7 +99,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
         // Shears/transposes the kernel's rows into the buffer, a block of
         // rows at a time. Rows past the kernel's transpose as zeros into the
         // padding, which the row alignment leaves room for.
-        let zeros = [O::Stored::default(); MAX_TILE_SIDE];
+        let zeros = [O::Stored::default(); MAX_WIDE_TILE_SIDE];
         let rows = self.kernel.diameter() + 1;
         for first_row in (0..rows).step_by(TRANSPOSE_BLOCK) {
             let mut sides = [(&zeros[..steps], &zeros[..steps]); TRANSPOSE_BLOCK];
@@ -157,7 +157,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     // Kept out of line for the searches' sake, as `write_row` is.
     #[inline(never)]
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn solve_first_row<O: OrdinalType, C: OrdinalType>(
+    fn solve_first_row<O: Ordinal<Axis = K>, C: OrdinalType>(
         &self,
         ordinal_input: View<O::Stored>,
         cardinal_output: &mut [C],
@@ -225,7 +225,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Produces the first output row and each column's pivot state from the
     /// solutions the previous tile forwarded for its overlapping last row.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    fn resume_first_row<O: OrdinalType, C: OrdinalType>(
+    fn resume_first_row<O: Ordinal<Axis = K>, C: OrdinalType>(
         &self,
         ordinal_input: View<O::Stored>,
         offsets: &[PixelOffset],
@@ -266,8 +266,8 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     pub fn new(
         kernel: &'a CircularKernel,
         percentile: f32,
-        clip: Option<Clip>,
-        omnigram: &'a Omnigram,
+        clip: Option<Clip<K>>,
+        omnigram: &'a Omnigram<'a, K>,
         arch: A,
     ) -> Self {
         debug_assert!((0.0..=1.0).contains(&percentile));
@@ -306,7 +306,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// checks rather than for a call.
     #[expect(clippy::inline_always, reason = "called for every output pixel")]
     #[inline(always)]
-    fn rank_at(&self, region: CircularRegion) -> u16 {
+    fn rank_at(&self, region: CircularRegion<'_, K>) -> u16 {
         let Some(clip) = self.clip else {
             return self.rank;
         };
@@ -324,7 +324,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// [`Self::rank_at`] says.
     #[cold]
     #[inline(never)]
-    fn clipped_rank(&self, Vec2([left, top]): Vec2<usize>, clip: Clip) -> u16 {
+    fn clipped_rank(&self, Vec2([left, top]): Vec2<usize>, clip: Clip<K>) -> u16 {
         let (Vec2([first_x, first_y]), Vec2([last_x, last_y])) =
             (clip.first.0.to_usize(), clip.last.0.to_usize());
         let diameter = self.kernel.diameter();
@@ -370,7 +370,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// row further down, and that row's solutions are left there in turn
     /// instead of being written.
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
-    pub fn apply<O: OrdinalType, C: OrdinalType>(
+    pub fn apply<O: Ordinal<Axis = K>, C: OrdinalType>(
         self,
         ordinal_input: View<O::Stored>,
         has_previous_tile: bool,
@@ -437,7 +437,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     // LLVM can be left spilling a search's constants and reloading them for
     // every block.
     #[inline(never)]
-    fn write_row<O: OrdinalType, C: OrdinalType>(
+    fn write_row<O: Ordinal<Axis = K>, C: OrdinalType>(
         &self,
         ordinal_input: View<O::Stored>,
         row: usize,
@@ -456,7 +456,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     //
     // Kept out of line for the searches' sake, as `write_row` is.
     #[inline(never)]
-    fn forward_row<O: OrdinalType>(
+    fn forward_row<O: Ordinal<Axis = K>>(
         &self,
         ordinal_input: View<O::Stored>,
         row: usize,
@@ -474,12 +474,12 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
     /// Updates entering and leaving pixel counts up front, then lazily yields
     /// each column's window along with its ranked ordinal. `ordinal_input`
     /// starts at the top row of the previous output row's windows.
-    fn solve_row<O: OrdinalType>(
+    fn solve_row<O: Ordinal<Axis = K>>(
         &self,
         ordinal_input: View<O::Stored>,
         row: usize,
         pivot: &mut Pivots<'_, O>,
-    ) -> impl Iterator<Item = SolvedPixel<'a>> {
+    ) -> impl Iterator<Item = SolvedPixel<'a, K>> {
         pivot.update_counts(ordinal_input, self.kernel);
 
         zip(0.., pivot.iter_mut()).map(move |(col, pivot)| {

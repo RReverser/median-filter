@@ -12,14 +12,14 @@ use crate::bits::count_ones;
 use crate::filter::MedianFilter;
 use crate::geometry::{CircularRegion, PixelOffset, TileCoord};
 use crate::kernel::{CircularKernel, KernelSpan};
-use crate::omnigram::{CoordBlock, Omnigram};
-use crate::ordinal::OrdinalType;
-use crate::tile::MAX_TILE_SIDE;
+use crate::omnigram::{BlockAxis, CoordBlock, Omnigram};
+use crate::ordinal::Ordinal;
+use crate::tile::MAX_WIDE_TILE_SIDE;
 use crate::view::View;
 
 /// Tracks an ordinal threshold and the number of window values below it.
 #[derive(Default, Debug, Clone, Copy)]
-pub struct Pivot<O: OrdinalType> {
+pub struct Pivot<O: Ordinal> {
     /// Ordinal threshold that approximates the window's ranked value.
     pub value: O,
     /// Number of window values strictly below `value`.
@@ -27,19 +27,19 @@ pub struct Pivot<O: OrdinalType> {
 }
 
 /// The solution for one output pixel, with the pivot it leaves its column.
-pub struct SolvedColumn<O: OrdinalType> {
+pub struct SolvedColumn<O: Ordinal> {
     /// Exact ordinal of the window's ranked value.
-    pub ordinal: u16,
+    pub ordinal: u32,
     /// Block-aligned pivot state for solving the pixel below.
     pub pivot: Pivot<O>,
 }
 
 /// The solution for one output pixel.
-pub struct SolvedPixel<'a> {
+pub struct SolvedPixel<'a, K: BlockAxis> {
     /// The pixel's window.
-    pub region: CircularRegion<'a>,
+    pub region: CircularRegion<'a, K>,
     /// Exact ordinal of the window's ranked value.
-    pub ordinal: u16,
+    pub ordinal: u32,
 }
 
 /// One column's pivot, borrowed from wherever its fields are stored.
@@ -56,7 +56,7 @@ pub struct PivotMut<'a, O> {
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 #[repr(C)]
-pub struct FilterScratch<O: OrdinalType> {
+pub struct FilterScratch<O: Ordinal> {
     _vector_alignment: [u16x32; 0],
     /// Pivot value of each output column, and of the columns that pad them
     /// (see `Pivots::new`).
@@ -76,7 +76,7 @@ pub struct FilterScratch<O: OrdinalType> {
 #[derive(Zeroable)]
 #[zeroable(bound = "")]
 #[repr(C)]
-pub struct FirstRowScratch<O: OrdinalType> {
+pub struct FirstRowScratch<O: Ordinal> {
     _vector_alignment: [u16x32; 0],
     /// For each step right along the first output row, the pixels that
     /// leave the window on its left edge, one kernel row after another, as
@@ -100,9 +100,9 @@ const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 /// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
 //
 // Each output column takes a padded row of at most `diameter + 16` pixels,
-// and there are at most `MAX_TILE_SIDE - diameter` output columns; the product peaks
-// where the two are equal.
-pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
+// and there are at most `MAX_WIDE_TILE_SIDE - diameter` output columns; the
+// product peaks where the two are equal.
+pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_WIDE_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
 
 /// Most columns that pad a tile's output columns for count updates.
 pub const MAX_COLUMN_PADDING: usize = 64;
@@ -122,7 +122,7 @@ pub struct Pivots<'a, O> {
     columns: usize,
 }
 
-impl<'a, O: OrdinalType> Pivots<'a, O> {
+impl<'a, O: Ordinal> Pivots<'a, O> {
     /// Pivots of `columns` output columns, padded to whole vectors of count
     /// updates (see `count_columns`), in the scratch buffers.
     //
@@ -148,7 +148,7 @@ impl<'a, O: OrdinalType> Pivots<'a, O> {
 /// the output columns to a multiple of: 64 for byte ordinals where the
 /// target compares them so (see `Arch::MASKED_COUNTS`), and 32 for all
 /// others.
-const fn count_columns<O: OrdinalType>() -> usize {
+const fn count_columns<O: Ordinal>() -> usize {
     if O::BYTES && Native::MASKED_COUNTS {
         64
     } else {
@@ -156,7 +156,7 @@ const fn count_columns<O: OrdinalType>() -> usize {
     }
 }
 
-impl<O: OrdinalType> Pivots<'_, O> {
+impl<O: Ordinal> Pivots<'_, O> {
     /// The output columns' values and counts, without the padding.
     #[inline]
     fn columns(&mut self) -> (&mut [O], &mut [u16]) {
@@ -246,7 +246,13 @@ impl<O: OrdinalType> Pivots<'_, O> {
     ///
     /// Whole vectors of `N` columns are updated by `V`, which covers them
     /// all, as they are padded to a multiple of `N` (see `Pivots::new`).
-    #[inline]
+    //
+    // Inlined into `update_counts_by`, as LLVM did before wide tiles gave
+    // it a second caller of the same code: out of line, each call pays
+    // again for checking and slicing the spans, which for tiles a few
+    // vectors wide is a large share of the updates' own work.
+    #[expect(clippy::inline_always, reason = "measured: see above")]
+    #[inline(always)]
     fn add_spans<V: VectorUpdate<N>, const N: usize, const K: usize>(
         &mut self,
         spans: [Span<'_, O::Stored>; K],
@@ -380,7 +386,7 @@ count_vector! {
 // AVX2's single-span loop, where the counts' loads no longer folded into
 // the additions.
 trait VectorUpdate<const N: usize> {
-    fn update<O: OrdinalType, const K: usize>(
+    fn update<O: Ordinal, const K: usize>(
         count: &mut [u16; N],
         value: &[O; N],
         spans: [SpanLanes<'_, O::Stored, N>; K],
@@ -390,7 +396,7 @@ trait VectorUpdate<const N: usize> {
 impl<V: CountVector<N>, const N: usize> VectorUpdate<N> for V {
     #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
     #[inline(always)]
-    fn update<O: OrdinalType, const K: usize>(
+    fn update<O: Ordinal, const K: usize>(
         count: &mut [u16; N],
         value: &[O; N],
         spans: [SpanLanes<'_, O::Stored, N>; K],
@@ -405,7 +411,7 @@ struct WordLanes;
 impl VectorUpdate<COUNT_LANES> for WordLanes {
     #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
     #[inline(always)]
-    fn update<O: OrdinalType, const K: usize>(
+    fn update<O: Ordinal, const K: usize>(
         count: &mut [u16; COUNT_LANES],
         value: &[O; COUNT_LANES],
         spans: [SpanLanes<'_, O::Stored, COUNT_LANES>; K],
@@ -431,7 +437,7 @@ struct ByteLanes;
 impl VectorUpdate<64> for ByteLanes {
     #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
     #[inline(always)]
-    fn update<O: OrdinalType, const K: usize>(
+    fn update<O: Ordinal, const K: usize>(
         count: &mut [u16; 64],
         value: &[O; 64],
         spans: [SpanLanes<'_, O::Stored, 64>; K],
@@ -460,7 +466,7 @@ impl VectorUpdate<64> for ByteLanes {
 // every vector, passing the spans' pixels through memory.
 #[expect(clippy::inline_always, reason = "measured: see above")]
 #[inline(always)]
-fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: usize>(
+fn add_span_lanes<V: CountVector<N>, O: Ordinal, const N: usize, const K: usize>(
     count: &mut [u16; N],
     value: &[O; N],
     spans: [SpanLanes<'_, O::Stored, N>; K],
@@ -477,7 +483,7 @@ fn add_span_lanes<V: CountVector<N>, O: OrdinalType, const N: usize, const K: us
 /// Byte ordinals' spans as bytes.
 #[expect(clippy::inline_always, reason = "as `add_span_lanes`")]
 #[inline(always)]
-fn span_bytes<O: OrdinalType, const N: usize, const K: usize>(
+fn span_bytes<O: Ordinal, const N: usize, const K: usize>(
     spans: [SpanLanes<'_, O::Stored, N>; K],
 ) -> [SpanLanes<'_, i8, N>; K] {
     // A loop rather than `array::map`, as in `add_spans`.
@@ -517,7 +523,7 @@ fn add_wide_lanes<V: CountVector<N>, S: Copy + Into<i16>, const N: usize, const 
 /// Spans of the kernel folded into each pass over a row of counts.
 const SPANS_PER_PASS: usize = 4;
 
-impl<O: OrdinalType> PivotMut<'_, O> {
+impl<O: Ordinal> PivotMut<'_, O> {
     /// Moves the pivot toward `rank` and returns the matching ordinal value.
     ///
     /// Searches whole blocks in the required direction, updating the cached
@@ -530,22 +536,22 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     pub fn search_up_down(
         self,
         kernel: &CircularKernel,
-        center: TileCoord,
+        center: TileCoord<O::Axis>,
         rank: u16,
-        omnigram: &Omnigram,
+        omnigram: &Omnigram<'_, O::Axis>,
         arch: impl Arch,
-    ) -> u16 {
+    ) -> u32 {
         let region = CircularRegion { kernel, center };
         let mut count_val = *self.count;
-        let mut pivot_val = self.value.cast_to_u16();
+        let mut pivot_val = self.value.to_exact();
 
-        debug_assert!(pivot_val.is_multiple_of(CoordBlock::LEN_U16));
+        debug_assert!(pivot_val.is_multiple_of(CoordBlock::LEN_U32));
 
         let (lo, hi) = omnigram.search_blocks(pivot_val);
 
         if count_val >= rank {
             for chunk in lo.iter().rev() {
-                let cmp = chunk.cmp(region, arch);
+                let cmp = O::Axis::inside(chunk, region, arch);
 
                 let cmp_count = count_ones(cmp);
 
@@ -555,34 +561,34 @@ impl<O: OrdinalType> PivotMut<'_, O> {
                     // From there the next search takes the chunk itself
                     // first if it goes up, and the one below if it goes
                     // down, rather than this chunk again.
-                    *self.value = O::cast_from_u16(pivot_val - CoordBlock::LEN_U16);
+                    *self.value = O::from_exact(pivot_val - CoordBlock::LEN_U32);
                     *self.count = count_val - cmp_count;
 
                     // The `count_val - rank + 1`th item from the block's top,
                     // counted from its bottom instead: no bits to reverse.
-                    return pivot_val - CoordBlock::LEN_U16
-                        + arch.nth_set_bit(cmp, cmp_count - (count_val - rank));
+                    return pivot_val - CoordBlock::LEN_U32
+                        + u32::from(arch.nth_set_bit(cmp, cmp_count - (count_val - rank)));
                 }
 
-                pivot_val -= CoordBlock::LEN_U16;
+                pivot_val -= CoordBlock::LEN_U32;
                 count_val -= cmp_count;
             }
         } else {
             for chunk in hi {
-                let cmp = chunk.cmp(region, arch);
+                let cmp = O::Axis::inside(chunk, region, arch);
 
                 let cmp_count = count_ones(cmp);
 
                 if cmp_count >= rank - count_val {
                     // The solution is in this chunk, store the aligned pivot and iterate through elements.
 
-                    *self.value = O::cast_from_u16(pivot_val);
+                    *self.value = O::from_exact(pivot_val);
                     *self.count = count_val;
 
-                    return pivot_val + arch.nth_set_bit(cmp, rank - count_val);
+                    return pivot_val + u32::from(arch.nth_set_bit(cmp, rank - count_val));
                 }
 
-                pivot_val += CoordBlock::LEN_U16;
+                pivot_val += CoordBlock::LEN_U32;
                 count_val += cmp_count;
             }
         }
@@ -591,7 +597,7 @@ impl<O: OrdinalType> PivotMut<'_, O> {
     }
 }
 
-impl<O: OrdinalType> Pivot<O> {
+impl<O: Ordinal> Pivot<O> {
     /// Borrows the fields the same way a column of `Pivots` does.
     pub const fn as_mut(&mut self) -> PivotMut<'_, O> {
         PivotMut {

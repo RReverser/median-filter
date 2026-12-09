@@ -8,7 +8,6 @@ use super::Arch;
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::omnigram::{CoordBlock, OmnigramItem};
 use crate::pivot::TRANSPOSE_BLOCK;
-use crate::tile::SortPosition;
 
 /// `A` on a processor that runs `pdep` in hardware.
 #[derive(Clone, Copy, Default)]
@@ -49,6 +48,7 @@ impl<A: Arch> FastPdep<A> {
 impl<A: Arch> Arch for FastPdep<A> {
     const MAX_COORD_DIFF: Option<usize> = A::MAX_COORD_DIFF;
     const MASKED_COUNTS: bool = A::MASKED_COUNTS;
+    const MIN_WIDE_RADIUS: Option<usize> = A::MIN_WIDE_RADIUS;
 
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
@@ -112,7 +112,7 @@ impl<A: Arch> Arch for FastPdep<A> {
     }
 
     #[inline]
-    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+    fn counts_to_positions(self, entries: &mut [u16]) {
         self.0.counts_to_positions(entries);
     }
 

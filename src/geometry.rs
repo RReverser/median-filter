@@ -109,31 +109,58 @@ impl<T: Sub<Output = T> + Copy> Sub<T> for Vec2<T> {
     }
 }
 
-impl Vec2<u8> {
-    /// Widens both numbers, as `to_bytes` narrows them.
+/// A tile-local coordinate along one axis: a byte, for tiles of up to 256
+/// pixels a side, or 16 bits, for wider ones.
+pub trait Axis: Pod + Eq + Debug + Send + Sync + Into<usize> {
+    /// `axis`, which input tile limits keep within this type.
+    fn narrow(axis: usize) -> Self;
+}
+
+impl Axis for u8 {
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn narrow(axis: usize) -> Self {
+        debug_assert!(Self::try_from(axis).is_ok(), "coordinate out of range");
+        axis as Self
+    }
+}
+
+impl Axis for u16 {
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn narrow(axis: usize) -> Self {
+        debug_assert!(Self::try_from(axis).is_ok(), "coordinate out of range");
+        axis as Self
+    }
+}
+
+impl<K: Axis> Vec2<K> {
+    /// Widens both numbers, as `narrow` narrows them.
     #[inline]
     pub fn to_usize(self) -> Vec2<usize> {
-        self.map(usize::from)
+        self.map(Into::into)
     }
 }
 
 impl Vec2<usize> {
-    /// Narrows both numbers to bytes, which input tile limits keep
+    /// Narrows both numbers to `K`, which input tile limits keep
     /// tile-local positions within.
     #[inline]
-    #[expect(clippy::cast_possible_truncation)]
+    pub fn narrow<K: Axis>(self) -> Vec2<K> {
+        self.map(K::narrow)
+    }
+
+    /// Narrows both numbers to bytes, as `narrow`.
+    #[inline]
     pub fn to_bytes(self) -> Vec2<u8> {
-        self.map(|axis| {
-            debug_assert!(u8::try_from(axis).is_ok(), "coordinate out of range");
-            axis as u8
-        })
+        self.narrow()
     }
 }
 
 /// The position of a pixel within its input tile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Zeroable, Pod)]
 #[repr(transparent)]
-pub struct TileCoord(pub Vec2<u8>);
+pub struct TileCoord<K = u8>(pub Vec2<K>);
 
 /// The position of a pixel within a window, counted from the top left corner
 /// of the window's bounding square.
@@ -144,14 +171,14 @@ pub struct PixelOffset(pub Vec2<u8>);
 
 /// A circular kernel translated to one tile-local output position.
 #[derive(Clone, Copy)]
-pub struct CircularRegion<'a> {
+pub struct CircularRegion<'a, K: Axis = u8> {
     /// Kernel geometry defining the region's shape.
     pub kernel: &'a CircularKernel,
     /// Tile-local center of the output window.
-    pub center: TileCoord,
+    pub center: TileCoord<K>,
 }
 
-impl<'a> CircularRegion<'a> {
+impl<'a, K: Axis> CircularRegion<'a, K> {
     /// Iterates over the runs of `image` pixels covered by each row of the region.
     pub fn rows<'i, T: Copy>(self, image: View<'i, T>) -> impl Iterator<Item = &'i [T]> + 'i
     where
@@ -171,14 +198,14 @@ impl<'a> CircularRegion<'a> {
 
     /// Returns where in this window the pixel at `coord` is.
     #[inline]
-    pub fn offset_of(self, coord: TileCoord) -> PixelOffset {
+    pub fn offset_of(self, coord: TileCoord<K>) -> PixelOffset {
         PixelOffset((coord.0.to_usize() - self.corner()).to_bytes())
     }
 
     /// Returns the pixel at `offset` in this window.
     #[inline]
-    pub fn coord_at(self, offset: PixelOffset) -> TileCoord {
-        TileCoord((self.corner() + offset.0.to_usize()).to_bytes())
+    pub fn coord_at(self, offset: PixelOffset) -> TileCoord<K> {
+        TileCoord((self.corner() + offset.0.to_usize()).narrow())
     }
 }
 

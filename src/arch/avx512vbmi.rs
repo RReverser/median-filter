@@ -7,7 +7,6 @@ use super::avx512::{Avx512, permute_indices};
 use crate::geometry::CircularRegion;
 use crate::omnigram::CoordBlock;
 use crate::pivot::TRANSPOSE_BLOCK;
-use crate::tile::SortPosition;
 
 /// x86-64 with AVX-512 VBMI, and so with AVX-512BW.
 #[derive(Clone, Copy, Default)]
@@ -15,6 +14,7 @@ pub struct Avx512Vbmi;
 
 impl Arch for Avx512Vbmi {
     const MASKED_COUNTS: bool = Avx512::MASKED_COUNTS;
+    const MIN_WIDE_RADIUS: Option<usize> = Avx512::MIN_WIDE_RADIUS;
 
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
@@ -50,7 +50,7 @@ impl Arch for Avx512Vbmi {
     }
 
     #[inline]
-    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+    fn counts_to_positions(self, entries: &mut [u16]) {
         Avx512.counts_to_positions(entries);
     }
 

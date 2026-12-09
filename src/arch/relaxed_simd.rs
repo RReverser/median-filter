@@ -14,6 +14,8 @@ use crate::omnigram::{CoordBlock, OmnigramItem};
 pub struct RelaxedSimd;
 
 impl Arch for RelaxedSimd {
+    const MIN_WIDE_RADIUS: Option<usize> = Simd128::MIN_WIDE_RADIUS;
+
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {
         Simd128.byte_popcounts(mask)

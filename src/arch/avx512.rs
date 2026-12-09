@@ -15,7 +15,6 @@ use super::avx2::Avx2;
 use crate::geometry::CircularRegion;
 use crate::omnigram::CoordBlock;
 use crate::pivot::TRANSPOSE_BLOCK;
-use crate::tile::SortPosition;
 
 /// x86-64 with AVX-512BW, and so with AVX2.
 #[derive(Clone, Copy, Default)]
@@ -23,6 +22,10 @@ pub struct Avx512;
 
 impl Arch for Avx512 {
     const MASKED_COUNTS: bool = true;
+
+    // Measured as for AVX2, alike: level at 100, and from 104 ahead, by
+    // 15 to 50% up to 108 and 29 times as fast at 124.
+    const MIN_WIDE_RADIUS: Option<usize> = Some(100);
 
     /// As by default, but compared unsigned, which AVX-512 does in one
     /// instruction, and so without clamping the differences.
@@ -108,7 +111,7 @@ impl Arch for Avx512 {
     /// 32 entries at a time, as `vpermt2w` carries sums across all four
     /// 128-bit lanes in one instruction a step.
     #[inline]
-    fn counts_to_positions(self, entries: &mut [SortPosition]) {
+    fn counts_to_positions(self, entries: &mut [u16]) {
         crate::sort::counts_to_positions::<u16x32, 32>(entries);
     }
 
