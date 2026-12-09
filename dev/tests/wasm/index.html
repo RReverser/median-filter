@@ -5,17 +5,26 @@
   { "imports": { "wasm-feature-detect": "/node_modules/wasm-feature-detect/dist/esm/index.js" } }
 </script>
 <script type="module">
-  // Filters `dev/examples/rincon.png` through the public wrapper at radius 50
-  // and counts the samples that differ by more than 1 from `rincon.out.png`,
-  // which `dev/examples/rincon.rs` wrote natively; see `run.js`. Browsers
-  // decode the 16-bit input to 8 bits by keeping the high byte, where `image`
-  // rounds, so input samples differ by up to 1. Both are monotonic, and a
-  // median commutes with those, so the outputs differ by up to 1 as well.
-  // Also filters the image as an `ImageBitmap`, which the filter reads a
-  // strip at a time through a canvas, counts the samples where that differs
-  // from the `ImageData` output, which should be none, and checks that the
-  // bitmap is left open. And filters the PNG file itself, as a `Blob`, which
-  // the filter decodes, with `ImageDecoder` where it can, and counts the same.
+  // Filters `dev/examples/rincon.png` through the public wrapper at radius
+  // 50, and counts the samples that differ by more than 1 from
+  // `rincon.out.png`, which `dev/examples/rincon.rs` wrote natively; see
+  // `run.js`. Browsers decode the 16-bit input to 8 bits by keeping the high
+  // byte, where `image` rounds, so input samples differ by up to 1. Both
+  // conversions are monotonic, and a median commutes with those, so the
+  // outputs differ by up to 1 as well.
+  //
+  // It also filters the image in the other forms the filter takes, and
+  // counts the samples that differ from the `ImageData` output, which should
+  // be none:
+  //
+  // - an `ImageBitmap`, read through WebGL or a canvas, which must be left
+  //   open;
+  // - the PNG file itself, as a `Blob`, decoded with `ImageDecoder` where
+  //   the browser can.
+  //
+  // For each, it checks that the rows yielded are the image's width and add
+  // up to its height. Last, it checks that breaking out of the loop after
+  // the first run of rows stops the filter.
   try {
     const { default: percentileFilter } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
@@ -28,14 +37,33 @@
     };
     const pixels = async (name) => imageData(await bitmap(name));
     const [input, expected] = await Promise.all([pixels('rincon.png'), pixels('rincon.out.png')]);
-    const output = await percentileFilter(input, 50);
-    const differing = output.data.filter((value, i) => Math.abs(value - expected.data[i]) > 1).length;
+    // The rows `percentileFilter` yields for `image`, joined, and whether
+    // they fit the image.
+    let rowsFit = true;
+    const filtered = async (image) => {
+      const data = new Uint8ClampedArray(input.data.length);
+      let y = 0;
+      for await (const rows of percentileFilter(image, 50)) {
+        rowsFit &&= rows.width === input.width && y + rows.height <= input.height;
+        if (rowsFit) data.set(rows.data, y * input.width * 4);
+        y += rows.height;
+      }
+      rowsFit &&= y === input.height;
+      return data;
+    };
+    const output = await filtered(input);
+    const differing = output.filter((value, i) => Math.abs(value - expected.data[i]) > 1).length;
     const source = await bitmap('rincon.png');
-    const strips = imageData(await percentileFilter(source, 50));
-    const differingBitmap = strips.data.filter((value, i) => value !== output.data[i]).length;
+    const strips = await filtered(source);
+    const differingBitmap = strips.filter((value, i) => value !== output[i]).length;
     const bitmapOpen = source.width === input.width;
-    const decoded = imageData(await percentileFilter(await file('rincon.png'), 50));
-    const differingBlob = decoded.data.filter((value, i) => value !== output.data[i]).length;
+    const decoded = await filtered(await file('rincon.png'));
+    const differingBlob = decoded.filter((value, i) => value !== output[i]).length;
+    let firstOnly = 0;
+    for await (const _ of percentileFilter(input, 50)) {
+      firstOnly++;
+      break;
+    }
     window.results = {
       isolated: crossOriginIsolated,
       threads: navigator.hardwareConcurrency,
@@ -43,6 +71,8 @@
       differingBitmap,
       bitmapOpen,
       differingBlob,
+      rowsFit,
+      firstOnly,
     };
   } catch (error) {
     window.results = { error: String(error?.stack ?? error) };

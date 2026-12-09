@@ -105,15 +105,30 @@ keeps 16-bit histograms in a map. On the same machine, it takes:
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
 `js/index.js` exports `percentileFilter(image, radius, percentile = 0.5)` as
-its default. It filters the red, green and blue of an image with a thread
-pool, and keeps alpha, without ever blocking the thread that calls it, so it
-can be called on the page's main thread. Give it an `ImageData` for an
-`ImageData` back, or an `ImageBitmap`, canvas, `<img>` or anything else
-`createImageBitmap` takes for an `ImageBitmap` back. Either way it reads the
-image a strip of rows at a time: a bitmap through WebGL where that draws in
-hardware, or else from a canvas, and a `Blob` decoded with `ImageDecoder`
-where it can. Each of those ways is
-exported on its own too. The threads share memory, so the page has to be
+its default. It filters the red, green and blue of an image on a thread
+pool, and keeps alpha. It never blocks the thread that calls it, so it can
+run on the page's main thread.
+
+`image` can be an `ImageData`, an `ImageBitmap`, a canvas, an `<img>`, a
+`Blob`, or anything else `createImageBitmap` takes. The filter reads it a
+strip of rows at a time: it decodes a `Blob` with `ImageDecoder` where it
+can, reads other bitmaps through WebGL where that renders in hardware, and
+otherwise reads them from a canvas.
+
+It's an async generator of the output's rows, top to bottom. Each run of
+rows is yielded as an `ImageData` as soon as it's final:
+
+```js
+let y = 0;
+for await (const rows of percentileFilter(image, 25)) {
+  context.putImageData(rows, 0, y);
+  y += rows.height;
+}
+```
+
+Breaking out of the loop stops the filter.
+
+The threads share memory, so the page has to be
 [cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
 with
 

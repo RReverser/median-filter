@@ -45,4 +45,6 @@ if (result.differing) throw new Error(`${result.differing} samples differ from r
 if (result.differingBitmap) throw new Error(`${result.differingBitmap} samples differ between the ImageBitmap and ImageData outputs`);
 if (!result.bitmapOpen) throw new Error('the ImageBitmap given was closed');
 if (result.differingBlob) throw new Error(`${result.differingBlob} samples differ between the Blob and ImageData outputs`);
+if (!result.rowsFit) throw new Error("the rows yielded don't add up to the image");
+if (result.firstOnly !== 1) throw new Error('breaking out of the loop went on');
 console.log('ok');
