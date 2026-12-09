@@ -41,16 +41,23 @@ window still sees the original pixels, so clone the image first if you need
 it. Each channel is filtered separately, alpha is left alone, and pixels
 beyond the edges count as zero. It runs on Rayon's thread pool.
 
-`percentile_filter` also takes a percentile and picks that value of each
-window instead of the median: 0.0 for the smallest, 1.0 for the largest.
-`percentile_filter_with_edges` also takes `Edges::Clip`, so that each window
-holds only the image's own pixels instead of zeros beyond its edges.
+`MedianFilter` does the rest. It can pick another percentile of each window
+instead of the median, from 0.0 for the smallest to 1.0 for the largest, and
+with `Edges::Clip`, each window holds only the image's own pixels instead of
+zeros beyond its edges:
 
-`StripFilter` filters an image that arrives a strip of rows at a time, such
-as from a decoder, and hands back each row once it's final, so the whole
-image is never in memory: it holds about twice the radius and a few strips
-of rows. It gives the same pixels as `percentile_filter_with_edges`, about as
-fast.
+```rust
+use median_filter::{Edges, MedianFilter};
+
+let filter = MedianFilter::new(25)?.percentile(0.25)?.edges(Edges::Clip);
+filter.apply(&mut image);
+```
+
+`MedianFilter::strips` filters an image that arrives a strip of rows at a
+time, such as from a decoder, and hands back each row as soon as it's final.
+The whole image is never in memory: the filter holds only about twice the
+radius plus a few strips of rows. The output is the same as
+`MedianFilter::apply`'s, and it's about as fast.
 
 SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 another target CPU to use its instructions. The only check at run time is for

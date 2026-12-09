@@ -3,7 +3,7 @@ use color_backtrace::default_output_stream;
 use image::ImageBuffer;
 use image::Luma;
 use image::Primitive;
-use median_filter::{FilterError, median_filter, percentile_filter};
+use median_filter::{FilterError, MedianFilter, median_filter};
 use median_filter_dev::ffi;
 use proptest::prelude::*;
 use proptest::property_test;
@@ -88,13 +88,17 @@ fn photo_percentiles() {
     let u16_img = image::imageops::crop_imm(&img.to_luma16(), 600, 900, 400, 300).to_image();
     for radius in [3, 20, 60] {
         for percentile in [0.0, 0.1, 0.25, 0.9, 1.0] {
+            let filter = MedianFilter::new(radius)
+                .unwrap()
+                .percentile(percentile)
+                .unwrap();
             let cpp = ffi::percentile_filter_u8(&u8_img, radius, percentile);
             let mut rust = u8_img.clone();
-            percentile_filter(&mut rust, radius, percentile).unwrap();
+            filter.apply(&mut rust);
             assert!(rust == cpp, "u8, radius {radius}, percentile {percentile}");
             let cpp = ffi::percentile_filter_u16(&u16_img, radius, percentile);
             let mut rust = u16_img.clone();
-            percentile_filter(&mut rust, radius, percentile).unwrap();
+            filter.apply(&mut rust);
             assert!(rust == cpp, "u16, radius {radius}, percentile {percentile}");
         }
     }
@@ -118,7 +122,11 @@ fn test_u8(
 ) {
     let cpp = ffi::percentile_filter_u8(&img.0, radius, percentile);
     let mut rust = img.0.clone();
-    percentile_filter(&mut rust, radius, percentile).unwrap();
+    let filter = MedianFilter::new(radius)
+        .unwrap()
+        .percentile(percentile)
+        .unwrap();
+    filter.apply(&mut rust);
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -130,7 +138,11 @@ fn test_u16(
 ) {
     let cpp = ffi::percentile_filter_u16(&img.0, radius, percentile);
     let mut rust = img.0.clone();
-    percentile_filter(&mut rust, radius, percentile).unwrap();
+    let filter = MedianFilter::new(radius)
+        .unwrap()
+        .percentile(percentile)
+        .unwrap();
+    filter.apply(&mut rust);
     prop_assert_eq!(PrintableImg(rust), PrintableImg(cpp));
 }
 
@@ -146,13 +158,13 @@ fn rejects_radius_above_maximum() {
 
 #[test]
 fn rejects_percentile_outside_unit_range() {
-    let img = ImageBuffer::<Luma<u8>, _>::new(4, 4);
+    let filter = MedianFilter::new(1).unwrap();
     for percentile in [0.0, 1.0] {
-        assert!(percentile_filter(&mut img.clone(), 1, percentile).is_ok());
+        assert!(filter.clone().percentile(percentile).is_ok());
     }
     for percentile in [-0.01, 1.01, f32::NAN] {
         assert_eq!(
-            percentile_filter(&mut img.clone(), 1, percentile).err(),
+            filter.clone().percentile(percentile).err(),
             Some(FilterError::InvalidPercentile)
         );
     }

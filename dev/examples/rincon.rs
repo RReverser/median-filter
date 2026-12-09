@@ -1,4 +1,4 @@
-use median_filter::{Edges, percentile_filter_with_edges};
+use median_filter::{Edges, MedianFilter};
 
 fn main() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap();
@@ -14,7 +14,8 @@ fn main() {
     // Apply the median filter, over only the image's own pixels near its
     // edges, as the JavaScript bindings do
     let mut filtered = img.clone();
-    percentile_filter_with_edges(&mut filtered, radius, 0.5, Edges::Clip).unwrap();
+    let filter = MedianFilter::new(radius).unwrap().edges(Edges::Clip);
+    filter.apply(&mut filtered);
     filtered
         .save("rincon.out.png")
         .expect("Failed to save rincon.out.png");

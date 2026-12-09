@@ -7,7 +7,7 @@
 //! need cross-origin isolation. `pnpm build` builds it with and without
 //! relaxed SIMD, and the wrapper loads whichever the engine supports.
 
-use crate::{Edges, MAX_RADIUS, StripFilter};
+use crate::{Edges, MAX_RADIUS, MedianFilter};
 use image::Rgba;
 use js_sys::Uint8ClampedArray;
 use wasm_bindgen::prelude::*;
@@ -60,20 +60,21 @@ pub fn percentile_filter_image_data(
     if input.length() < len {
         return Err(JsError::new("`ImageData` holds fewer pixels than its size").into());
     }
-    let mut filter =
-        StripFilter::<Rgba<u8>>::new(width, height, radius, percentile, Edges::Clip, STRIP_ROWS)
-            .map_err(JsError::from)?;
+    let filter = MedianFilter::new(radius)
+        .and_then(|filter| filter.percentile(percentile))
+        .map_err(JsError::from)?
+        .edges(Edges::Clip);
+    let mut filter = filter.strips::<Rgba<u8>>(width, height, STRIP_ROWS);
     let output = Uint8ClampedArray::new_with_length(len);
-    let mut given = 0;
+    // Where the next strip comes from in the input, and the next finished
+    // row goes in the output: rows finish in order.
+    let (mut given, mut at) = (0, 0);
     while let Some(mut strip) = filter.next_strip() {
         #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
         let end = given + strip.len() as u32;
         input.subarray(given, end).copy_to(&mut strip);
         given = end;
-        let finished = strip.commit();
-        #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
-        let mut at = (finished.first_row() * width as usize * 4) as u32;
-        for run in finished.runs() {
+        for run in strip.commit().runs() {
             #[expect(clippy::cast_possible_truncation, reason = "within the image's length")]
             let end = at + run.len() as u32;
             output.subarray(at, end).copy_from(run);

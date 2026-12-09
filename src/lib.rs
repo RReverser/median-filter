@@ -62,15 +62,27 @@
 //! alpha is left alone, and pixels beyond the edges count as zero. It runs on
 //! Rayon's thread pool.
 //!
-//! [`percentile_filter`] also takes a percentile and picks that value of each
-//! window instead of the median: 0.0 for the smallest, 1.0 for the largest.
-//! [`percentile_filter_with_edges`] also takes [`Edges::Clip`], so that each
-//! window holds only the image's own pixels instead of zeros beyond its edges.
+//! [`MedianFilter`] does the rest. It can pick another percentile of each
+//! window instead of the median, from 0.0 for the smallest to 1.0 for the
+//! largest, and with [`Edges::Clip`], each window holds only the image's own
+//! pixels instead of zeros beyond its edges:
 //!
-//! [`StripFilter`] filters an image that arrives a strip of rows at a time, such
-//! as from a decoder, and hands back each row once it's final, so the whole
-//! image is never in memory: it holds about twice the radius and a few strips
-//! of rows. It gives the same pixels as [`percentile_filter`], about as fast.
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use median_filter::{Edges, MedianFilter};
+//!
+//! let mut image = image::open("photo.png")?.to_rgb8();
+//! let filter = MedianFilter::new(25)?.percentile(0.25)?.edges(Edges::Clip);
+//! filter.apply(&mut image);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`MedianFilter::strips`] filters an image that arrives a strip of rows at a
+//! time, such as from a decoder, and hands back each row once it's final, so
+//! the whole image is never in memory: it holds about twice the radius and a
+//! few strips of rows. It gives the same pixels as [`MedianFilter::apply`],
+//! about as fast.
 //!
 //! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 //! another target CPU to use its instructions. The only check at run time is for
@@ -94,7 +106,7 @@ use std::error::Error;
 use std::fmt::{self, Debug};
 use std::ops::{Deref, DerefMut, Range};
 
-use filter::MedianFilter;
+pub use filter::MedianFilter;
 use ordinal::OrdinalType;
 use tile::MAX_TILE_SIDE;
 
@@ -111,7 +123,7 @@ mod sort;
 mod tile;
 mod view;
 
-/// Largest radius [`median_filter`] and [`percentile_filter`] accept.
+/// Largest radius [`median_filter`] and [`MedianFilter`] accept.
 //
 // An input tile must still fit, beside the window's diameter, the narrowest
 // output tile, and windows this large always use 16-bit ordinals. The window
@@ -162,10 +174,11 @@ pub enum Edges {
     Clip,
 }
 
-/// Applies a circular-window median filter with zero padding at image edges,
-/// in place.
+/// Applies a circular-window median filter of `radius` to `img`, in place,
+/// with zero padding at its edges.
 ///
-/// The same as [`percentile_filter`] at the 0.5 percentile.
+/// The same as [`MedianFilter::new`] with `radius`, applied to `img`; see
+/// [`MedianFilter::apply`].
 ///
 /// # Errors
 ///
@@ -179,23 +192,16 @@ where
     P: Pixel<Subpixel: OrdinalType>,
     Container: DerefMut<Target = [P::Subpixel]>,
 {
-    percentile_filter(img, radius, 0.5)
+    MedianFilter::new(radius)?.apply(img);
+    Ok(())
 }
 
-/// Replaces each pixel, in place, with the value at `percentile` in the
-/// circle of `radius` around it.
+/// Replaces each pixel of `img`, in place, with the value at `percentile` in
+/// the circle of `radius` around it, with zero padding at its edges.
 ///
-/// The `percentile` is 0.0 for the smallest, 0.5 for the median and 1.0 for
-/// the largest, with zero padding at image edges.
-///
-/// Takes pixels of any number of 8- or 16-bit channels, and filters each
-/// channel on its own, but for alpha: a pixel type with
-/// [`HAS_ALPHA`](Pixel::HAS_ALPHA), whose alpha is its last channel, as in
-/// [`image`]'s own, keeps it unchanged. A `radius` of zero leaves the image
-/// unchanged.
-///
-/// Filters the image as it was: each pixel's window holds the original
-/// pixels, never filtered ones. Clone the image first to keep it.
+/// The same as [`MedianFilter::new`] with `radius` and
+/// [`MedianFilter::percentile`] with `percentile`, applied to `img`; see
+/// [`MedianFilter::apply`].
 ///
 /// # Errors
 ///
@@ -211,52 +217,117 @@ where
     P: Pixel<Subpixel: OrdinalType>,
     Container: DerefMut<Target = [P::Subpixel]>,
 {
-    percentile_filter_with_edges(img, radius, percentile, Edges::Zero)
-}
-
-/// A [`percentile_filter`] whose windows near the image's edges hold what
-/// `edges` says.
-///
-/// With [`Edges::Clip`], each window holds only its pixels in the image, and
-/// the value at `percentile` is taken of those. With [`Edges::Zero`], it is
-/// [`percentile_filter`].
-///
-/// # Errors
-///
-/// The same as [`percentile_filter`].
-pub fn percentile_filter_with_edges<P, Container>(
-    img: &mut ImageBuffer<P, Container>,
-    radius: u32,
-    percentile: f32,
-    edges: Edges,
-) -> Result<(), FilterError>
-where
-    P: Pixel<Subpixel: OrdinalType>,
-    Container: DerefMut<Target = [P::Subpixel]>,
-{
-    if radius > MAX_RADIUS {
-        return Err(FilterError::RadiusTooLarge);
-    }
-    if !(0.0..=1.0).contains(&percentile) {
-        return Err(FilterError::InvalidPercentile);
-    }
-    if radius > 0 {
-        MedianFilter::new(radius as usize, percentile, edges).apply(img);
-    }
+    MedianFilter::new(radius)?
+        .percentile(percentile)?
+        .apply(img);
     Ok(())
 }
 
-/// A [`percentile_filter`] of an image that arrives a strip of rows at a time.
+impl MedianFilter {
+    /// A filter of `radius` that selects each window's median, with zero
+    /// padding at the image's edges; [`Self::percentile`] and
+    /// [`Self::edges`] change those. A `radius` of zero leaves images
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::RadiusTooLarge`] if `radius` is above
+    /// [`MAX_RADIUS`].
+    pub fn new(radius: u32) -> Result<Self, FilterError> {
+        if radius > MAX_RADIUS {
+            return Err(FilterError::RadiusTooLarge);
+        }
+        Ok(Self::with_options(radius as usize, 0.5, Edges::Zero))
+    }
+
+    /// Selects the value at `percentile` of each window instead of the
+    /// median: 0.0 for the smallest, 0.5 for the median and 1.0 for the
+    /// largest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidPercentile`] if `percentile` is outside
+    /// `0.0..=1.0` or NaN.
+    pub fn percentile(mut self, percentile: f32) -> Result<Self, FilterError> {
+        if !(0.0..=1.0).contains(&percentile) {
+            return Err(FilterError::InvalidPercentile);
+        }
+        self.percentile = percentile;
+        Ok(self)
+    }
+
+    /// Makes the windows of pixels near the image's edges hold what `edges`
+    /// says.
+    #[must_use]
+    pub const fn edges(mut self, edges: Edges) -> Self {
+        self.edges = edges;
+        self
+    }
+
+    /// Replaces each pixel of `img`, in place, with the value the filter
+    /// selects in the circle around it.
+    ///
+    /// Takes pixels of any number of 8- or 16-bit channels, and filters each
+    /// channel on its own, but for alpha: a pixel type with
+    /// [`HAS_ALPHA`](Pixel::HAS_ALPHA), whose alpha is its last channel, as in
+    /// [`image`]'s own, keeps it unchanged.
+    ///
+    /// Filters the image as it was: each pixel's window holds the original
+    /// pixels, never filtered ones. Clone the image first to keep it.
+    pub fn apply<P, Container>(&self, img: &mut ImageBuffer<P, Container>)
+    where
+        P: Pixel<Subpixel: OrdinalType>,
+        Container: DerefMut<Target = [P::Subpixel]>,
+    {
+        self.apply_image(img);
+    }
+
+    /// The filter of an image of `width` by `height` pixels that arrives
+    /// `strip_rows` rows at a time, the last strip maybe fewer, as from a
+    /// decoder. It gives the same pixels as [`Self::apply`]; see
+    /// [`StripFilter`].
+    ///
+    /// # Panics
+    ///
+    /// If `strip_rows` is zero.
+    #[must_use]
+    pub fn strips<P: Pixel<Subpixel: OrdinalType> + 'static>(
+        &self,
+        width: u32,
+        height: u32,
+        strip_rows: u32,
+    ) -> StripFilter<P> {
+        assert!(strip_rows > 0, "strips must have rows");
+        let (width, height, strip_rows) = (width as usize, height as usize, strip_rows as usize);
+        let row_len = width * usize::from(P::CHANNEL_COUNT);
+        let driver: Box<dyn filter::StripDriver<P::Subpixel>> =
+            if self.radius() == 0 || width == 0 || height == 0 {
+                Box::new(filter::Unfiltered::new(row_len, strip_rows))
+            } else {
+                self.strip_driver::<P>(width, height, strip_rows)
+            };
+        StripFilter {
+            driver,
+            height,
+            strip_rows,
+            given: 0,
+            finished: 0,
+        }
+    }
+}
+
+/// A [`MedianFilter`] of an image that arrives a strip of rows at a time,
+/// from [`MedianFilter::strips`].
 ///
 /// Rows come from a decoder, say, and leave the same way, into an encoder:
 /// the filter holds only the rows it still needs, about twice the radius and
 /// a few strips, rather than the whole image.
 ///
 /// ```no_run
-/// # use median_filter::{Edges, StripFilter};
+/// # use median_filter::MedianFilter;
 /// # fn decode(_: &mut [u8]) {}
 /// # fn encode(_: &[u8]) {}
-/// let mut filter = StripFilter::<image::Rgb<u8>>::new(640, 480, 25, 0.5, Edges::Zero, 16)?;
+/// let mut filter = MedianFilter::new(25)?.strips::<image::Rgb<u8>>(640, 480, 16);
 /// while let Some(mut strip) = filter.next_strip() {
 ///     decode(&mut strip);
 ///     for row in strip.commit().rows() {
@@ -275,51 +346,6 @@ pub struct StripFilter<P: Pixel> {
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
-    /// A filter of an image of `width` by `height` pixels that arrives
-    /// `strip_rows` rows at a time, the last strip maybe fewer, whose windows
-    /// near the image's edges hold what `edges` says, as for
-    /// [`percentile_filter_with_edges`].
-    ///
-    /// # Errors
-    ///
-    /// The same as [`percentile_filter`].
-    ///
-    /// # Panics
-    ///
-    /// If `strip_rows` is zero.
-    pub fn new(
-        width: u32,
-        height: u32,
-        radius: u32,
-        percentile: f32,
-        edges: Edges,
-        strip_rows: u32,
-    ) -> Result<Self, FilterError> {
-        if radius > MAX_RADIUS {
-            return Err(FilterError::RadiusTooLarge);
-        }
-        if !(0.0..=1.0).contains(&percentile) {
-            return Err(FilterError::InvalidPercentile);
-        }
-        assert!(strip_rows > 0, "strips must have rows");
-        let (width, height, strip_rows) = (width as usize, height as usize, strip_rows as usize);
-        let row_len = width * usize::from(P::CHANNEL_COUNT);
-        let driver: Box<dyn filter::StripDriver<P::Subpixel>> =
-            if radius == 0 || width == 0 || height == 0 {
-                Box::new(filter::Unfiltered::new(row_len, strip_rows))
-            } else {
-                MedianFilter::new(radius as usize, percentile, edges)
-                    .strips::<P>(width, height, strip_rows)
-            };
-        Ok(Self {
-            driver,
-            height,
-            strip_rows,
-            given: 0,
-            finished: 0,
-        })
-    }
-
     /// The next strip of the image to fill, of whole rows of pixels, or
     /// `None` once all have been given. Rows returned by the previous
     /// [`StripMut::commit`] may be overwritten.
@@ -394,31 +420,14 @@ pub struct Finished<'a, P: Pixel> {
 }
 
 impl<P: Pixel<Subpixel: OrdinalType> + 'static> Finished<'_, P> {
-    /// The image's row of the first of them.
-    #[must_use]
-    pub const fn first_row(&self) -> usize {
-        self.rows.start
-    }
-
-    /// How many rows are final.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Whether no rows are final.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
     /// The rows' subpixels as at most two slices, split where the filter's
     /// buffer wraps around.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn runs(&self) -> impl Iterator<Item = &[P::Subpixel]> {
         let (filter, first) = (self.filter, self.filter.slot(self.rows.start));
-        let before_end = min(self.len(), filter.driver.buffer_rows() - first);
-        [(first, before_end), (0, self.len() - before_end)]
+        let len = self.rows.len();
+        let before_end = min(len, filter.driver.buffer_rows() - first);
+        [(first, before_end), (0, len - before_end)]
             .into_iter()
             .filter(|&(_, count)| count > 0)
             .map(move |(first, count)| filter.driver.rows(first, count))
