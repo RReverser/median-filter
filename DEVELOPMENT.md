@@ -346,6 +346,8 @@ against the first:
   includes decoding it.
 - `decoder`: the file given to `percentileFilterDecoder`, which decodes it
   with `ImageDecoder`.
+- `webgpu`: the bitmap given to `percentileFilterWebGpu`, which copies it
+  into a texture, filters it on the GPU and draws it through WebGPU.
 
 `--format jpeg` encodes the image as a JPEG first:
 

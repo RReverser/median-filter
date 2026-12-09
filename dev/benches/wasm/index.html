@@ -20,6 +20,8 @@
   // - `blob`: the encoded file given to `percentileFilterCanvas`, which
   //   decodes it too.
   // - `decoder`: the file given to `percentileFilterDecoder`.
+  // - `webgpu`: the bitmap given to `percentileFilterWebGpu`, which copies
+  //   it into a texture on the GPU and draws through WebGPU.
   //
   // A page times one build, so that no other build's thread pool competes
   // for the processor; see `run.js`.
@@ -53,10 +55,18 @@
         await percentileFilter(typeof image === 'function' ? image() : image, output, radius);
         if (!readPixel) {
           const gl = output.getContext('webgl2');
+          const flat = !gl && output.getContext('2d');
           const pixel = new Uint8Array(4);
+          // A WebGPU canvas's pixel, drawn into a canvas of its own.
+          const one = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
           readPixel = gl
             ? () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
-            : () => output.getContext('2d').getImageData(0, 0, 1, 1);
+            : flat
+              ? () => flat.getImageData(0, 0, 1, 1)
+              : () => {
+                  one.drawImage(output, 0, 0, 1, 1, 0, 0, 1, 1);
+                  one.getImageData(0, 0, 1, 1);
+                };
         }
         readPixel();
       };
@@ -67,6 +77,7 @@
       webgl: () => draw(filters.percentileFilterWebGl, bitmap),
       blob: () => draw(filters.percentileFilterCanvas, blob),
       decoder: () => draw(filters.percentileFilterDecoder, blob),
+      webgpu: () => draw(filters.percentileFilterWebGpu, bitmap),
     }[source]();
 
     const lines = [];

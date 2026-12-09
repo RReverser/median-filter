@@ -24,7 +24,9 @@
   // - an `ImageBitmap`, read through WebGL or a canvas, which must be left
   //   open;
   // - the PNG file itself, as a `Blob`, decoded with `ImageDecoder` where
-  //   the browser can.
+  //   the browser can;
+  // - the `ImageData`, the `ImageBitmap` and the `Blob` on the GPU, through
+  //   `percentileFilterWebGpu`, where the browser has a WebGPU adapter.
   //
   // Each time, it checks that the canvas was resized to the image. Then it
   // checks that an `AbortSignal` stops the filter with its reason: one
@@ -33,7 +35,7 @@
   // Last, it filters the image once more, timed too, to check that the
   // aborted runs left the filter as it was.
   try {
-    const { default: percentileFilter } = await import('/js/index.js');
+    const { default: percentileFilter, percentileFilterWebGpu } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
     const bitmap = async (name) =>
       createImageBitmap(await file(name), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
@@ -69,6 +71,22 @@
     const bitmapOpen = source.width === input.width;
     const decoded = await filtered(await file('rincon.png'));
     const differingBlob = decoded.filter((value, i) => value !== output[i]).length;
+    // `null` where the browser has no WebGPU, or no adapter for it.
+    let differingWebGpu = null;
+    if (percentileFilterWebGpu) {
+      try {
+        let differing = 0;
+        for (const image of [input, source, await file('rincon.png')]) {
+          const canvas = new OffscreenCanvas(1, 1);
+          await percentileFilterWebGpu(image, canvas, 50);
+          sizeFits &&= canvas.width === input.width && canvas.height === input.height;
+          differing += pixelsOf(canvas).data.filter((value, i) => value !== output[i]).length;
+        }
+        differingWebGpu = differing;
+      } catch (error) {
+        if (!String(error?.message).startsWith('no GPU adapter')) throw error;
+      }
+    }
     // How a filter with `signal` ended: whether it rejected with `reason`.
     const reason = new Error('aborted');
     const endOf = (signal) =>
@@ -101,6 +119,7 @@
       differingBitmap,
       bitmapOpen,
       differingBlob,
+      differingWebGpu,
       sizeFits,
       abortedBefore,
       abortedWhile,

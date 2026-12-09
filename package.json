@@ -6,8 +6,8 @@
   "exports": "./js/index.js",
   "scripts": {
     "build": "pnpm build:simd128 && pnpm build:relaxed-simd",
-    "build:simd128": "cargo +nightly build --release -p median-filter --lib --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/median_filter.wasm",
-    "build:relaxed-simd": "cargo +nightly build --release -p median-filter --lib --target wasm32-unknown-unknown --config \"target.wasm32-unknown-unknown.rustflags=['-C', 'target-feature=+relaxed-simd']\" && wasm-bindgen --target web --out-dir pkg-relaxed target/wasm32-unknown-unknown/release/median_filter.wasm",
+    "build:simd128": "cargo +nightly build --release -p median-filter --lib --features webgpu --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/median_filter.wasm",
+    "build:relaxed-simd": "cargo +nightly build --release -p median-filter --lib --features webgpu --target wasm32-unknown-unknown --config \"target.wasm32-unknown-unknown.rustflags=['-C', 'target-feature=+relaxed-simd']\" && wasm-bindgen --target web --out-dir pkg-relaxed target/wasm32-unknown-unknown/release/median_filter.wasm",
     "bench": "node dev/benches/wasm/run.js",
     "bench:native": "node dev/benches/native/compare.js",
     "demo": "wrangler dev -c demo/wrangler.jsonc",

@@ -48,6 +48,8 @@ else if (result.differingWebGl) throw new Error(`${result.differingWebGl} sample
 if (result.differingBitmap) throw new Error(`${result.differingBitmap} samples differ between the ImageBitmap and ImageData outputs`);
 if (!result.bitmapOpen) throw new Error("the ImageBitmap given was closed");
 if (result.differingBlob) throw new Error(`${result.differingBlob} samples differ between the Blob and ImageData outputs`);
+if (result.differingWebGpu === null) console.log("WebGPU is unavailable");
+else if (result.differingWebGpu) throw new Error(`${result.differingWebGpu} samples differ between the WebGPU and CPU outputs`);
 if (!result.sizeFits) throw new Error("a canvas wasn't resized to the image");
 if (result.abortedBefore !== "rejected") throw new Error(`a signal aborted before the filter started: ${result.abortedBefore}`);
 if (result.abortedWhile !== "rejected") throw new Error(`a signal aborted while filtering: ${result.abortedWhile}`);

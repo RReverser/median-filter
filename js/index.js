@@ -341,6 +341,94 @@ const filterDecoder = async (blob, radius, percentile, output, signal) => {
   }
 };
 
+// The GPU filter's device, requested the first time it's needed, or
+// `undefined` where the build has no WebGPU filter or the browser no WebGPU.
+let gpuDevice;
+const webGpu = filter.webGpuDevice && navigator.gpu;
+const deviceOf = () => (gpuDevice ??= filter.webGpuDevice());
+
+// The texture the GPU filter reads each image from, made for the first image
+// of each size and kept for the next. Each call copies into it and submits
+// the filter before it awaits anything, so calls never share it in flight.
+let gpuSource;
+const sourceOf = (device, width, height) => {
+  if (gpuSource?.width !== width || gpuSource?.height !== height) {
+    gpuSource?.destroy();
+    gpuSource = device.createTexture({
+      size: [width, height],
+      format: 'rgba8unorm',
+      // `RENDER_ATTACHMENT` too, as `copyExternalImageToTexture` needs.
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+  return gpuSource;
+};
+
+// Each canvas's WebGPU context, configured once for the device, in the
+// browser's preferred format, with colours premultiplied by alpha, as the
+// filter draws them.
+const gpuContexts = new WeakMap();
+const gpuContextOf = (canvas, device) => {
+  let context = gpuContexts.get(canvas);
+  if (!context) {
+    const webGpuContext = canvas.getContext('webgpu');
+    if (!webGpuContext) throw new TypeError('the canvas has a context other than WebGPU');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    webGpuContext.configure({ device, format, alphaMode: 'premultiplied' });
+    context = { context: webGpuContext, bgra: format === 'bgra8unorm' };
+    gpuContexts.set(canvas, context);
+  }
+  return context;
+};
+
+// What `copyExternalImageToTexture` takes as it is; anything else, such as a
+// `Blob`, is made a bitmap first.
+const copyable = [
+  'ImageBitmap',
+  'ImageData',
+  'HTMLImageElement',
+  'HTMLVideoElement',
+  'VideoFrame',
+  'HTMLCanvasElement',
+  'OffscreenCanvas',
+].flatMap((name) => globalThis[name] ?? []);
+const sizeOf = (image) =>
+  image instanceof globalThis.VideoFrame
+    ? [image.displayWidth, image.displayHeight]
+    : image instanceof globalThis.HTMLVideoElement
+      ? [image.videoWidth, image.videoHeight]
+      : image instanceof globalThis.HTMLImageElement
+        ? [image.naturalWidth, image.naturalHeight]
+        : [image.width, image.height];
+
+// Copies `image` into a texture, filters that on the GPU, and draws the
+// result into `canvas`'s WebGPU context: the image never comes back to the
+// CPU. Resolves once the GPU has drawn it.
+const filterWebGpu = async (image, canvas, radius, percentile = 0.5, { signal } = {}) => {
+  signal?.throwIfAborted();
+  const device = await deviceOf();
+  const bitmap = copyable.some((type) => image instanceof type)
+    ? undefined
+    : await createImageBitmap(image, { premultiplyAlpha: 'none' });
+  try {
+    signal?.throwIfAborted();
+    const source = bitmap ?? image;
+    const [width, height] = sizeOf(source);
+    // An image without pixels has nothing to draw, and WebGPU can't make an
+    // empty texture.
+    if (!width || !height) return;
+    resize(canvas, width, height);
+    const { context, bgra } = gpuContextOf(canvas, device);
+    const texture = sourceOf(device, width, height);
+    device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: false }, [width, height]);
+    filter.percentileFilterWebGpu(texture, context.getCurrentTexture(), bgra, radius, percentile);
+  } finally {
+    bitmap?.close();
+  }
+  await device.queue.onSubmittedWorkDone();
+  signal?.throwIfAborted();
+};
+
 // The fastest ways this browser has to filter a bitmap and an encoded image,
 // chosen once. Whether `ImageDecoder` supports a type is asked the first
 // time that type comes up, and remembered.
@@ -390,3 +478,10 @@ export const percentileFilterCanvas = into(filterCanvas);
 export const percentileFilterWebGl = gl ? into(filterWebGl) : undefined;
 /** `percentileFilter` of a `Blob` decoded with `ImageDecoder`, or `undefined` if it's unavailable. */
 export const percentileFilterDecoder = globalThis.ImageDecoder ? into(filterDecoder) : undefined;
+/**
+ * `percentileFilter` on the GPU through WebGPU, or `undefined` if WebGPU is
+ * unavailable: the image is copied into a texture, filtered there and drawn
+ * into `canvas`, which gets a WebGPU context, without coming back to the
+ * CPU. Rejects if the browser has WebGPU but no adapter.
+ */
+export const percentileFilterWebGpu = webGpu ? filterWebGpu : undefined;

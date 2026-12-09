@@ -200,3 +200,121 @@ pub async fn percentile_filter_strips(
     })
     .await
 }
+
+#[cfg(all(feature = "webgpu", target_os = "unknown"))]
+thread_local! {
+    /// The GPU filter, which `webGpuDevice` makes, on the page's thread,
+    /// which a browser's WebGPU objects stay on.
+    static GPU: std::cell::OnceCell<&'static crate::webgpu::GpuFilter> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Requests a GPU device for `percentileFilterWebGpu`, the first time, and
+/// resolves to its `GPUDevice`, which JavaScript configures canvases and
+/// makes textures with.
+///
+/// # Errors
+///
+/// Rejects if there's no WebGPU adapter or device.
+///
+/// # Panics
+///
+/// If wgpu gave the page a device of a backend other than WebGPU, which it
+/// has no other of.
+#[cfg(all(feature = "webgpu", target_os = "unknown"))]
+#[wasm_bindgen(js_name = webGpuDevice)]
+#[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+pub async fn web_gpu_device() -> Result<JsValue, JsValue> {
+    let gpu = if let Some(gpu) = GPU.with(|gpu| gpu.get().copied()) {
+        gpu
+    } else {
+        let gpu = crate::webgpu::GpuFilter::new()
+            .await
+            .map_err(JsError::from)?;
+        // A call made meanwhile may have set one already.
+        GPU.with(|cell| *cell.get_or_init(|| Box::leak(Box::new(gpu))))
+    };
+    Ok(gpu
+        .device()
+        .as_webgpu()
+        .expect("a browser's device is WebGPU's")
+        .clone()
+        .into())
+}
+
+/// Applies the filter `percentileFilterStrips` applies, on the GPU, from one
+/// texture into another, and submits the work: the image never leaves the
+/// GPU.
+///
+/// `source` is a `GPUTexture` of 8-bit RGBA that the filter binds and copies
+/// into, and `target` a canvas's current texture of the same size, of BGRA
+/// if `bgra` and otherwise RGBA, configured with premultiplied alpha. Both
+/// are of the device `webGpuDevice` resolved to.
+///
+/// # Errors
+///
+/// Throws if `webGpuDevice` hasn't resolved, as `percentileFilterStrips`
+/// does for `radius` and `percentile`, and if the textures don't fit the
+/// filter.
+#[cfg(all(feature = "webgpu", target_os = "unknown"))]
+#[wasm_bindgen(js_name = percentileFilterWebGpu)]
+pub fn percentile_filter_webgpu(
+    source: JsValue,
+    target: JsValue,
+    bgra: bool,
+    radius: u32,
+    percentile: f32,
+) -> Result<(), JsValue> {
+    use crate::webgpu::wgpu;
+
+    let gpu = GPU
+        .with(|gpu| gpu.get().copied())
+        .ok_or_else(|| JsError::new("`webGpuDevice` hasn't resolved"))?;
+    let filter = MedianFilter::new(radius)
+        .and_then(|filter| filter.percentile(percentile))
+        .map_err(JsError::from)?
+        .edges(Edges::Clip);
+    // Each texture as it is in JavaScript: wgpu takes the description on
+    // trust.
+    let wrap = |texture: JsValue, format, usage| {
+        let texture: wgpu::webgpu::GpuTexture = texture.unchecked_into();
+        let size = wgpu::Extent3d {
+            width: texture.width(),
+            height: texture.height(),
+            depth_or_array_layers: 1,
+        };
+        gpu.device().create_texture_from_webgpu_handle(
+            texture,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            },
+            None,
+        )
+    };
+    let source = wrap(
+        source,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let target = wrap(
+        target,
+        if bgra {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    gpu.apply_texture(&filter, &source, &target, true)
+        .map_err(JsError::from)?;
+    Ok(())
+}
