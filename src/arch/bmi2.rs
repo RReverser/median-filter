@@ -48,7 +48,6 @@ impl<A: Arch> FastPdep<A> {
 impl<A: Arch> Arch for FastPdep<A> {
     const MAX_COORD_DIFF: Option<usize> = A::MAX_COORD_DIFF;
     const MASKED_COUNTS: bool = A::MASKED_COUNTS;
-    const MIN_WIDE_RADIUS: Option<usize> = A::MIN_WIDE_RADIUS;
 
     #[inline]
     fn byte_popcounts(self, mask: u64) -> u64 {

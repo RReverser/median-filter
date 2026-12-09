@@ -128,11 +128,6 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// it doesn't handle them all.
     const MAX_COORD_DIFF: Option<usize> = None;
 
-    /// The radius from which tiles of every pixel type take block ordinals
-    /// and 16-bit coordinates, where this target's window tests of those
-    /// cost little enough that it differs from `OrdinalType::MIN_WIDE_RADIUS`.
-    const MIN_WIDE_RADIUS: Option<usize> = None;
-
     /// The set bits of each byte of `mask`, in that byte.
     //
     // LLVM's vectorizers count the bits of bytes loaded from memory, but

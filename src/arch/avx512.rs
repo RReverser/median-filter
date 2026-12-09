@@ -23,10 +23,6 @@ pub struct Avx512;
 impl Arch for Avx512 {
     const MASKED_COUNTS: bool = true;
 
-    // Measured as for AVX2, alike: level at 100, and from 104 ahead, by
-    // 15 to 50% up to 108 and 29 times as fast at 124.
-    const MIN_WIDE_RADIUS: Option<usize> = Some(100);
-
     /// As by default, but compared unsigned, which AVX-512 does in one
     /// instruction, and so without clamping the differences.
     //

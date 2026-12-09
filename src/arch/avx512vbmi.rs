@@ -14,7 +14,6 @@ pub struct Avx512Vbmi;
 
 impl Arch for Avx512Vbmi {
     const MASKED_COUNTS: bool = Avx512::MASKED_COUNTS;
-    const MIN_WIDE_RADIUS: Option<usize> = Avx512::MIN_WIDE_RADIUS;
 
     #[inline]
     fn square_pairs(self, diff: u8x64) -> u16x32 {
