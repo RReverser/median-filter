@@ -5,14 +5,17 @@
 //   node dev/benches/wasm/run.js [--baseline <dir>] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
-// as RGBA `ImageData`, and prints the median time at each radius and how much
-// memory the filter's workers held. Each visit to the page times `--runs`
-// runs at each radius, after one to warm up. With `--baseline`, a checkout of
+// as RGBA `ImageData`, and prints the median time at each radius, and the
+// most memory the page's renderer process held: its peak resident set, from
+// a memory dump of Chrome's, with the page's own memory and its workers',
+// their JavaScript, Wasm and canvases. Each visit to the page runs in a
+// browser of its own, so that the peak is the page's alone, and times
+// `--runs` runs at each radius, after one to warm up. With `--baseline`, a checkout of
 // another revision, after its own `pnpm build`, is timed the same way in ABBA
 // order, `--rounds` times, and the ratio of the two printed, with whether
 // their outputs match.
 //
-// Each build is timed in a page of its own, opened and closed in turn, so
+// Each build is timed in a browser of its own, opened and closed in turn, so
 // that the builds' thread pools never share the processor. Needs the
 // packages in `package.json`, and Google Chrome.
 import path from 'node:path';
@@ -38,22 +41,54 @@ if (options.baseline) {
   mounts['/baseline/'] = path.resolve(options.baseline);
 }
 const server = await serve(mounts);
-// Measures memory right away, rather than at the next garbage collection.
-const browser = await chromium.launch({
-  channel: 'chrome',
-  args: ['--enable-blink-features=ForceEagerMeasureMemory'],
-});
 
-// Times a build's runs at each radius in a new page.
+// The largest peak resident set, in bytes, of `browser`'s renderer
+// processes, from a memory dump of Chrome's, which it takes on any system.
+const rendererPeak = async (browser) => {
+  const cdp = await browser.newBrowserCDPSession();
+  const events = [];
+  cdp.on('Tracing.dataCollected', ({ value }) => events.push(...value));
+  const complete = new Promise((resolve) => cdp.once('Tracing.tracingComplete', resolve));
+  await cdp.send('Tracing.start', {
+    traceConfig: {
+      includedCategories: ['disabled-by-default-memory-infra'],
+      excludedCategories: ['*'],
+      memoryDumpConfig: { triggers: [] },
+    },
+  });
+  // Reports failure, after waiting 15 s for the thread pool's workers, which
+  // block waiting for work and so can't add their part, even once
+  // terminated. The processes' totals are there.
+  await cdp.send('Tracing.requestMemoryDump', { levelOfDetail: 'background' });
+  await cdp.send('Tracing.end');
+  await complete;
+  const renderers = new Set(
+    events.filter(({ name, args }) => name === 'process_name' && args.name === 'Renderer').map(({ pid }) => pid),
+  );
+  const peaks = events
+    .filter(({ pid, args }) => renderers.has(pid) && args?.dumps?.process_totals?.peak_resident_set_size)
+    .map(({ args }) => parseInt(args.dumps.process_totals.peak_resident_set_size, 16));
+  if (!peaks.length) throw new Error("Chrome's memory dump has no renderer's peak resident set");
+  return Math.max(...peaks);
+};
+
+// Times a build's runs at each radius in a new browser.
 const visit = async (build) => {
+  const browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
-  page.on('pageerror', (error) => console.log('page error:', error.message));
+  // An error the page can't catch, as in its worker, ends the visit, rather
+  // than leave it waiting.
+  page.on('pageerror', (error) => {
+    console.log('page error:', error.message);
+    browser.close();
+  });
   const query = new URLSearchParams({ root: build.root, radii: options.radii, runs: options.runs });
   await page.goto(`${server.origin}/dev/benches/wasm/index.html?${query}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 30 * 60 * 1000 })
     .then((handle) => handle.jsonValue());
-  await page.close();
+  result.memory = await rendererPeak(browser);
+  await browser.close();
   if (result.error) throw new Error(result.error);
   return result;
 };
@@ -70,7 +105,6 @@ for (let round = 0; round < rounds; round++) {
     console.log(`round ${round + 1}/${rounds}, ${builds[i].name}: ${times.join(' | ')}`);
   }
 }
-await browser.close();
 server.close();
 
 const [first] = results[0];
@@ -91,5 +125,5 @@ first.lines.forEach(({ radius }, line) => {
 });
 const mib = (bytes) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 const memory = results.map((visits) => median(visits.map(({ memory }) => memory)));
-console.log(`workers' memory: ${memory.map((bytes, i) => `${builds[i].name} ${mib(bytes)}`).join(', ')}`);
+console.log(`renderer's peak memory: ${memory.map((bytes, i) => `${builds[i].name} ${mib(bytes)}`).join(', ')}`);
 if (differ) process.exitCode = 1;

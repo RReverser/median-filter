@@ -38,18 +38,7 @@
       lines.push({ radius, times, hash: hash >>> 0 });
     }
 
-    // What the workers hold, the filter's and its thread pool's, with the
-    // module's memory, which only grows, so is the most it used.
-    const { breakdown } = await performance.measureUserAgentSpecificMemory();
-    const memory = breakdown
-      .filter(({ attribution }) => attribution.some(({ scope }) => scope !== 'Window'))
-      .reduce((sum, { bytes }) => sum + bytes, 0);
-    window.results = {
-      threads: navigator.hardwareConcurrency,
-      size: [image.width, image.height],
-      lines,
-      memory,
-    };
+    window.results = { threads: navigator.hardwareConcurrency, size: [image.width, image.height], lines };
   } catch (error) {
     window.results = { error: String(error?.stack ?? error) };
   }
