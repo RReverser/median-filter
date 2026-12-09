@@ -152,16 +152,9 @@
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    const context = output.getContext('2d');
     try {
       const start = performance.now();
-      let y = 0;
-      for await (const rows of percentileFilter(image, radius.valueAsNumber, percentile.valueAsNumber / 100, {
-        signal,
-      })) {
-        context.putImageData(rows, 0, y);
-        y += rows.height;
-      }
+      await percentileFilter(image, output, radius.valueAsNumber, percentile.valueAsNumber / 100, { signal });
       caption.textContent = `Filtered in ${(performance.now() - start).toFixed(0)} ms`;
     } catch (error) {
       if (!signal.aborted) caption.textContent = `Failed: ${error}`;
