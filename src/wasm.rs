@@ -128,7 +128,9 @@ impl Drop for Abort {
 ///
 /// - `read(y, rows, view)` must copy `rows` rows of the image, from row `y`,
 ///   into `view`, or return a promise that does.
-/// - `write(view)` must copy a run of finished rows out of `view`.
+/// - `output(maxRows)` is called once, before `read`, with the most rows a
+///   run of finished rows can have, and must return `write(view)`, which
+///   must copy a run of finished rows out of `view`.
 ///
 /// Each `view` is of the module's memory, and is only valid until the call
 /// returns or its promise settles. If `read` or `write` throws, or the
@@ -151,7 +153,7 @@ pub async fn percentile_filter_strips(
     radius: u32,
     percentile: f32,
     read: js_sys::Function,
-    write: js_sys::Function,
+    output: js_sys::Function,
     signal: Option<AbortSignal>,
 ) -> Result<(), JsValue> {
     let filter = MedianFilter::new(radius)
@@ -168,6 +170,9 @@ pub async fn percentile_filter_strips(
             return Ok(());
         }
         let mut strips = filter.strips::<Rgba<u8>>(width, height);
+        let write: js_sys::Function = output
+            .call1(&JsValue::UNDEFINED, &strips.max_rows().into())?
+            .dyn_into()?;
         // The next row to read.
         let mut given = 0;
         loop {

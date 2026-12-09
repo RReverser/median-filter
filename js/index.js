@@ -23,92 +23,209 @@ export const maxRadius = filter.maxRadius();
 /** Whether the build in use has relaxed SIMD, which this engine supports. */
 export const relaxedSimd = relaxed;
 
+// Sizes `canvas` to the image. Setting a canvas's size clears it even when
+// the size is the same, so one already of the size is left as it is, and
+// keeps what it shows until the new rows are drawn over it.
+const resize = (canvas, width, height) => {
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+};
+
+// A program, made once for each WebGL 2 context, that draws a triangle
+// covering the canvas, each pixel of it the texel of the run's texture at its
+// column, and at its row from the top less `top`, the run's first row.
+// Drawing with it, rather than copying the texture with `blitFramebuffer`,
+// works into a drawing buffer of any kind, including the multisampled one of
+// a context with `antialias`, which a copy can't go into.
+const programs = new WeakMap();
+const programOf = (gl) => {
+  let program = programs.get(gl);
+  if (program) return program;
+  program = gl.createProgram();
+  const shader = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  };
+  shader(
+    gl.VERTEX_SHADER,
+    `#version 300 es
+    void main() {
+      gl_Position = vec4(float(gl_VertexID & 1) * 4.0 - 1.0, float(gl_VertexID >> 1) * 4.0 - 1.0, 0, 1);
+    }`,
+  );
+  shader(
+    gl.FRAGMENT_SHADER,
+    `#version 300 es
+    precision highp float;
+    uniform highp sampler2D rows;
+    // The canvas's height, less one, less the run's first row.
+    uniform int top;
+    out vec4 color;
+    void main() {
+      ivec2 at = ivec2(gl_FragCoord.xy);
+      color = texelFetch(rows, ivec2(at.x, top - at.y), 0);
+    }`,
+  );
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  programs.set(gl, program);
+  return program;
+};
+
+// Draws runs of finished rows into a WebGL 2 context's canvas. WebGL can't
+// upload pixels into the canvas's drawing buffer itself, so each run is
+// uploaded straight from a view of the module's memory into a texture that
+// holds the most rows a run can have, then drawn into the run's rows of the
+// canvas, whose drawing buffer keeps the rows drawn before. WebGL's rows go
+// bottom to top, so the drawing flips them. The context may be the caller's,
+// so each run sets the state it uses, other than what it binds to its own
+// vertex array, which it leaves as it was.
+const webGlOutput = (canvas, gl) => (width, height, maxRows) => {
+  resize(canvas, width, height);
+  const program = programOf(gl);
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, maxRows);
+  // No attributes: the vertex shader places the triangle by its vertices'
+  // indices.
+  const vertices = gl.createVertexArray();
+  const top = gl.getUniformLocation(program, 'top');
+  let y = 0;
+  return {
+    write(view) {
+      const rows = view.length / (width * 4);
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, view);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.useProgram(program);
+      gl.uniform1i(top, height - 1 - y);
+      gl.bindVertexArray(vertices);
+      gl.viewport(0, 0, width, height);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, height - y - rows, width, rows);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.RASTERIZER_DISCARD);
+      gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+      gl.disable(gl.SAMPLE_COVERAGE);
+      gl.colorMask(true, true, true, true);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      y += rows;
+    },
+    close() {
+      gl.deleteVertexArray(vertices);
+      gl.deleteTexture(texture);
+    },
+  };
+};
+
+// Puts runs of finished rows into a 2D context's canvas, through `ImageData`,
+// which can't view shared memory, so each run is copied out of the module's
+// memory first.
+const output2d = (canvas, context) => (width, height) => {
+  resize(canvas, width, height);
+  let y = 0;
+  return {
+    write(view) {
+      const rows = new ImageData(new Uint8ClampedArray(view), width);
+      const at = y;
+      // Put once the filter has gone on to its next strip, so that it reads
+      // that, and the threads filter it, meanwhile.
+      queueMicrotask(() => context.putImageData(rows, 0, at));
+      y += rows.height;
+    },
+    close() {},
+  };
+};
+
+// Where the output of a filter of `canvas` goes: a function of the image's
+// size, and the most rows a run can have, that sizes the canvas and returns a
+// `write(view)` of each run of finished rows, and `close()`. A canvas without
+// a context yet gets the one the filter reads bitmaps with: WebGL 2 where it
+// renders in hardware, and 2D otherwise. A canvas with a context is drawn
+// into through that.
+const outputOf = (canvas) => {
+  const webGl = () => {
+    const context = canvas.getContext('webgl2', {
+      antialias: false,
+      depth: false,
+      stencil: false,
+      // The filter's colours aren't premultiplied by alpha.
+      premultipliedAlpha: false,
+      // Keeps the rows drawn before each run's.
+      preserveDrawingBuffer: true,
+    });
+    return context && webGlOutput(canvas, context);
+  };
+  const flat = () => {
+    const context = canvas.getContext('2d');
+    return context && output2d(canvas, context);
+  };
+  const output = gl ? webGl() ?? flat() : flat() ?? webGl();
+  if (!output) throw new TypeError('the canvas has a context other than WebGL 2 or 2D');
+  return output;
+};
+
 // Filters an image of `width` by `height`. `read(y, rows, view)` must copy
 // `rows` rows of it, from row `y`, into `view`, or return a promise that
-// does. Calls `onRows` with an `ImageData` of each run of finished rows, and
-// stops, rejecting with its reason, once `signal` aborts.
-const filterStrips = (width, height, radius, percentile, read, onRows, signal) =>
-  filter.percentileFilterStrips(
-    width,
-    height,
-    radius,
-    percentile,
-    read,
-    (view) =>
-      // Copied out of the module's memory: `ImageData` can't view shared
-      // memory.
-      onRows(new ImageData(new Uint8ClampedArray(view), width)),
-    signal,
-  );
-
-// Turns `way(image, radius, percentile, onRows, signal)` into the async
-// generator `percentileFilter` describes. `way` must filter `image`, call
-// `onRows(rows)` with each run of finished rows, and stop once `signal`
-// aborts, with its reason.
-const rowsOf = (way) =>
-  async function* (image, radius, percentile = 0.5, { signal } = {}) {
-    signal?.throwIfAborted();
-    // Runs of rows not yet yielded, and a promise resolved when more arrive,
-    // the filter ends or `signal` aborts.
-    const runs = [];
-    let more = Promise.withResolvers();
-    let ended = false;
-    const wake = () => more.resolve();
-    signal?.addEventListener('abort', wake);
-    // Aborted when the loop ends, early or not.
-    const stopping = new AbortController();
-    // Stops the filter, which then rejects with the reason of whichever of
-    // the two aborted first.
-    const stopped = signal ? AbortSignal.any([signal, stopping.signal]) : stopping.signal;
-    const filtered = way(
-      image,
+// does. Writes each run of finished rows to `output`, and stops, rejecting
+// with its reason, once `signal` aborts.
+const filterStrips = async (width, height, radius, percentile, read, output, signal) => {
+  // An image without pixels has nothing to write, and WebGL can't make an
+  // empty texture.
+  if (!width || !height) return;
+  let target;
+  try {
+    await filter.percentileFilterStrips(
+      width,
+      height,
       radius,
       percentile,
-      (rows) => {
-        runs.push(rows);
-        more.resolve();
+      read,
+      (maxRows) => {
+        target = output(width, height, maxRows);
+        return (view) => target.write(view);
       },
-      stopped,
+      signal,
     );
-    filtered
-      .finally(() => {
-        ended = true;
-        more.resolve();
-      })
-      .catch(() => {});
-    try {
-      for (;;) {
-        await more.promise;
-        signal?.throwIfAborted();
-        more = Promise.withResolvers();
-        while (runs.length) {
-          yield runs.shift();
-          signal?.throwIfAborted();
-        }
-        if (ended) return await filtered;
-      }
-    } finally {
-      signal?.removeEventListener('abort', wake);
-      stopping.abort();
-      await filtered.catch((error) => {
-        if (error !== stopped.reason) throw error;
-      });
-    }
+  } finally {
+    target?.close();
+  }
+};
+
+// Turns `way(image, radius, percentile, output, signal)` into the function
+// `percentileFilter` describes.
+const into = (way) =>
+  async (image, canvas, radius, percentile = 0.5, { signal } = {}) => {
+    signal?.throwIfAborted();
+    return way(image, radius, percentile, outputOf(canvas), signal);
   };
 
 // Makes a bitmap of `image`, filters it with `way`, then closes it. Its
 // colours aren't premultiplied by alpha, as WebGL uploads them as they are.
-const withBitmap = (way) => async (image, radius, percentile, onRows, signal) => {
+const withBitmap = (way) => async (image, radius, percentile, output, signal) => {
   const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
   try {
-    return await way(bitmap, radius, percentile, onRows, signal);
+    return await way(bitmap, radius, percentile, output, signal);
   } finally {
     bitmap.close();
   }
 };
 
 // Copies each strip of an `ImageData` straight into the filter's memory.
-const filterImageData = ({ width, height, data }, radius, percentile, onRows, signal) => {
+const filterImageData = ({ width, height, data }, radius, percentile, output, signal) => {
   const rowLen = width * 4;
   return filterStrips(
     width,
@@ -116,13 +233,13 @@ const filterImageData = ({ width, height, data }, radius, percentile, onRows, si
     radius,
     percentile,
     (y, rows, view) => view.set(data.subarray(y * rowLen, (y + rows) * rowLen)),
-    onRows,
+    output,
     signal,
   );
 };
 
 // Draws a bitmap into a canvas, and reads that a strip of rows at a time.
-const filterCanvas = withBitmap((bitmap, radius, percentile, onRows, signal) => {
+const filterCanvas = withBitmap((bitmap, radius, percentile, output, signal) => {
   const { width, height } = bitmap;
   const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
   context.drawImage(bitmap, 0, 0);
@@ -132,7 +249,7 @@ const filterCanvas = withBitmap((bitmap, radius, percentile, onRows, signal) => 
     radius,
     percentile,
     (y, rows, view) => view.set(context.getImageData(0, y, width, rows).data),
-    onRows,
+    output,
     signal,
   );
 });
@@ -168,7 +285,7 @@ const gl = (() => {
 // texture, so each waits for the previous one to finish. Once the context is
 // lost, it reads from a canvas instead.
 let webGlCall = Promise.resolve();
-const filterWebGl = (image, radius, percentile, onRows, signal) => {
+const filterWebGl = (image, radius, percentile, output, signal) => {
   const call = webGlCall.then(() =>
     (gl.isContextLost()
       ? filterCanvas
@@ -182,14 +299,14 @@ const filterWebGl = (image, radius, percentile, onRows, signal) => {
               radius,
               percentile,
               (y, rows, view) => gl.readPixels(0, y, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, view),
-              onRows,
+              output,
               signal,
             );
           } finally {
             // Frees the texture's memory.
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           }
-        }))(image, radius, percentile, onRows, signal),
+        }))(image, radius, percentile, output, signal),
   );
   webGlCall = call.catch(() => {});
   return call;
@@ -198,7 +315,7 @@ const filterWebGl = (image, radius, percentile, onRows, signal) => {
 // Decodes an encoded image with `ImageDecoder`, without premultiplying its
 // colours, and converts it to RGBA a strip of rows at a time, straight into
 // the filter's memory.
-const filterDecoder = async (blob, radius, percentile, onRows, signal) => {
+const filterDecoder = async (blob, radius, percentile, output, signal) => {
   const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
   try {
     const { image } = await decoder.decode();
@@ -213,7 +330,7 @@ const filterDecoder = async (blob, radius, percentile, onRows, signal) => {
         percentile,
         (y, rows, view) =>
           image.copyTo(view, { rect: { x, y: top + y, width, height: rows }, layout, format: 'RGBA' }),
-        onRows,
+        output,
         signal,
       );
     } finally {
@@ -249,26 +366,27 @@ const filterBlob = globalThis.ImageDecoder
  * can, reads other bitmaps through WebGL where that renders in hardware, and
  * otherwise reads them from a canvas.
  *
- * Yields the output's rows, top to bottom, as soon as they're final: each run
- * of rows is an `ImageData` of its own, to put into a canvas, say. The whole
- * output is never held in memory, except wherever the caller puts it.
- * Breaking out of the loop stops the filter, and waits until it has
- * stopped.
+ * Draws the output into `canvas`, an `HTMLCanvasElement` or
+ * `OffscreenCanvas`, which it resizes to the image's size, top to bottom as
+ * the rows become final. Through WebGL 2, it uploads each run of rows straight
+ * from the filter's memory, so give it a canvas without a context, or with a
+ * WebGL 2 one that preserves its drawing buffer; a canvas with a 2D context
+ * gets each run through `ImageData`. Resolves once all of it is drawn.
  *
- * Once `signal` aborts, the loop throws its reason, as soon as the filter
+ * Once `signal` aborts, it rejects with its reason, as soon as the filter
  * has stopped: at once, or after reading the strip it's reading.
  *
- * @type {(image: ImageData | ImageBitmapSource, radius: number, percentile?: number, options?: { signal?: AbortSignal }) => AsyncGenerator<ImageData, void, void>}
+ * @type {(image: ImageData | ImageBitmapSource, canvas: HTMLCanvasElement | OffscreenCanvas, radius: number, percentile?: number, options?: { signal?: AbortSignal }) => Promise<void>}
  */
-export default rowsOf((image, ...args) =>
+export default into((image, ...args) =>
   (image instanceof ImageData ? filterImageData : image instanceof Blob ? filterBlob : filterBitmap)(image, ...args),
 );
 
 /** `percentileFilter` of an `ImageData`, whose strips are copied straight into the filter's memory. */
-export const percentileFilterImageData = rowsOf(filterImageData);
+export const percentileFilterImageData = into(filterImageData);
 /** `percentileFilter` of a bitmap, drawn into a canvas that's read a strip of rows at a time. */
-export const percentileFilterCanvas = rowsOf(filterCanvas);
+export const percentileFilterCanvas = into(filterCanvas);
 /** `percentileFilter` of a bitmap through WebGL, or `undefined` if WebGL 2 is unavailable or draws in software. */
-export const percentileFilterWebGl = gl ? rowsOf(filterWebGl) : undefined;
+export const percentileFilterWebGl = gl ? into(filterWebGl) : undefined;
 /** `percentileFilter` of a `Blob` decoded with `ImageDecoder`, or `undefined` if it's unavailable. */
-export const percentileFilterDecoder = globalThis.ImageDecoder ? rowsOf(filterDecoder) : undefined;
+export const percentileFilterDecoder = globalThis.ImageDecoder ? into(filterDecoder) : undefined;
