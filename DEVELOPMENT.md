@@ -113,15 +113,22 @@ laid out:
   popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
 - **Threads over tiles, without barriers.** Each column of tiles goes down
   the image one tile at a time, and columns run in parallel on Rayon. A tile
-  waits only for the tile above it, which forwards it a row, and for its
-  slot in the ring. A copy back waits only for the nearby tiles that read the
-  pixels it replaces. Each tile and copy counts its waits, and whichever task
-  ends the last wait starts it, so no thread ever waits for a whole row of
-  tiles. A copy back is too short to be worth its own task, so it runs right
-  away on the same thread; a tile becomes a new task. A thread keeps going
-  down its column while the next tile is ready. Otherwise the column's next
-  tile picks up the buffers that hold its rows, so tiles keep the rows they
-  share with the one above. Scratch memory is pooled and reused between
+  waits only for its slot in the ring. A copy back waits only for the nearby
+  tiles that read the pixels it replaces. Each tile and copy counts its
+  waits, and whichever task ends the last wait starts it, so no thread ever
+  waits for a whole row of tiles. A copy back is too short to be worth its
+  own task, so it runs right away on the same thread; a tile becomes a new
+  task. A thread keeps going down its column while the next tile is ready,
+  each tile starting from the row of solutions the one above forwards it.
+  As it starts a tile it offers the next one to the pool: a thread that
+  finds nothing else to do in the pool takes it, unless the tile above is
+  done by then, solves its first row itself, which costs a few percent
+  more, and goes down the column from there. So a column splits
+  only where threads would otherwise wait, and slow or busy cores take less
+  of the work without the filter knowing which they are. The reference
+  forwards rows or not by a compile-time switch (`feed_forward`). A
+  column's next tile picks up the buffers that hold its rows, so tiles keep
+  the rows they share with the one above. Scratch memory is pooled and reused between
   tiles, where the reference allocates buffers for every block and tile.
   Channels are never split between threads: a tile's channels share one pass
   over its interleaved pixels, which separate threads would each have to
