@@ -10,6 +10,7 @@
 use crate::{Edges, MAX_RADIUS, MedianFilter};
 use image::Rgba;
 use js_sys::Uint8ClampedArray;
+use std::panic::AssertUnwindSafe;
 use wasm_bindgen::prelude::*;
 use web_sys::{
     ImageBitmap, ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d,
@@ -39,68 +40,54 @@ fn filter(radius: u32, percentile: f32) -> Result<MedianFilter, JsValue> {
 }
 
 /// Filters an image of `width` by `height` RGBA pixels a strip at a time:
-/// `read(y, rows)` copies the image's `rows` rows from row `y` into the
-/// slice it is given, and `write(y, rows)` the filtered ones from the slice
-/// it is given, in order.
-fn filter_strips(
+/// `read(y, rows, strip)` copies the image's `rows` rows from row `y` into
+/// `strip`, or returns a promise that does, which nothing else touches
+/// meanwhile, and `write(y, rows)` the filtered ones from the slice it is
+/// given, in order.
+async fn filter_strips(
     filter: &MedianFilter,
     (width, height): (u32, u32),
-    mut read: impl FnMut(u32, u32, &mut [u8]) -> Result<(), JsValue>,
+    mut read: impl FnMut(u32, u32, &mut [u8]) -> Result<Option<js_sys::Promise>, JsValue>,
     mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), JsValue>,
 ) -> Result<(), JsValue> {
-    let row_len = width as usize * 4;
-    let mut filter = filter.strips::<Rgba<u8>>(width, height);
-    // The next row to read, and to write: rows finish in order.
-    let (mut given, mut at) = (0, 0);
-    while let Some(mut strip) = filter.next_strip() {
-        #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-        let rows = (strip.len() / row_len) as u32;
-        read(given, rows, &mut strip)?;
-        given += rows;
-        for run in strip.commit().runs() {
+    // Emscripten's exports unwind a panic into a rejected promise, and need
+    // their futures to be unwind-safe: this one is, as the panic drops it,
+    // and with it the filter, which nothing then sees.
+    AssertUnwindSafe(async move {
+        let row_len = width as usize * 4;
+        let mut strips = filter.strips::<Rgba<u8>>(width, height);
+        // The next row to read, and to write: rows finish in order.
+        let (mut given, mut at) = (0, 0);
+        while let Some(mut strip) = strips.next_strip() {
             #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-            let rows = (run.len() / row_len) as u32;
-            write(at, rows, run)?;
-            at += rows;
+            let rows = (strip.len() / row_len) as u32;
+            if let Some(reading) = read(given, rows, &mut strip)? {
+                wasm_bindgen_futures::JsFuture::from(reading).await?;
+            }
+            given += rows;
+            for run in strip.commit().await.runs() {
+                #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
+                let rows = (run.len() / row_len) as u32;
+                write(at, rows, run)?;
+                at += rows;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
-/// Filters as `filter_strips` does, but `read(y, rows, view)` starts filling
-/// `view`, a view of the strip in the module's memory, which nothing else
-/// touches until the promise it returns settles.
-async fn filter_strips_async(
-    filter: &MedianFilter,
-    (width, height): (u32, u32),
-    mut read: impl FnMut(u32, u32, &js_sys::Uint8Array) -> Result<js_sys::Promise, JsValue>,
-    mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), JsValue>,
-) -> Result<(), JsValue> {
+/// A view of `slice` in the module's memory, which can be posted to another
+/// thread.
+fn memory_view(slice: &mut [u8]) -> js_sys::Uint8Array {
     let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
-    let row_len = width as usize * 4;
-    let mut strips = filter.strips::<Rgba<u8>>(width, height);
-    // The next row to read, and to write: rows finish in order.
-    let (mut given, mut at) = (0, 0);
-    while let Some(mut strip) = strips.next_strip() {
-        #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-        let rows = (strip.len() / row_len) as u32;
-        // Of the memory's buffer now, as the memory may have grown since.
-        #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
-        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
-            &memory.buffer(),
-            strip.as_mut_ptr() as u32,
-            strip.len() as u32,
-        );
-        wasm_bindgen_futures::JsFuture::from(read(given, rows, &view)?).await?;
-        given += rows;
-        for run in strip.commit().runs() {
-            #[expect(clippy::cast_possible_truncation, reason = "within the image's height")]
-            let rows = (run.len() / row_len) as u32;
-            write(at, rows, run)?;
-            at += rows;
-        }
-    }
-    Ok(())
+    // Of the memory's current buffer, as the memory may have grown.
+    #[expect(clippy::cast_possible_truncation, reason = "a `wasm32` address")]
+    js_sys::Uint8Array::new_with_byte_offset_and_length(
+        &memory.buffer(),
+        slice.as_mut_ptr() as u32,
+        slice.len() as u32,
+    )
 }
 
 /// Applies a circular-window percentile filter of `radius` to the red, green
@@ -133,13 +120,15 @@ pub async fn percentile_filter_strips(
     write: js_sys::Function,
 ) -> Result<(), JsValue> {
     let filter = filter(radius, percentile)?;
-    filter_strips_async(
+    filter_strips(
         &filter,
         (width, height),
-        |y, rows, view| {
-            Ok(read
-                .call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), view)?
-                .unchecked_into())
+        |y, rows, strip| {
+            let view = memory_view(strip);
+            Ok(Some(
+                read.call3(&JsValue::UNDEFINED, &y.into(), &rows.into(), &view)?
+                    .unchecked_into(),
+            ))
         },
         |y, rows, run| {
             let array = js_sys::Uint8Array::from(run);
@@ -161,8 +150,9 @@ pub async fn percentile_filter_strips(
 /// Throws as `percentileFilterStrips` does, and if `canvas` has no 2D
 /// context.
 #[wasm_bindgen(js_name = percentileFilterCanvas)]
-pub fn percentile_filter_canvas(
-    canvas: &OffscreenCanvas,
+#[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+pub async fn percentile_filter_canvas(
+    canvas: OffscreenCanvas,
     radius: u32,
     percentile: f32,
 ) -> Result<(), JsValue> {
@@ -181,10 +171,11 @@ pub fn percentile_filter_canvas(
             let data: Uint8ClampedArray =
                 js_sys::Reflect::get(&image, &"data".into())?.unchecked_into();
             data.copy_to(strip);
-            Ok(())
+            Ok(None)
         },
         |y, rows, run| put_rows(&context, width, y, rows, run),
     )
+    .await
 }
 
 /// Puts `rows` rows of `width` RGBA pixels from `run` into `context` at row
@@ -244,10 +235,10 @@ pub async fn percentile_filter_frame(
     js_sys::Reflect::set(&plane, &"offset".into(), &0.into())?;
     js_sys::Reflect::set(&plane, &"stride".into(), &(width * 4).into())?;
     let layout = js_sys::Array::of1(&plane);
-    filter_strips_async(
+    filter_strips(
         &filter,
         (width, height),
-        |y, rows, view| {
+        |y, rows, strip| {
             let rect = js_sys::Object::new();
             for (key, value) in [("x", x), ("y", top + y), ("width", width), ("height", rows)] {
                 js_sys::Reflect::set(&rect, &key.into(), &value.into())?;
@@ -256,7 +247,10 @@ pub async fn percentile_filter_frame(
             js_sys::Reflect::set(&options, &"rect".into(), &rect)?;
             js_sys::Reflect::set(&options, &"layout".into(), &layout)?;
             js_sys::Reflect::set(&options, &"format".into(), &"RGBA".into())?;
-            Ok(copy_to.call2(&frame, view, &options)?.unchecked_into())
+            let view = memory_view(strip);
+            Ok(Some(
+                copy_to.call2(&frame, &view, &options)?.unchecked_into(),
+            ))
         },
         |y, rows, run| put_rows(&context, width, y, rows, run),
     )
@@ -317,14 +311,16 @@ impl WebGl {
     ///
     /// `bitmap`'s colours must not be premultiplied by alpha, as WebGL
     /// uploads an `ImageBitmap` as it is: make it with
-    /// `premultiplyAlpha: 'none'`.
+    /// `premultiplyAlpha: 'none'`. Calls mustn't overlap, as they share the
+    /// context's state: wait for each to settle before the next.
     ///
     /// # Errors
     ///
     /// Throws as `percentileFilterStrips` does.
-    pub fn filter(
+    #[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+    pub async fn filter(
         &self,
-        bitmap: &ImageBitmap,
+        bitmap: ImageBitmap,
         radius: u32,
         percentile: f32,
     ) -> Result<Option<ImageBitmap>, JsValue> {
@@ -340,7 +336,8 @@ impl WebGl {
             textures: Vec::new(),
             framebuffers: Vec::new(),
         };
-        filter_webgl(&filter, &mut made, bitmap, (width, height))?;
+        // Unwind-safe, as `filter_strips` is: a panic drops `made`.
+        AssertUnwindSafe(filter_webgl(&filter, &mut made, &bitmap, (width, height))).await?;
         self.canvas.transfer_to_image_bitmap().map(Some)
     }
 }
@@ -396,7 +393,8 @@ impl Drop for Made<'_> {
 
 /// Filters `bitmap` of `width` by `height` through `made`'s context, into
 /// its canvas.
-fn filter_webgl(
+#[expect(clippy::future_not_send, reason = "JavaScript runs it on its thread")]
+async fn filter_webgl(
     filter: &MedianFilter,
     made: &mut Made<'_>,
     bitmap: &ImageBitmap,
@@ -429,7 +427,8 @@ fn filter_webgl(
                 Gl::RGBA,
                 Gl::UNSIGNED_BYTE,
                 Some(strip),
-            )
+            )?;
+            Ok(None)
         },
         |y, rows, run| {
             gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(
@@ -444,7 +443,8 @@ fn filter_webgl(
                 Some(run),
             )
         },
-    )?;
+    )
+    .await?;
     // The output into the canvas, flipped: its first row is at the bottom.
     gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&output));
     gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);

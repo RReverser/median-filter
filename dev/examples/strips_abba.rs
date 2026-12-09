@@ -162,7 +162,7 @@ macro_rules! compare {
                     let mut total = 0;
                     while let Some(mut strip) = filter.next_strip() {
                         decode(&mut strip);
-                        total += strip.commit().rows().map(sum).sum::<u64>();
+                        total += strip.commit().wait().rows().map(sum).sum::<u64>();
                     }
                     total
                 })

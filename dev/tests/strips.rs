@@ -31,7 +31,7 @@ macro_rules! check {
                 let n = strip.len();
                 strip.copy_from_slice(&pixels[given..given + n]);
                 given += n;
-                for row in strip.commit().rows() {
+                for row in strip.commit().wait().rows() {
                     assert_eq!(row.len(), row_len);
                     actual.extend_from_slice(row);
                 }

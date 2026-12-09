@@ -4,10 +4,12 @@ use std::fmt::{self, Debug};
 use std::iter::zip;
 use std::ops::{DerefMut, Range};
 use std::ptr::{self, NonNull};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::task::{Poll, Waker};
 use std::{array, mem};
 
+use atomic_waker::AtomicWaker;
 use image::{ImageBuffer, Pixel};
 
 use crate::arch::{self, Arch, Native};
@@ -608,44 +610,13 @@ impl<'s> Spawn<'s> for rayon::Scope<'s> {
 }
 
 /// The tasks of an image filtered a strip at a time: how many run, and how
-/// many columns of each band are written back, which `changed` announces
-/// once they all are.
+/// many columns of each band are written back, which wakes `waker` once
+/// they all are.
 struct Tasks {
     running: AtomicUsize,
     columns: usize,
     written: Vec<AtomicUsize>,
-    lock: Mutex<()>,
-    changed: Condvar,
-}
-
-impl Tasks {
-    fn announce(&self) {
-        drop(self.lock.lock().expect("no waiter panicked"));
-        self.changed.notify_all();
-    }
-
-    /// Waits until `done` holds, which only `announce`d changes make true.
-    fn wait(&self, mut done: impl FnMut() -> bool) {
-        if done() {
-            return;
-        }
-        // On a thread of a pool, which the tasks then run on, it runs them
-        // itself rather than block: the pool may have no other thread.
-        if rayon::current_thread_index().is_some() {
-            while !done() {
-                if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                    std::thread::yield_now();
-                }
-            }
-            return;
-        }
-        let guard = self.lock.lock().expect("no worker panicked");
-        drop(
-            self.changed
-                .wait_while(guard, |()| !done())
-                .expect("no worker panicked"),
-        );
-    }
+    waker: AtomicWaker,
 }
 
 impl Spawn<'static> for &'static Tasks {
@@ -654,15 +625,26 @@ impl Spawn<'static> for &'static Tasks {
         tasks.running.fetch_add(1, Ordering::Relaxed);
         rayon::spawn(move || {
             task(&tasks);
-            if tasks.running.fetch_sub(1, Ordering::AcqRel) == 1 {
-                tasks.announce();
-            }
+            tasks.running.fetch_sub(1, Ordering::Release);
         });
     }
 
     fn written(&self, band: usize) {
         if self.written[band].fetch_add(1, Ordering::AcqRel) + 1 == self.columns {
-            self.announce();
+            self.waker.wake();
+        }
+    }
+}
+
+/// Spins until `poll` returns a value, running the pool's tasks meanwhile if
+/// called on a thread of it, which may be its only one, and isn't to block.
+pub fn spin_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        if rayon::yield_now() != Some(rayon::Yield::Executed) {
+            std::thread::yield_now();
         }
     }
 }
@@ -842,10 +824,12 @@ pub trait StripDriver<C>: Send {
     /// arrive in, which the filter no longer needs.
     fn rows_mut(&mut self, first: usize, count: usize) -> &mut [C];
     /// Starts filtering what it can once `rows` more rows of the image are
-    /// in the buffer, waits until at least `finished` rows from the top of
-    /// the image are final, or all of them once all have arrived, and
-    /// returns how many are.
-    fn commit(&mut self, rows: usize, finished: usize) -> usize;
+    /// in the buffer.
+    fn arrive(&mut self, rows: usize);
+    /// How many rows from the top of the image are final, once at least
+    /// `finished` are, or all of them once all have arrived; until then,
+    /// wakes `waker` when that may have changed.
+    fn poll_final(&mut self, finished: usize, waker: &Waker) -> Poll<usize>;
 }
 
 /// The buffers and counts a `Streaming` filter's tasks share, which outlive
@@ -921,8 +905,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
                 running: AtomicUsize::new(0),
                 columns: layout.columns,
                 written: (0..layout.bands).map(|_| AtomicUsize::new(0)).collect(),
-                lock: Mutex::new(()),
-                changed: Condvar::new(),
+                waker: AtomicWaker::new(),
             },
         }));
         let owned_ptr = NonNull::from(&mut *owned);
@@ -971,8 +954,10 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
     for Streaming<P, O, A>
 {
     fn drop(&mut self) {
+        // A short wait, even if the caller stops early: for the tiles that
+        // run, and those they start from the rows that arrived.
         let tasks = self.tasks;
-        tasks.wait(|| tasks.running.load(Ordering::Acquire) == 0);
+        spin_until(|| (tasks.running.load(Ordering::Acquire) == 0).then_some(()));
         // SAFETY: no task runs, and both were leaked boxes, `state` borrowing
         // `owned`.
         unsafe {
@@ -1013,7 +998,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
         }
     }
 
-    fn commit(&mut self, rows: usize, finished: usize) -> usize {
+    fn arrive(&mut self, rows: usize) {
         let layout = self.layout;
         let (state, tasks) = (self.state, self.tasks);
         let row_len = self.row_len();
@@ -1045,23 +1030,29 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: OrdinalType, A: Arch + 'stati
             }
             self.next_band += 1;
         }
+    }
+
+    fn poll_final(&mut self, finished: usize, waker: &Waker) -> Poll<usize> {
+        let (layout, tasks) = (self.layout, self.tasks);
         let finished = if self.arrived == layout.height {
             layout.height
         } else {
             finished
         };
-        let finished_bands = &mut self.finished_bands;
-        let final_rows = |bands: usize| min(bands * (layout.tile_side - 1), layout.height);
-        tasks.wait(|| {
-            // A band is final once all its columns are written back.
-            while *finished_bands < layout.bands
-                && tasks.written[*finished_bands].load(Ordering::Acquire) == layout.columns
-            {
-                *finished_bands += 1;
-            }
-            final_rows(*finished_bands) >= finished
-        });
-        final_rows(self.finished_bands)
+        // Registered first, so that a band written back from now on wakes it.
+        tasks.waker.register(waker);
+        // A band is final once all its columns are written back.
+        while self.finished_bands < layout.bands
+            && tasks.written[self.finished_bands].load(Ordering::Acquire) == layout.columns
+        {
+            self.finished_bands += 1;
+        }
+        let final_rows = min(self.finished_bands * (layout.tile_side - 1), layout.height);
+        if final_rows >= finished {
+            Poll::Ready(final_rows)
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -1106,9 +1097,12 @@ impl<C: OrdinalType> StripDriver<C> for Unfiltered<C> {
         &mut self.buffer[first * self.row_len..(first + count) * self.row_len]
     }
 
-    fn commit(&mut self, rows: usize, _finished: usize) -> usize {
+    fn arrive(&mut self, rows: usize) {
         self.arrived += rows;
-        self.arrived
+    }
+
+    fn poll_final(&mut self, _finished: usize, _waker: &Waker) -> Poll<usize> {
+        Poll::Ready(self.arrived)
     }
 }
 
