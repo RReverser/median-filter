@@ -15,7 +15,7 @@ use image::{ImageBuffer, Pixel};
 use crate::arch::{self, Arch, Native};
 use crate::geometry::{PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
-use crate::omnigram::{BlockAxis, CoordBlock, Omnigram};
+use crate::omnigram::{BlockAxis, Omnigram};
 use crate::ordinal::{Blocks, Ordinal, OrdinalType};
 use crate::ordinal_filter::{Clip, OrdinalFilter};
 use crate::pivot::COUNT_LANES;
@@ -144,7 +144,7 @@ impl MedianFilter {
         }
         // Narrower sides to choose from instead: whole vectors of counts for
         // 16-bit ordinals, as for the balanced side.
-        let step = if O::BYTES {
+        let step = if size_of::<O::Stored>() == 1 {
             Self::TILE_SIDE_ALIGNMENT
         } else {
             COUNT_LANES
@@ -177,7 +177,7 @@ impl MedianFilter {
         // Count updates pad a tile's columns to whole vectors of counts, so
         // with 16-bit ordinals, whose updates are a large share of the work,
         // the side is the nearest whole number of them, which pads none.
-        let side = if O::BYTES {
+        let side = if size_of::<O::Stored>() == 1 {
             balanced.round() as usize
         } else {
             (balanced / COUNT_LANES as f64).round() as usize * COUNT_LANES
@@ -188,7 +188,7 @@ impl MedianFilter {
         // to `Arch::MAX_COORD_DIFF`. Window centers lie a radius into the
         // input tile, so a difference is at most the side plus the radius,
         // less one.
-        let max_diff = A::MAX_COORD_DIFF.filter(|_| O::Axis::BYTES);
+        let max_diff = A::MAX_COORD_DIFF.filter(|_| size_of::<O::Axis>() == 1);
         let side = max_diff.map_or(side, |max_diff| {
             min(side, max_diff + 1 - self.kernel.radius)
         });
@@ -225,8 +225,8 @@ impl MedianFilter {
         self.modeled_work::<O>(side) / parallel as f64
     }
 
-    /// The work per output pixel of tiles of `O` and `side`, in the units of searching
-    /// a block of byte coordinates: as `TILE_SIDE_SCALE` describes, the sort
+    /// The work per output pixel of tiles of `O` and `side`, in the units of
+    /// searching a block of byte coordinates: as `TILE_SIDE_SCALE` describes, the sort
     /// costs in proportion to `(x + d)² / x²`, and searches to
     /// `(x + d)² / r`, for an output tile of side `x` and a window of
     /// diameter `d`.
@@ -242,7 +242,8 @@ impl MedianFilter {
         // positions and 16-bit coordinates make 10, to 16-bit ordinals' 6.
         let sort = (Self::TILE_SIDE_SCALE.pow(3) / 2) as f64 * Self::sorted_bytes::<O>() as f64
             / Self::sorted_bytes::<u16>() as f64;
-        let search = (size_of::<<O::Axis as BlockAxis>::Block>() / size_of::<CoordBlock>()) as f64;
+        // Searches scan the blocks' coordinates, so cost as their bytes do.
+        let search = size_of::<O::Axis>() as f64;
         // An output tile of no pixels does infinite work per pixel.
         sort * input / side.powi(2) + search * input / self.kernel.radius.max(1) as f64
     }

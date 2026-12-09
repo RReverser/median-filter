@@ -149,7 +149,7 @@ impl<'a, O: Ordinal> Pivots<'a, O> {
 /// target compares them so (see `Arch::MASKED_COUNTS`), and 32 for all
 /// others.
 const fn count_columns<O: Ordinal>() -> usize {
-    if O::BYTES && Native::MASKED_COUNTS {
+    if size_of::<O::Stored>() == 1 && Native::MASKED_COUNTS {
         64
     } else {
         COUNT_LANES
@@ -193,7 +193,7 @@ impl<O: Ordinal> Pivots<'_, O> {
     /// `ordinal_input` starts at the top row of the windows being left.
     #[tracing::instrument(level = "debug", skip_all, fields(O = type_name::<O>()))]
     pub fn update_counts(&mut self, ordinal_input: View<O::Stored>, kernel: &CircularKernel) {
-        if O::BYTES && Native::MASKED_COUNTS {
+        if size_of::<O::Stored>() == 1 && Native::MASKED_COUNTS {
             self.update_counts_by::<ByteLanes, 64>(ordinal_input, kernel);
         } else if Native::MASKED_COUNTS {
             self.update_counts_by::<WordLanes, COUNT_LANES>(ordinal_input, kernel);
@@ -473,7 +473,7 @@ fn add_span_lanes<V: CountVector<N>, O: Ordinal, const N: usize, const K: usize>
 ) {
     // Indexed rather than `value.map(...)`, as in `add_wide_lanes`.
     let value: [O::Stored; N] = std::array::from_fn(|lane| value[lane].store());
-    if O::BYTES {
+    if size_of::<O::Stored>() == 1 {
         V::add_byte_spans(count, O::stored_bytes(&value), span_bytes::<O, N, K>(spans));
     } else {
         add_wide_lanes::<V, O::Stored, N, K>(count, &value, spans);

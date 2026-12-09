@@ -78,10 +78,6 @@ pub trait OrdinalType:
 /// tile's sorted order, whole or with low bits dropped, and how the
 /// filter's windows search them.
 pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
-    /// Whether count updates compare these ordinals as bytes, twice as many
-    /// to a vector as 16-bit lanes.
-    const BYTES: bool = false;
-
     /// An ordinal as the ordinal image holds it: with its top bit flipped,
     /// as a signed integer, which orders the same.
     //
@@ -114,7 +110,7 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
     /// The ordinal `stored` holds.
     fn load(stored: Self::Stored) -> Self;
 
-    /// 64 ordinals stored as bytes, where `BYTES`, in one 512-bit vector.
+    /// 64 ordinals stored as bytes, where they are, in one 512-bit vector.
     // LLVM's tuning for Intel AVX-512 CPUs vectorizes plain code at 256
     // bits, and the halves then take an extra instruction to join.
     #[inline]
@@ -122,7 +118,7 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
         unreachable!("only byte ordinals are compared as bytes")
     }
 
-    /// Stored ordinals as bytes, where `BYTES`.
+    /// Stored ordinals as bytes, where they are.
     #[inline]
     fn stored_bytes<const N: usize>(_stored: &[Self::Stored; N]) -> &[i8; N] {
         unreachable!("only byte ordinals are compared as bytes")
@@ -204,8 +200,6 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
 pub const U8_SORT_BANDS: usize = 4;
 
 impl Ordinal for u8 {
-    const BYTES: bool = true;
-
     type Axis = Self;
 
     type Position = u16;
