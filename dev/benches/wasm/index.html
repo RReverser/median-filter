@@ -12,9 +12,9 @@
   // `?source=imagedata`, the whole image is read with `getImageData` and
   // given to `percentileFilter`, and its result put with `putImageData`. With
   // `?source=bitmap`, the image is given as an `ImageBitmap`, which the
-  // worker reads a strip at a time, and its result drawn. A page times one
-  // build, so that no other build's thread pool competes for the processor;
-  // see `run.js`.
+  // worker reads a strip at a time, and its result drawn; with
+  // `?source=webgl`, read through WebGL. A page times one build, so that no
+  // other build's thread pool competes for the processor; see `run.js`.
   try {
     const params = new URLSearchParams(location.search);
     const radii = params.get('radii').split(',').map(Number);
@@ -34,6 +34,11 @@
       },
       async bitmap(radius) {
         const result = await percentileFilter(bitmap, radius);
+        output.drawImage(result, 0, 0);
+        result.close();
+      },
+      async webgl(radius) {
+        const result = await percentileFilter(bitmap, radius, 0.5, { webgl: true });
         output.drawImage(result, 0, 0);
         result.close();
       },
