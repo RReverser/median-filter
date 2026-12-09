@@ -80,11 +80,12 @@
 )]
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::error::Error;
 use std::fmt;
 use std::iter::zip;
 use std::ops::DerefMut;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures_channel::oneshot;
 use image::{ImageBuffer, Pixel};
@@ -288,32 +289,54 @@ impl Variant {
         wgpu::Limits::defaults().max_compute_invocations_per_workgroup
     }
 
-    /// The crate's tile side for `C`, `MedianFilter::tile_side`, and the seed
-    /// rows and block size `layout` picks for it, for windows of `radius`
-    /// whose result has rank `rank`, or ranks of their own from that up where
-    /// `clip`.
+    /// The tile sides for `C` that `GpuFilter` tries at `radius`, the first
+    /// of them the crate's, `MedianFilter::tile_side`, then three quarters of
+    /// the one before each time, down to the least the crate allows for `C`,
+    /// all as large as a seed row's pivots and counts leave room for in the
+    /// device's `storage` bytes of workgroup memory, with the sort that takes
+    /// the most. A tile's windows cover more of a smaller tile's sorted
+    /// pixels, so that each step's search tests fewer of them, but a smaller
+    /// tile sorts and seeds more per output pixel: which side costs the least
+    /// depends on the image and the GPU, and is timed.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
+    fn sides<C: OrdinalType>(radius: u32, storage: u32) -> Vec<u32> {
+        let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
+        let sample_bits = 8 * size_of::<C>() as u32;
+        let most_fixed =
+            Self::fixed_bytes(sample_bits, false).max(Self::fixed_bytes(sample_bits, true));
+        let largest = (storage - most_fixed) / Self::ROW_BYTES;
+        let least = C::MIN_TILE_SIDE as u32;
+        let first = (balanced.round() as u32).max(least).min(largest);
+        let mut sides = vec![first - first % Self::SEED_COLUMNS];
+        loop {
+            let next = (sides[sides.len() - 1] * 3 / 4).max(least);
+            let next = next - next % Self::SEED_COLUMNS;
+            if next < least || sides.contains(&next) {
+                return sides;
+            }
+            sides.push(next);
+        }
+    }
+
+    /// The variant for tiles of `side`, or the first of `Variant::sides`,
+    /// and the seed rows and block size `layout` picks for it, for windows
+    /// of `radius` whose result has rank `rank`, or ranks of their own from
+    /// that up where `clip`.
     fn new<C: OrdinalType>(
         radius: u32,
         rank: u32,
         clip: bool,
         texture: bool,
         storage: u32,
+        side: Option<u32>,
     ) -> Self {
-        let balanced = MedianFilter::TILE_SIDE_SCALE as f64 * f64::from(radius).powf(2.0 / 3.0);
+        #[expect(clippy::cast_possible_truncation, reason = "a sample's bits")]
         let sample_bits = 8 * size_of::<C>() as u32;
-        // As large as a seed row's pivots and counts leave room for in the
-        // device's workgroup memory, with the sort that takes the most.
-        let most_fixed =
-            Self::fixed_bytes(sample_bits, false).max(Self::fixed_bytes(sample_bits, true));
-        let largest = (storage - most_fixed) / Self::ROW_BYTES;
-        let side = (balanced.round() as u32)
-            .max(C::MIN_TILE_SIDE as u32)
-            .min(largest);
+        let side = side.unwrap_or_else(|| Self::sides::<C>(radius, storage)[0]);
         let out_tile = side - side % Self::SEED_COLUMNS;
         let kernel = CircularKernel::new(radius as usize);
         let in_tile = out_tile + 2 * radius;
@@ -531,6 +554,20 @@ pub struct GpuFilter {
     /// texture.
     texture_pipelines: OnceLock<TexturePipelines>,
     buffers: Mutex<Buffers>,
+    /// The tile side timed fastest for samples of each size, in bytes, at
+    /// each radius: `None` while the timing is on its way.
+    tuned: Arc<Mutex<HashMap<TuneKey, Option<u32>>>>,
+}
+
+/// A sample's size, in bytes, and a radius.
+type TuneKey = (usize, u32);
+
+/// Timestamps of a filter in each of `sides`, before and after each, for
+/// `GpuFilter::finish_tuning` to read from `readback`.
+struct Tuning {
+    key: TuneKey,
+    sides: Vec<u32>,
+    readback: wgpu::Buffer,
 }
 
 /// The pipelines that draw the filter's output into a target texture, one
@@ -564,7 +601,9 @@ impl GpuFilter {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("median-filter"),
-                required_features: adapter.features() & wgpu::Features::SUBGROUP,
+                // Timestamps, for the tile sizes' timing, where it has them.
+                required_features: adapter.features()
+                    & (wgpu::Features::SUBGROUP | wgpu::Features::TIMESTAMP_QUERY),
                 required_limits: wgpu::Limits {
                     max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
                     max_buffer_size: supported.max_buffer_size,
@@ -586,7 +625,9 @@ impl GpuFilter {
     /// limits. The shader's prefix sum uses subgroups if the device has
     /// [`wgpu::Features::SUBGROUP`], and the tiles' ordinal images go in
     /// workgroup memory where its `max_compute_workgroup_storage_size` fits
-    /// them.
+    /// them. With [`wgpu::Features::TIMESTAMP_QUERY`], the first filter at
+    /// each radius times several tile sizes, and the filters after it take
+    /// the fastest; without, they take the crate's.
     #[must_use]
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
@@ -652,6 +693,7 @@ impl GpuFilter {
             pipelines: Mutex::new(HashMap::new()),
             texture_pipelines: OnceLock::new(),
             buffers: Mutex::default(),
+            tuned: Arc::default(),
         }
     }
 
@@ -768,13 +810,6 @@ impl GpuFilter {
         }
         let channels = u32::from(P::CHANNEL_COUNT);
         let filtered = channels - u32::from(P::HAS_ALPHA);
-        let plan = Plan::new::<P::Subpixel>(
-            filter,
-            self.device.limits().max_compute_workgroup_storage_size,
-            [width, height],
-            channels,
-            false,
-        );
         let len = width as usize * height as usize * channels as usize;
         if (size_of_val(&(**img)[..len]) as u64).next_multiple_of(4) > self.binding_limit() {
             return Err(GpuError::ImageTooLarge);
@@ -782,8 +817,14 @@ impl GpuFilter {
 
         // The image is read where it is, as the crate does, without a padded
         // copy, and all its channels in one dispatch.
-        self.filter_samples(&plan, &mut (**img)[..len], filtered)
-            .await
+        self.filter_samples(
+            filter,
+            [width, height],
+            channels,
+            &mut (**img)[..len],
+            filtered,
+        )
+        .await
     }
 
     /// Filters the red, green and blue of `source`, as [`Self::apply`] does,
@@ -847,23 +888,21 @@ impl GpuFilter {
         // Radius 0 leaves the image as it is, which the shader doesn't take:
         // the source is drawn as it is instead.
         let copy = filter.radius() == 0;
-        if !copy {
-            let plan = Plan::new::<u8>(
+        let tuning = if copy {
+            None
+        } else {
+            self.encode_tuned::<u8>(
+                &mut encoder,
                 filter,
-                device.limits().max_compute_workgroup_storage_size,
                 [width, height],
                 4,
                 true,
-            );
-            self.encode_filter(
-                &mut encoder,
-                &plan,
                 &wgpu::BindingResource::TextureView(&source_view),
                 &output,
                 3,
                 &mut buffers.scratch,
-            );
-        }
+            )
+        };
         pipelines.encode_draw(
             device,
             &mut encoder,
@@ -874,6 +913,9 @@ impl GpuFilter {
             copy,
         );
         self.queue.submit([encoder.finish()]);
+        if let Some(tuning) = tuning {
+            self.finish_tuning(tuning);
+        }
         *self.buffers.lock().unwrap_or_else(PoisonError::into_inner) = buffers;
         Ok(())
     }
@@ -900,10 +942,13 @@ impl GpuFilter {
             .min(limits.max_buffer_size)
     }
 
-    /// Filters the first `filtered` channels of `samples` in place.
+    /// Applies `filter` to the first `filtered` channels of `samples`, an
+    /// image of `image_size` pixels of `channels` samples each, in place.
     async fn filter_samples<S: OrdinalType>(
         &self,
-        plan: &Plan,
+        filter: &MedianFilter,
+        image_size: [u32; 2],
+        channels: u32,
         samples: &mut [S],
         filtered: u32,
     ) -> Result<(), GpuError> {
@@ -952,18 +997,26 @@ impl GpuFilter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("median-filter"),
         });
-        self.encode_filter(
+        let tuning = self.encode_tuned::<S>(
             &mut encoder,
-            plan,
+            filter,
+            image_size,
+            channels,
+            false,
             &input.as_entire_binding(),
             &output,
             filtered,
             &mut buffers.scratch,
         );
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
-        self.read_back(encoder, &readback, size, |bytes| {
+        let submitted = || {
+            if let Some(tuning) = tuning {
+                self.finish_tuning(tuning);
+            }
+        };
+        self.read_back(encoder, submitted, &readback, size, |bytes| {
             let out: &[S] = bytemuck::cast_slice(&bytes[..size_of_val(samples)]);
-            let channels = plan.dims.channels as usize;
+            let channels = channels as usize;
             let filtered = filtered as usize;
             if filtered == channels {
                 samples.copy_from_slice(out);
@@ -981,10 +1034,138 @@ impl GpuFilter {
         Ok(())
     }
 
+    /// Records `filter` of the first `filtered` channels of `input`, an image
+    /// of `image_size` pixels of `C`, of `channels` samples each, from a
+    /// texture's view if `texture`, into `output`, as `encode_filter` does,
+    /// in the tiles timed fastest for `C` at the filter's radius.
+    ///
+    /// The first time, on a device with timestamp queries, it filters the
+    /// image once in each of `Variant::sides`, the last into `output`, and
+    /// returns the timing for `finish_tuning` to read once the work is
+    /// submitted. Until that has, and on a device without timestamp queries,
+    /// it filters in the first of them, the crate's.
+    #[expect(clippy::too_many_arguments, reason = "what a filter takes")]
+    fn encode_tuned<C: OrdinalType>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        filter: &MedianFilter,
+        image_size: [u32; 2],
+        channels: u32,
+        texture: bool,
+        input: &wgpu::BindingResource<'_>,
+        output: &wgpu::Buffer,
+        filtered: u32,
+        scratch_slots: &mut Vec<Option<wgpu::Buffer>>,
+    ) -> Option<Tuning> {
+        let storage = self.device.limits().max_compute_workgroup_storage_size;
+        #[expect(clippy::cast_possible_truncation, reason = "a radius")]
+        let key = (size_of::<C>(), filter.radius() as u32);
+        let timed = self
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY);
+        let sides = match self
+            .tuned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+        {
+            Entry::Occupied(side) => vec![*side.get()],
+            Entry::Vacant(entry) if timed => {
+                entry.insert(None);
+                Variant::sides::<C>(key.1, storage)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
+            Entry::Vacant(_) => vec![None],
+        };
+        let tuning = sides.len() > 1;
+        let queries = tuning.then(|| {
+            self.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("median-filter tuning"),
+                ty: wgpu::QueryType::Timestamp,
+                count: u32::try_from(2 * sides.len()).expect("a few sides"),
+            })
+        });
+        for (i, &side) in (0..).zip(&sides) {
+            let plan = Plan::new::<C>(filter, storage, image_size, channels, texture, side);
+            let timestamps = queries
+                .as_ref()
+                .map(|query_set| wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(2 * i),
+                    end_of_pass_write_index: Some(2 * i + 1),
+                });
+            self.encode_filter(
+                encoder,
+                &plan,
+                input,
+                output,
+                filtered,
+                scratch_slots,
+                timestamps,
+            );
+        }
+        let query_set = queries?;
+        let bytes = u64::from(query_set.count()) * 8;
+        let resolved = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("median-filter tuning"),
+            size: bytes,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("median-filter tuning"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.resolve_query_set(&query_set, 0..query_set.count(), &resolved, 0);
+        encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, bytes);
+        Some(Tuning {
+            key,
+            sides: sides.into_iter().flatten().collect(),
+            readback,
+        })
+    }
+
+    /// Reads the timing `encode_tuned` recorded, once the GPU has done the
+    /// submitted work, and keeps the side that took the least time for the
+    /// calls after. If the timing can't be read, the next call times again.
+    fn finish_tuning(
+        &self,
+        Tuning {
+            key,
+            sides,
+            readback,
+        }: Tuning,
+    ) {
+        let tuned = Arc::clone(&self.tuned);
+        let buffer = readback.clone();
+        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+            let fastest = result.ok().and_then(|()| {
+                let stamps = buffer.get_mapped_range(..).ok()?;
+                let stamps: &[u64] = bytemuck::cast_slice(&stamps);
+                zip(&sides, stamps.as_chunks::<2>().0)
+                    .min_by_key(|(_, [start, end])| end.saturating_sub(*start))
+                    .map(|(&side, _)| side)
+            });
+            buffer.unmap();
+            let mut tuned = tuned.lock().unwrap_or_else(PoisonError::into_inner);
+            match fastest {
+                Some(side) => tuned.insert(key, Some(side)),
+                None => tuned.remove(&key),
+            };
+        });
+    }
+
     /// Records the filter of the first `filtered` channels of `input`, a
     /// buffer of samples packed into words or a texture's view, as the plan's
     /// variant takes it, into `output`, packed as a buffer's samples are,
     /// which it clears first, so that the shader ORs its samples into zeros.
+    /// Its pass writes `timestamps`, if any.
+    #[expect(clippy::too_many_arguments, reason = "what a filter takes")]
     fn encode_filter(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -993,6 +1174,7 @@ impl GpuFilter {
         output: &wgpu::Buffer,
         filtered: u32,
         scratch_slots: &mut Vec<Option<wgpu::Buffer>>,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let device = &self.device;
         let insets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1002,7 +1184,10 @@ impl GpuFilter {
         });
         let (batch, scratch) = self.scratch(plan, filtered, scratch_slots);
         encoder.clear_buffer(output, 0, None);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("median-filter"),
+            timestamp_writes: timestamps,
+        });
         pass.set_pipeline(&self.pipeline(plan.variant));
         for tile_base in (0..plan.num_tiles).step_by(batch as usize) {
             let dims = Dims {
@@ -1079,16 +1264,18 @@ impl GpuFilter {
         })
     }
 
-    /// Submits `encoder`, which fills `readback`, and passes `readback`'s first
-    /// `size` bytes to `read` once they're back.
+    /// Submits `encoder`, which fills `readback`, calls `submitted`, and
+    /// passes `readback`'s first `size` bytes to `read` once they're back.
     async fn read_back(
         &self,
         encoder: wgpu::CommandEncoder,
+        submitted: impl FnOnce(),
         readback: &wgpu::Buffer,
         size: u64,
         read: impl FnOnce(&[u8]),
     ) -> Result<(), GpuError> {
         self.queue.submit([encoder.finish()]);
+        submitted();
 
         let (sender, mapped) = oneshot::channel();
         readback.map_async(wgpu::MapMode::Read, ..size, move |result| {
@@ -1253,7 +1440,7 @@ struct Plan {
 impl Plan {
     /// `ComputeFastIsotropicMedianFilterParams`, for `filter` of an image of
     /// `image_size` pixels of `C`, of `channels` samples each, in a texture if
-    /// `texture`.
+    /// `texture`, in tiles of `side`, or the crate's.
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn new<C: OrdinalType>(
         filter: &MedianFilter,
@@ -1261,12 +1448,13 @@ impl Plan {
         image_size: [u32; 2],
         channels: u32,
         texture: bool,
+        side: Option<u32>,
     ) -> Self {
         let radius = filter.radius() as u32;
         let kernel = CircularKernel::new(radius as usize);
         let rank = kernel.rank(filter.percentile);
         let clip = filter.edges == Edges::Clip;
-        let variant = Variant::new::<C>(radius, u32::from(rank), clip, texture, storage);
+        let variant = Variant::new::<C>(radius, u32::from(rank), clip, texture, storage, side);
         let mut insets: Vec<u32> = kernel.insets().iter().copied().map(u32::from).collect();
         if clip {
             // The rank of a window clipped to `n` of its pixels, after the
