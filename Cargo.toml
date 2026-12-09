@@ -22,7 +22,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_std", "latest_stable_rust"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "rayon"] }
+image = { version = "0.25.10", default-features = false }
 rayon = "1.12.0"
 itertools = "0.15.0"
 tracing = "0.1.44"
