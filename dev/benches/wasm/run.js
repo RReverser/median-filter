@@ -2,18 +2,20 @@
 //
 // Usage, from the repository root, after `pnpm build`:
 //
-//   node dev/benches/wasm/run.js [--baseline <dir>] [--rounds <n>] [--runs <n>] [--radii <r,...>]
+//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...>] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
-// as RGBA `ImageData`, and prints the median time at each radius, and the
-// most memory the page's renderer process held: its peak resident set, from
-// a memory dump of Chrome's, with the page's own memory and its workers',
-// their JavaScript, Wasm and canvases. Each visit to the page runs in a
-// browser of its own, so that the peak is the page's alone, and times
-// `--runs` runs at each radius, after one to warm up. With `--baseline`, a checkout of
-// another revision, after its own `pnpm build`, is timed the same way in ABBA
-// order, `--rounds` times, and the ratio of the two printed, with whether
-// their outputs match.
+// from a canvas to a canvas through RGBA `ImageData`, and prints the median
+// time at each radius, and the most memory the page's renderer process held:
+// its peak resident set, from a memory dump of Chrome's, with the page's own
+// memory and its workers', their JavaScript, Wasm and canvases. Each visit to
+// the page runs in a browser of its own, so that the peak is the page's
+// alone, and times `--runs` runs at each radius, after one to warm up. With
+// `--baseline`, a checkout of another revision, after its own `pnpm build`,
+// is timed the same way in ABBA order, `--rounds` times, and the ratio of the
+// two printed, with whether their outputs match. With `--sources`, the same
+// build is timed giving `percentileFilter` each of the sources `index.html`
+// lists in turn, the same way, and each compared with the first.
 //
 // Each build is timed in a browser of its own, opened and closed in turn, so
 // that the builds' thread pools never share the processor. Needs the
@@ -27,6 +29,7 @@ const root = path.resolve(import.meta.dirname, '../../..');
 const { values: options } = parseArgs({
   options: {
     baseline: { type: 'string' },
+    sources: { type: 'string' },
     rounds: { type: 'string', default: '1' },
     runs: { type: 'string', default: '5' },
     radii: { type: 'string', default: '3,5,10,25,50,100' },
@@ -34,10 +37,13 @@ const { values: options } = parseArgs({
 });
 const rounds = Number(options.rounds);
 
-const builds = [{ name: 'current', root: '/' }];
+if (options.baseline && options.sources) throw new Error('--baseline and --sources compare different things');
+const builds = options.sources
+  ? options.sources.split(',').map((source) => ({ name: source, root: '/', source }))
+  : [{ name: 'current', root: '/', source: 'imagedata' }];
 const mounts = { '/': root };
 if (options.baseline) {
-  builds.unshift({ name: 'baseline', root: '/baseline/' });
+  builds.unshift({ name: 'baseline', root: '/baseline/', source: 'imagedata' });
   mounts['/baseline/'] = path.resolve(options.baseline);
 }
 const server = await serve(mounts);
@@ -82,7 +88,7 @@ const visit = async (build) => {
     console.log('page error:', error.message);
     browser.close();
   });
-  const query = new URLSearchParams({ root: build.root, radii: options.radii, runs: options.runs });
+  const query = new URLSearchParams({ root: build.root, source: build.source, radii: options.radii, runs: options.runs });
   await page.goto(`${server.origin}/dev/benches/wasm/index.html?${query}`);
   const result = await page
     .waitForFunction(() => window.results, null, { timeout: 30 * 60 * 1000 })
@@ -93,9 +99,10 @@ const visit = async (build) => {
   return result;
 };
 
-// ABBA: the baseline first and last in each round, so that neither gains
-// from going first or from a trend over the run.
-const order = builds.length === 2 ? [0, 1, 1, 0] : [0];
+// ABBA, or ABCCBA: each build as often early as late in each round, so that
+// none gains from its place or from a trend over the run.
+const indices = builds.map((_, i) => i);
+const order = builds.length > 1 ? [...indices, ...indices.toReversed()] : [0];
 const results = builds.map(() => []);
 for (let round = 0; round < rounds; round++) {
   for (const i of order) {
@@ -116,10 +123,10 @@ let differ = false;
 first.lines.forEach(({ radius }, line) => {
   const medians = results.map((visits) => median(visits.flatMap(({ lines }) => lines[line].times)));
   const columns = medians.map((time, i) => `${builds[i].name} ${ms(time)}`);
-  if (builds.length === 2) {
-    const same = results[0][0].lines[line].hash === results[1][0].lines[line].hash;
+  for (let i = 1; i < builds.length; i++) {
+    const same = results[0][0].lines[line].hash === results[i][0].lines[line].hash;
     differ ||= !same;
-    columns.push(`current/baseline ${(medians[1] / medians[0]).toFixed(3)}`, same ? 'same output' : 'OUTPUT DIFFERS');
+    columns.push(`${builds[i].name}/${builds[0].name} ${(medians[i] / medians[0]).toFixed(3)}${same ? '' : ' OUTPUT DIFFERS'}`);
   }
   console.log(`r=${String(radius).padEnd(3)} ${columns.join(' | ')}`);
 });

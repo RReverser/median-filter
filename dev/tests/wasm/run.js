@@ -42,4 +42,6 @@ const expected = relaxed ? 'pkg-relaxed' : 'pkg';
 console.log(`cross-origin isolated: ${result.isolated}, ${result.threads} threads, loaded ${[...builds]}`);
 if (builds.size !== 1 || !builds.has(expected)) throw new Error(`expected only ${expected} to load`);
 if (result.differing) throw new Error(`${result.differing} samples differ from rincon.out.png`);
+if (result.differingBitmap) throw new Error(`${result.differingBitmap} samples differ between the ImageBitmap and ImageData outputs`);
+if (!result.bitmapOpen) throw new Error('the ImageBitmap given was closed');
 console.log('ok');
