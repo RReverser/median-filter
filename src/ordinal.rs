@@ -582,13 +582,11 @@ fn transpose_blocks<S: Copy, const STEPS: usize>(
     );
     // Every row cut to `steps`, so its blocks provably number `blocks`.
     let blocks = steps / STEPS;
-    let rows: [&[[S; STEPS]]; TRANSPOSE_BLOCK] =
-        std::array::from_fn(|row| rows[row][..steps].as_chunks().0);
-    let block_len = STEPS * stride;
-    for (block, dst) in zip(0..blocks, dst.chunks_exact_mut(block_len)) {
-        let pixels = transpose(std::array::from_fn(|row| &rows[row][block]));
-        for (step, pixels) in pixels.iter().enumerate() {
-            dst[step * stride + first_row..][..TRANSPOSE_BLOCK].copy_from_slice(pixels);
+    let rows = rows.map(|row| &row[..steps].as_chunks::<STEPS>().0[..blocks]);
+    for (block, dst) in zip(0..blocks, dst.chunks_exact_mut(STEPS * stride)) {
+        let pixels = transpose(rows.map(|row| &row[block]));
+        for (pixels, dst) in zip(pixels, dst.chunks_exact_mut(stride)) {
+            dst[first_row..][..TRANSPOSE_BLOCK].copy_from_slice(&pixels);
         }
     }
     blocks * STEPS

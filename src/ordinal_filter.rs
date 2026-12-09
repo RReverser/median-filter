@@ -118,7 +118,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
 
             let done = O::transpose_rows(
                 self.arch,
-                std::array::from_fn(|row| sides[row].0),
+                sides.map(|(left, _)| left),
                 steps,
                 leaving,
                 kernel_width_ceil,
@@ -126,7 +126,7 @@ impl<'a, A: Arch> OrdinalFilter<'a, A> {
             );
             O::transpose_rows(
                 self.arch,
-                std::array::from_fn(|row| sides[row].1),
+                sides.map(|(_, right)| right),
                 steps,
                 entering,
                 kernel_width_ceil,
