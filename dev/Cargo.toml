@@ -13,7 +13,7 @@ publish = false
 itk = []
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 rayon = "1.12.0"
 
 [build-dependencies]
@@ -35,6 +35,13 @@ tracing-subscriber = "0.3.23"
 mimalloc = "0.1.52"
 # For `examples/strips_abba.rs` to measure peak memory.
 peak_alloc = "0.3.0"
+# For `examples/strips_abba.rs` to decode PNGs a row at a time.
+png = "0.18.1"
+bytemuck = "1.25.2"
+# For `examples/strips_abba.rs` to decode JPEGs a few rows at a time, which
+# no release can yet.
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image", rev = "5a5162eca0bc7b38727640a6626bace02666d083" }
+zune-core = { git = "https://github.com/etemesi254/zune-image", rev = "5a5162eca0bc7b38727640a6626bace02666d083" }
 
 [[bench]]
 name = "median_bench"
