@@ -47,4 +47,10 @@ if (!result.bitmapOpen) throw new Error('the ImageBitmap given was closed');
 if (result.differingBlob) throw new Error(`${result.differingBlob} samples differ between the Blob and ImageData outputs`);
 if (!result.rowsFit) throw new Error("the rows yielded don't add up to the image");
 if (result.firstOnly !== 1) throw new Error('breaking out of the loop went on');
+if (result.abortedBefore !== 'threw') throw new Error(`a signal aborted before the filter started: ${result.abortedBefore}`);
+if (result.abortedAfter.yielded !== 1 || !result.abortedAfter.threw)
+  throw new Error(`a signal aborted after the first run of rows: ${JSON.stringify(result.abortedAfter)}`);
+if (result.abortedWhile !== 'threw') throw new Error(`a signal aborted while filtering: ${result.abortedWhile}`);
+console.log(`stopped ${result.stopMs.toFixed(1)} ms after an abort, where a whole run takes ${result.runMs.toFixed(0)} ms`);
+if (result.differingAgain) throw new Error(`${result.differingAgain} samples differ after the aborted runs`);
 console.log('ok');
