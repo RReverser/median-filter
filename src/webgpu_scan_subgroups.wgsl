@@ -187,20 +187,30 @@ fn solve_any(center: vec2<i32>, pivot: ptr<function, Pivot>, busy: bool) -> u32 
             break;
         }
         let wanted = select((*pivot).block, (*pivot).block - 1u, down);
-        for (var lane = 0u; lane < WORD_BITS; lane++) {
+        // Two searching threads at a time, both their blocks' pixels loaded
+        // before either is tested, so that the loads wait on memory together.
+        for (var lane = 0u; lane < WORD_BITS; lane += 2u) {
             if pending == 0u {
                 break;
             }
             // `firstTrailingBit(pending)`, which Chrome's compiler builds
-            // from shifts and selects rather than a single instruction.
-            let thread = countOneBits(~pending & (pending - 1u));
+            // from shifts and selects rather than a single instruction;
+            // `WORD_BITS` for none left.
+            let first = countOneBits(~pending & (pending - 1u));
             pending &= pending - 1u;
-            let block = subgroupShuffle(wanted, thread);
-            let window = subgroupShuffle(center, thread);
-            let inside = in_circle(omnigram[tile.first_block + block][lane_order], window);
-            let bits = subgroupBallot(inside).x;
-            if lane_order == thread {
-                mask = bits;
+            let second = countOneBits(~pending & (pending - 1u));
+            pending &= pending - 1u;
+            let first_coord = omnigram[tile.first_block + subgroupShuffle(wanted, first)][lane_order];
+            let second_coord = omnigram[tile.first_block + subgroupShuffle(wanted, min(second, WORD_BITS - 1u))][lane_order];
+            let first_bits = subgroupBallot(in_circle(first_coord, subgroupShuffle(center, first))).x;
+            if lane_order == first {
+                mask = first_bits;
+            }
+            if second < WORD_BITS {
+                let second_bits = subgroupBallot(in_circle(second_coord, subgroupShuffle(center, second))).x;
+                if lane_order == second {
+                    mask = second_bits;
+                }
             }
         }
         // As `solve` steps, from the block just tested.
