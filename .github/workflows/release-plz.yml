@@ -1,0 +1,50 @@
+name: Release-plz
+
+# Each push to `main` opens or updates a pull request that bumps the version
+# and the changelog, and once that's merged, publishes the new version.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    # Publishes to crates.io through trusted publishing, with a token for
+    # this run alone, and tags and makes a GitHub release of a version
+    # that isn't published yet.
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  pr:
+    # One at a time, without cancelling, so that no push's changes are lost.
+    name: Release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
