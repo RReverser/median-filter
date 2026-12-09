@@ -117,6 +117,36 @@ fn dropped_commits() {
     assert!(last == expected.as_raw()[expected.len() - last.len()..]);
 }
 
+/// Dropping a filter partway through doesn't wait for its running tiles,
+/// and filters made after it still work. With a pool of one thread, the
+/// tiles run only after the drop.
+#[test]
+fn dropped_filters() {
+    let (width, height, radius) = (200u32, 600u32, 20);
+    let pixels = vec![7u8; (width * height) as usize];
+    let filter = MedianFilter::new(radius).unwrap();
+    let drop_partway = || {
+        for strips in 1..4 {
+            let mut filter = filter.strips::<Luma<u8>>(width, height);
+            let mut pixels = &pixels[..];
+            for _ in 0..strips {
+                let strip = filter.next_strip();
+                let (given, rest) = pixels.split_at(strip.len());
+                strip.copy_from_slice(given);
+                pixels = rest;
+                drop(filter.commit());
+            }
+        }
+    };
+    drop_partway();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(drop_partway);
+    pool.install(|| check!(Luma<u8>, u8, (width, height, 1), radius));
+}
+
 fn size() -> impl Strategy<Value = (u32, u32, u64)> {
     (0u32..=300, 0u32..=300, any::<u64>())
 }
