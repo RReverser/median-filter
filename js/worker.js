@@ -29,10 +29,28 @@ const filterCanvas = (bitmap, radius, percentile) => {
 // the output and what to transfer with it. WebGL's is there only if it draws
 // in hardware, and `ImageDecoder`'s only if the engine has it: chosen once.
 const webGl = filter.WebGl.create();
+// What resolves each call's strip the page is filling, by the call's id.
+const reads = new Map();
 const ways = {
-  imageData(imageData, radius, percentile) {
-    const output = filter.percentileFilter(imageData, radius, percentile);
-    return [output, [output.data.buffer]];
+  // Asks the page for each strip of an image of `width` by `height`, which
+  // it copies straight into the module's memory through the view it's sent,
+  // and gives back the rows each finishes.
+  async imageData({ width, height }, radius, percentile, id) {
+    await filter.percentileFilterStrips(
+      width,
+      height,
+      radius,
+      percentile,
+      (y, rows, view) => {
+        const read = Promise.withResolvers();
+        reads.set(id, read.resolve);
+        self.postMessage({ id, read: [y, rows, view] });
+        return read.promise;
+      },
+      (y, rows, array) => self.postMessage({ id, write: [y, array] }, [array.buffer]),
+    );
+    reads.delete(id);
+    return [undefined, []];
   },
   canvas: filterCanvas,
   ...(webGl && {
@@ -68,9 +86,14 @@ const ways = {
   }),
 };
 
-self.onmessage = async ({ data: { id, method, image, radius, percentile } }) => {
+// The page asks to filter an image, or says it has filled a strip.
+self.onmessage = async ({ data: { id, method, image, radius, percentile, read } }) => {
+  if (read) {
+    reads.get(id)();
+    return;
+  }
   try {
-    const [output, transfer] = await ways[method](image, radius, percentile);
+    const [output, transfer] = await ways[method](image, radius, percentile, id);
     self.postMessage({ id, output }, transfer);
   } catch (error) {
     self.postMessage({ id, error });
