@@ -322,9 +322,6 @@ against the first:
 - `imagedata`: the default export given `ImageData`.
 - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`, which reads
   it a strip at a time from a canvas.
-- `webgl`: the bitmap given to `percentileFilterWebGl`, which reads it
-  through WebGL. A browser that renders WebGL in software, as on a machine
-  without a GPU, doesn't have it.
 - `blob`: the encoded file given to `percentileFilterCanvas`, so the time
   includes decoding it.
 - `decoder`: the file given to `percentileFilterDecoder`, which decodes it
@@ -334,6 +331,13 @@ against the first:
 
 ```bash
 pnpm bench --sources blob,decoder --format jpeg
+```
+
+`--contexts` instead times this build drawing into a canvas through each
+context listed, `webgl2` or `2d`, against the first:
+
+```bash
+pnpm bench --contexts webgl2,2d
 ```
 
 Each page times 5 runs at each radius after a warm-up, in one round of ABBA.

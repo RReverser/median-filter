@@ -9,14 +9,13 @@
   // `dev/examples/rincon.png`, or on that encoded as a JPEG with
   // `?format=jpeg`. At each radius in `?radii=`, it warms up once, then
   // times `?runs=` runs. Each run filters the image as a page would, into
-  // an output canvas, through the context the filter picks for it, or a 2D
-  // one with `?context=2d`. Each run ends by reading a pixel back, so that
+  // an output canvas, through the context the filter picks for it, or the
+  // one `?context=` names: `2d` or `webgl2`. Each run ends by reading a pixel back, so that
   // drawing the browser defers is timed too. `?source=` picks the input:
   //
   // - `imagedata`: the whole image, read from a canvas with `getImageData`,
   //   given to the default export.
   // - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`.
-  // - `webgl`: the bitmap given to `percentileFilterWebGl`.
   // - `blob`: the encoded file given to `percentileFilterCanvas`, which
   //   decodes it too.
   // - `decoder`: the file given to `percentileFilterDecoder`.
@@ -44,7 +43,10 @@
     input.drawImage(bitmap, 0, 0);
     // The output, and what reads a pixel of it back.
     const output = new OffscreenCanvas(width, height);
+    // A WebGL 2 context as the filter would make one, keeping what it draws.
     if (params.get('context') === '2d') output.getContext('2d');
+    if (params.get('context') === 'webgl2')
+      output.getContext('webgl2', { antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
     let readPixel;
     // Has `percentileFilter` draw `image` into the output.
     const draw = (percentileFilter, image) => {
@@ -64,7 +66,6 @@
     const filter = {
       imagedata: () => draw(filters.default, () => input.getImageData(0, 0, width, height)),
       bitmap: () => draw(filters.percentileFilterCanvas, bitmap),
-      webgl: () => draw(filters.percentileFilterWebGl, bitmap),
       blob: () => draw(filters.percentileFilterCanvas, blob),
       decoder: () => draw(filters.percentileFilterDecoder, blob),
     }[source]();

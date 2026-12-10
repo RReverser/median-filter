@@ -91,11 +91,8 @@ own memory, in the fastest way the browser supports:
   strip to RGBA, if the browser has `ImageDecoder` and supports the image's
   type.
 - **Any other image, or a `Blob` that `ImageDecoder` can't decode:** the
-  filter makes an `ImageBitmap` of it. If the browser renders WebGL 2 in
-  hardware, the filter uploads the bitmap to a WebGL 2 texture and reads each
-  strip back from it. Otherwise, as on a machine without a GPU, it draws the
-  bitmap into a canvas and reads each strip from that canvas, which is faster
-  than WebGL in software.
+  filter makes an `ImageBitmap` of it, draws the bitmap into a canvas, and
+  reads each strip from that canvas.
 
 ### Drawing the output
 
@@ -121,8 +118,6 @@ own, with the same signature as the default export:
 
 - `percentileFilterImageData` takes an `ImageData` and copies its strips.
 - `percentileFilterCanvas` takes any image and reads it through a canvas.
-- `percentileFilterWebGl` takes any image and reads it through WebGL. It's
-  `undefined` if the browser has no WebGL 2 or renders it in software.
 - `percentileFilterDecoder` takes a `Blob` and decodes it with
   `ImageDecoder`. It's `undefined` if the browser has no `ImageDecoder`.
 

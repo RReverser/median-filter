@@ -153,9 +153,8 @@ const output2d = (canvas, context) => (width, height) => {
 // Where the output of a filter of `canvas` goes: a function of the image's
 // size, and the most rows a run can have, that sizes the canvas and returns a
 // `write(view)` of each run of finished rows, and `close()`. A canvas without
-// a context yet gets the one the filter reads bitmaps with: WebGL 2 where it
-// renders in hardware, and 2D otherwise. A canvas with a context is drawn
-// into through that.
+// a context yet gets WebGL 2 where it renders in hardware, and 2D otherwise.
+// A canvas with a context is drawn into through that.
 const outputOf = (canvas) => {
   const webGl = () => {
     const context = canvas.getContext('webgl2', {
@@ -173,7 +172,7 @@ const outputOf = (canvas) => {
     const context = canvas.getContext('2d');
     return context && output2d(canvas, context);
   };
-  const output = gl ? webGl() ?? flat() : flat() ?? webGl();
+  const output = fastWebGl ? webGl() ?? flat() : flat() ?? webGl();
   if (!output) throw new TypeError('the canvas has a context other than WebGL 2 or 2D');
   return output;
 };
@@ -213,10 +212,9 @@ const into = (way) =>
     return way(image, radius, percentile, outputOf(canvas), signal);
   };
 
-// Makes a bitmap of `image`, filters it with `way`, then closes it. Its
-// colours aren't premultiplied by alpha, as WebGL uploads them as they are.
+// Makes a bitmap of `image`, filters it with `way`, then closes it.
 const withBitmap = (way) => async (image, radius, percentile, output, signal) => {
-  const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'none' });
+  const bitmap = await createImageBitmap(image);
   try {
     return await way(bitmap, radius, percentile, output, signal);
   } finally {
@@ -239,6 +237,9 @@ const filterImageData = ({ width, height, data }, radius, percentile, output, si
 };
 
 // Draws a bitmap into a canvas, and reads that a strip of rows at a time.
+// Reading it through WebGL instead is slower even where WebGL renders in
+// hardware: in Chrome, `readPixels` blocks the thread longer than
+// `getImageData` does, and the filter waits for each strip.
 const filterCanvas = withBitmap((bitmap, radius, percentile, output, signal) => {
   const { width, height } = bitmap;
   const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
@@ -254,63 +255,23 @@ const filterCanvas = withBitmap((bitmap, radius, percentile, output, signal) => 
   );
 });
 
-// A WebGL 2 context, made once, with a texture attached to its read
-// framebuffer. Bitmaps are uploaded to the texture, and read from it a strip
-// of rows at a time straight into the filter's memory. `undefined` if WebGL 2
-// is unavailable, or renders in software, which is slower than a canvas.
-const gl = (() => {
+// Whether WebGL 2 renders in hardware here, which makes it the faster way to
+// draw the output, checked once with a context of its own. In software, a 2D
+// context is faster.
+const fastWebGl = (() => {
   const gl = new OffscreenCanvas(1, 1).getContext('webgl2', {
-    antialias: false,
-    depth: false,
-    stencil: false,
     // Refuses software rendering, where the browser knows of it.
     failIfMajorPerformanceCaveat: true,
   });
-  if (!gl) return;
+  if (!gl) return false;
   // Software rasterizers the browser doesn't flag, such as Chrome's
   // SwiftShader. Firefox deprecates the extension, and names the renderer
   // in `RENDERER` instead.
   const info = gl.getExtension('WEBGL_debug_renderer_info');
   const renderer = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
-  if (/SwiftShader|llvmpipe|softpipe|Microsoft Basic Render Driver/.test(renderer)) return;
-  const texture = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, gl.createFramebuffer());
-  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-  return gl;
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return !/SwiftShader|llvmpipe|softpipe|Microsoft Basic Render Driver/.test(renderer);
 })();
-
-// Uploads a bitmap to `gl`'s texture, and reads that a strip of rows at a
-// time: the texture's row `y` is the bitmap's row `y`. Calls share the
-// texture, so each waits for the previous one to finish. Once the context is
-// lost, it reads from a canvas instead.
-let webGlCall = Promise.resolve();
-const filterWebGl = (image, radius, percentile, output, signal) => {
-  const call = webGlCall.then(() =>
-    (gl.isContextLost()
-      ? filterCanvas
-      : withBitmap(async (bitmap) => {
-          const { width, height } = bitmap;
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-          try {
-            await filterStrips(
-              width,
-              height,
-              radius,
-              percentile,
-              (y, rows, view) => gl.readPixels(0, y, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, view),
-              output,
-              signal,
-            );
-          } finally {
-            // Frees the texture's memory.
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-          }
-        }))(image, radius, percentile, output, signal),
-  );
-  webGlCall = call.catch(() => {});
-  return call;
-};
 
 // Decodes an encoded image with `ImageDecoder`, without premultiplying its
 // colours, and converts it to RGBA a strip of rows at a time, straight into
@@ -341,17 +302,16 @@ const filterDecoder = async (blob, radius, percentile, output, signal) => {
   }
 };
 
-// The fastest ways this browser has to filter a bitmap and an encoded image,
-// chosen once. Whether `ImageDecoder` supports a type is asked the first
-// time that type comes up, and remembered.
-const filterBitmap = gl ? filterWebGl : filterCanvas;
+// The fastest way this browser has to filter an encoded image, chosen once.
+// Whether `ImageDecoder` supports a type is asked the first time that type
+// comes up, and remembered.
 const decodable = new Map();
 const filterBlob = globalThis.ImageDecoder
   ? async (blob, ...args) => {
       if (!decodable.has(blob.type)) decodable.set(blob.type, ImageDecoder.isTypeSupported(blob.type));
-      return (await decodable.get(blob.type)) ? filterDecoder(blob, ...args) : filterBitmap(blob, ...args);
+      return (await decodable.get(blob.type)) ? filterDecoder(blob, ...args) : filterCanvas(blob, ...args);
     }
-  : filterBitmap;
+  : filterCanvas;
 
 /**
  * Filters the red, green and blue of `image`, each channel on its own: each
@@ -363,8 +323,7 @@ const filterBlob = globalThis.ImageDecoder
  * `image` is an `ImageData`, or anything else `createImageBitmap` takes, such
  * as an `ImageBitmap`, a canvas, an `<img>` or a `Blob`. The filter reads it
  * a strip of rows at a time: it decodes a `Blob` with `ImageDecoder` where it
- * can, reads other bitmaps through WebGL where that renders in hardware, and
- * otherwise reads them from a canvas.
+ * can, and reads other bitmaps from a canvas.
  *
  * Draws the output into `canvas`, an `HTMLCanvasElement` or
  * `OffscreenCanvas`, which it resizes to the image's size, top to bottom as
@@ -379,14 +338,12 @@ const filterBlob = globalThis.ImageDecoder
  * @type {(image: ImageData | ImageBitmapSource, canvas: HTMLCanvasElement | OffscreenCanvas, radius: number, options?: { percentile?: number, signal?: AbortSignal }) => Promise<void>}
  */
 export default into((image, ...args) =>
-  (image instanceof ImageData ? filterImageData : image instanceof Blob ? filterBlob : filterBitmap)(image, ...args),
+  (image instanceof ImageData ? filterImageData : image instanceof Blob ? filterBlob : filterCanvas)(image, ...args),
 );
 
 /** `percentileFilter` of an `ImageData`, whose strips are copied straight into the filter's memory. */
 export const percentileFilterImageData = into(filterImageData);
 /** `percentileFilter` of a bitmap, drawn into a canvas that's read a strip of rows at a time. */
 export const percentileFilterCanvas = into(filterCanvas);
-/** `percentileFilter` of a bitmap through WebGL, or `undefined` if WebGL 2 is unavailable or draws in software. */
-export const percentileFilterWebGl = gl ? into(filterWebGl) : undefined;
 /** `percentileFilter` of a `Blob` decoded with `ImageDecoder`, or `undefined` if it's unavailable. */
 export const percentileFilterDecoder = globalThis.ImageDecoder ? into(filterDecoder) : undefined;
