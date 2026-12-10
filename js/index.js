@@ -310,32 +310,50 @@ const fastWebGl = (() => {
   return !/SwiftShader|llvmpipe|softpipe|Microsoft Basic Render Driver/.test(renderer);
 })();
 
+// Converts a `VideoFrame` to RGBA a strip of rows at a time, straight into
+// the filter's memory. The caller closes the frame.
+const filterFrame = (frame, radius, percentile, output, signal) => {
+  const { x, y: top, width, height } = frame.visibleRect;
+  // Rows of the image's width, without padding.
+  const layout = [{ offset: 0, stride: width * 4 }];
+  return filterStrips(
+    width,
+    height,
+    radius,
+    percentile,
+    (y, rows, view) => frame.copyTo(view, { rect: { x, y: top + y, width, height: rows }, layout, format: 'RGBA' }),
+    output,
+    signal,
+  );
+};
+
 // Decodes an encoded image with `ImageDecoder`, without premultiplying its
-// colours, and converts it to RGBA a strip of rows at a time, straight into
-// the filter's memory.
+// colours, and reads the decoded frame.
 const filterDecoder = async (blob, radius, percentile, output, signal) => {
   const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, premultiplyAlpha: 'none' });
   try {
     const { image } = await decoder.decode();
     try {
-      const { x, y: top, width, height } = image.visibleRect;
-      // Rows of the image's width, without padding.
-      const layout = [{ offset: 0, stride: width * 4 }];
-      await filterStrips(
-        width,
-        height,
-        radius,
-        percentile,
-        (y, rows, view) =>
-          image.copyTo(view, { rect: { x, y: top + y, width, height: rows }, layout, format: 'RGBA' }),
-        output,
-        signal,
-      );
+      await filterFrame(image, radius, percentile, output, signal);
     } finally {
       image.close();
     }
   } finally {
     decoder.close();
+  }
+};
+
+// Makes a `VideoFrame` straight of an image, which can be anything a canvas
+// draws, and reads that, without making a bitmap of it or drawing it into a
+// canvas first. The frame is the filter's own, even of a `VideoFrame`, so it
+// closes it.
+const filterVideoFrame = async (image, radius, percentile, output, signal) => {
+  // A frame needs a timestamp, which nothing here reads.
+  const frame = new VideoFrame(image, { timestamp: 0 });
+  try {
+    await filterFrame(frame, radius, percentile, output, signal);
+  } finally {
+    frame.close();
   }
 };
 
@@ -382,5 +400,7 @@ export default into((image, ...args) =>
 export const percentileFilterImageData = into(filterImageData);
 /** `percentileFilter` of a bitmap, drawn into a canvas that's read a strip of rows at a time. */
 export const percentileFilterCanvas = into(filterCanvas);
+/** `percentileFilter` of anything a canvas draws, read through a `VideoFrame`, or `undefined` if `VideoFrame` is unavailable. */
+export const percentileFilterVideoFrame = globalThis.VideoFrame ? into(filterVideoFrame) : undefined;
 /** `percentileFilter` of a `Blob` decoded with `ImageDecoder`, or `undefined` if it's unavailable. */
 export const percentileFilterDecoder = globalThis.ImageDecoder ? into(filterDecoder) : undefined;

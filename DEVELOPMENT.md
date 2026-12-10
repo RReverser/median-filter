@@ -330,6 +330,9 @@ against the first:
 - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`, which reads
   it a strip at a time from a canvas.
 - `img`: an `<img>` of the file given to `percentileFilterCanvas`.
+- `videoframe`: the bitmap given to `percentileFilterVideoFrame`, which makes
+  a `VideoFrame` straight of it and copies each strip out of that.
+- `videoframe-img`: the `<img>` given to `percentileFilterVideoFrame`.
 - `blob`: the encoded file given to `percentileFilterCanvas`, so the time
   includes decoding it.
 - `decoder`: the file given to `percentileFilterDecoder`, which decodes it

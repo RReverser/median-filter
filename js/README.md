@@ -118,6 +118,9 @@ own, with the same signature as the default export:
 
 - `percentileFilterImageData` takes an `ImageData` and copies its strips.
 - `percentileFilterCanvas` takes any image and reads it through a canvas.
+- `percentileFilterVideoFrame` takes an `<img>`, a canvas, an `ImageBitmap`,
+  a `<video>` or a `VideoFrame`, and reads it through a `VideoFrame` of its
+  own. It's `undefined` if the browser has no `VideoFrame`.
 - `percentileFilterDecoder` takes a `Blob` and decodes it with
   `ImageDecoder`. It's `undefined` if the browser has no `ImageDecoder`.
 

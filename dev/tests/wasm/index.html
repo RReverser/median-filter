@@ -33,8 +33,29 @@
   // for its first rows, which it times from the abort to the rejection.
   // Last, it filters the image once more, timed too, to check that the
   // aborted runs left the filter as it was.
+  //
+  // Where the browser has `VideoFrame`, it also filters the `ImageBitmap`
+  // and an `<img>` of the same file through `percentileFilterVideoFrame`,
+  // and the bitmap once more, aborted,
+  // and counts the frames the package makes and doesn't close, which should
+  // be none.
   try {
-    const { default: percentileFilter } = await import('/js/index.js');
+    let openFrames = 0;
+    if (globalThis.VideoFrame) {
+      globalThis.VideoFrame = class extends VideoFrame {
+        #open = true;
+        constructor(...args) {
+          super(...args);
+          openFrames++;
+        }
+        close() {
+          if (this.#open) openFrames--;
+          this.#open = false;
+          super.close();
+        }
+      };
+    }
+    const { default: percentileFilter, percentileFilterVideoFrame } = await import('/js/index.js');
     const file = async (name) => (await fetch(`/dev/examples/${name}`)).blob();
     const bitmap = async (name) =>
       createImageBitmap(await file(name), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
@@ -96,7 +117,29 @@
     const again = await filtered(input);
     const runMs = performance.now() - start;
     const differingAgain = again.filter((value, i) => value !== output[i]).length;
+    // `null` where the browser has no `VideoFrame`.
+    let differingVideoFrame = null;
+    let abortedVideoFrame = null;
+    if (percentileFilterVideoFrame) {
+      differingVideoFrame = 0;
+      for (const image of [source, img]) {
+        const canvas = new OffscreenCanvas(1, 1);
+        await percentileFilterVideoFrame(image, canvas, 50);
+        differingVideoFrame += pixelsOf(canvas).data.filter((value, i) => value !== output[i]).length;
+      }
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(reason));
+      abortedVideoFrame = await percentileFilterVideoFrame(source, new OffscreenCanvas(1, 1), 50, {
+        signal: controller.signal,
+      }).then(
+        () => 'resolved',
+        (error) => (error === reason ? 'rejected' : String(error)),
+      );
+    }
     window.results = {
+      differingVideoFrame,
+      abortedVideoFrame,
+      openFrames,
       isolated: crossOriginIsolated,
       threads: navigator.hardwareConcurrency,
       usedWebGl,

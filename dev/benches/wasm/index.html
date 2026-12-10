@@ -17,6 +17,8 @@
   //   given to the default export.
   // - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`.
   // - `img`: an `<img>` of the file given to `percentileFilterCanvas`.
+  // - `videoframe`: the bitmap given to `percentileFilterVideoFrame`.
+  // - `videoframe-img`: the `<img>` given to `percentileFilterVideoFrame`.
   // - `blob`: the encoded file given to `percentileFilterCanvas`, which
   //   decodes it too.
   // - `decoder`: the file given to `percentileFilterDecoder`.
@@ -71,6 +73,8 @@
       imagedata: () => draw(filters.default, () => input.getImageData(0, 0, width, height)),
       bitmap: () => draw(filters.percentileFilterCanvas, bitmap),
       img: () => draw(filters.percentileFilterCanvas, img),
+      videoframe: () => draw(filters.percentileFilterVideoFrame, bitmap),
+      'videoframe-img': () => draw(filters.percentileFilterVideoFrame, img),
       blob: () => draw(filters.percentileFilterCanvas, blob),
       decoder: () => draw(filters.percentileFilterDecoder, blob),
     }[source]();

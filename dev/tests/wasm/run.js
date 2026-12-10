@@ -55,4 +55,10 @@ if (result.abortedBefore !== "rejected") throw new Error(`a signal aborted befor
 if (result.abortedWhile !== "rejected") throw new Error(`a signal aborted while filtering: ${result.abortedWhile}`);
 console.log(`stopped ${result.stopMs.toFixed(1)} ms after an abort, where a whole run takes ${result.runMs.toFixed(0)} ms`);
 if (result.differingAgain) throw new Error(`${result.differingAgain} samples differ after the aborted runs`);
+if (result.differingVideoFrame === null) console.log('VideoFrame is unavailable');
+else {
+  if (result.differingVideoFrame) throw new Error(`${result.differingVideoFrame} samples differ between the VideoFrame and ImageData outputs`);
+  if (result.abortedVideoFrame !== 'rejected') throw new Error(`a VideoFrame filter aborted while filtering: ${result.abortedVideoFrame}`);
+}
+if (result.openFrames) throw new Error(`${result.openFrames} VideoFrames were left open`);
 console.log("ok");
