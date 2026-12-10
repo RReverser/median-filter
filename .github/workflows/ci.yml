@@ -23,26 +23,33 @@ jobs:
     # they change the jobs that test.
     name: Changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      code: ${{ steps.diff.outputs.code }}
+      code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.ci == 'true' }}
     steps:
       - uses: actions/checkout@v7
+      # An excluded file can't be included again within one filter, so this
+      # workflow has a filter of its own.
+      - id: filter
+        uses: dorny/paths-filter@v4
         with:
-          fetch-depth: 0
-      # Without a previous commit to compare with, such as on a new branch,
-      # everything is tested.
-      - id: diff
-        run: |
-          if ! files=$(git diff --name-only "$BASE" HEAD) || grep -qvE '^demo/|\.md$|^\.github/workflows/|^release-plz\.toml$' <<< "$files" || grep -qx '\.github/workflows/ci\.yml' <<< "$files"; then
-            echo code=true >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          predicate-quantifier: some-with-excludes
+          filters: |
+            code:
+              - '**'
+              - '!demo/**'
+              - '!**/*.md'
+              - '!.github/workflows/**'
+              - '!release-plz.toml'
+            ci:
+              - .github/workflows/ci.yml
 
   lint:
     name: Lint
     needs: changes
-    if: needs.changes.outputs.code
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -65,7 +72,7 @@ jobs:
     # `RUSTFLAGS` off build scripts, which run outside the emulator.
     name: Test (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.code
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -122,7 +129,7 @@ jobs:
     name: Wasm
     needs: changes
     # Also builds and deploys the demo on `main`.
-    if: needs.changes.outputs.code || github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -137,14 +144,14 @@ jobs:
       - run: npm i -g pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - if: needs.changes.outputs.code
+      - if: needs.changes.outputs.code == 'true'
         run: pnpm test
-      - if: needs.changes.outputs.code
+      - if: needs.changes.outputs.code == 'true'
         uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.3
           actions-cache-folder: emsdk-cache
-      - if: needs.changes.outputs.code
+      - if: needs.changes.outputs.code == 'true'
         run: cargo +nightly test --release --target wasm32-unknown-emscripten -p median-filter-dev
       # Publishes the demo to Cloudflare, once the modules it loads have
       # passed their tests, if anything they're built from changed: the files
