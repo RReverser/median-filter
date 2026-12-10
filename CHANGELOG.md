@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2](https://github.com/RReverser/median-filter/compare/median-filter-v1.1.1...median-filter-v1.1.2) - 2026-12-10
+
+### Other
+
+- Draw each strip into one strip-sized canvas
+- Draw images into the canvas without a bitmap first
+- Read bitmaps through a canvas, not WebGL
+
 ## [1.1.1](https://github.com/RReverser/median-filter/compare/median-filter-v1.1.0...median-filter-v1.1.1) - 2026-12-10
 
 ### Other
