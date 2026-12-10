@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1](https://github.com/RReverser/median-filter/compare/median-filter-v1.1.0...median-filter-v1.1.1) - 2026-12-10
+
+### Other
+
+- Rewrite the JavaScript docs in plain sentences
+- Detect changed files with dorny/paths-filter
+- Skip the tests for changes to release-plz.toml alone
+- Bump the npm version in release-plz's own commit
+- Read the release PR's branch only when its step runs
+- Publish the npm package with each release
+- Take the percentile in percentileFilter's options
+- Package the JavaScript bindings for npm
+- Chart times over the whole radius range on a log scale
+- Benchmark radii over the whole range, evenly on a log scale
+- Build the C++ reference for AVX-512 CPUs on Linux
+
 ## [1.1.0](https://github.com/RReverser/median-filter/compare/median-filter-v1.0.2...median-filter-v1.1.0) - 2026-12-10
 
 ### Other
