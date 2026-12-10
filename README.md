@@ -67,9 +67,9 @@ processors with slow `pdep`.
 
 ### Performance
 
-Times for `dev/examples/rincon.png` (2240×2240) on a 4-core 2.30 GHz Intel
+Times for `dev/examples/rincon.png` (2240×2240) on a 4-core 2.10 GHz Intel
 Xeon with AVX-512, on all cores, compared with the paper's C++ code, built
-with clang for the same CPU:
+with clang for the same CPU, which takes radii up to 100:
 
 ```mermaid
 ---
@@ -80,18 +80,19 @@ config:
       plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart
-  x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
+  x-axis "Radius" ["1", "2", "3", "4", "5", "6", "8", "10", "13", "16", "20", "25", "32", "40", "50", "63", "79", "100", "126"]
   y-axis "Time (ms)" 0 --> 250
-  line "median-filter, 8-bit" [31.2, 29.1, 34.7, 39.3, 55.3, 142.3]
-  line "C++, 8-bit" [50.9, 47.6, 47.8, 60.4, 85.0, 187.4]
-  line "median-filter, 16-bit" [36.7, 32.2, 33.4, 43.8, 62.8, 152.1]
-  line "C++, 16-bit" [62.2, 53.8, 56.7, 67.1, 94.9, 226.0]
+  line "median-filter, 8-bit" [35.5, 31.0, 30.8, 28.9, 31.1, 28.4, 31.5, 32.6, 33.9, 35.4, 33.7, 41.0, 38.5, 44.6, 49.5, 55.9, 62.9, 95.4, 109]
+  line "C++, 8-bit" [55.8, 44.8, 41.5, 39.2, 38.3, 37.2, 38.5, 43.5, 41.8, 44.3, 47.8, 51.0, 59.9, 63.4, 72.5, 79.2, 97.6, 162]
+  line "median-filter, 16-bit" [46.2, 36.1, 37.2, 33.8, 33.1, 31.9, 31.1, 31.3, 34.0, 34.6, 35.6, 43.5, 42.3, 45.8, 52.2, 58.6, 71.1, 102, 121]
+  line "C++, 16-bit" [65.8, 53.0, 49.6, 45.8, 47.1, 43.8, 45.0, 44.4, 45.6, 47.5, 49.0, 53.6, 63.8, 64.3, 73.2, 86.8, 102, 205]
 ```
 
 [ITK](https://itk.org)'s `RankImageFilter` (5.3, as Ubuntu ships it) is one
 of few popular libraries that accept the same circular window. It updates a
 histogram as the window moves, so it slows down as the radius grows, and it
-keeps 16-bit histograms in a map. On the same machine, it takes:
+keeps 16-bit histograms in a map. On a 4-core 2.30 GHz Intel Xeon with
+AVX-512, it takes:
 
 | Radius |  8-bit | 16-bit |
 | -----: | -----: | -----: |
@@ -166,12 +167,12 @@ config:
       plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
 ---
 xychart
-  x-axis "Radius" ["3", "5", "10", "25", "50", "100"]
-  y-axis "Time (ms)" 0 --> 250
-  line "median-filter, 8-bit" [39.9, 39.8, 46.9, 52.1, 69.9, 133.4]
-  line "C++, 8-bit" [50.0, 48.8, 55.6, 62.7, 99.0, 164.9]
-  line "median-filter, 16-bit" [49.7, 46.3, 48.5, 57.3, 72.6, 144.8]
-  line "C++, 16-bit" [67.7, 66.4, 64.8, 69.7, 111.5, 206.2]
+  x-axis "Radius" ["1", "2", "3", "4", "5", "6", "8", "10", "13", "16", "20", "25", "32", "40", "50", "63", "79", "100", "126"]
+  y-axis "Time (ms)" 0 --> 300
+  line "median-filter, 8-bit" [63.0, 50.9, 49.3, 48.1, 52.4, 50.2, 52.6, 52.3, 55.5, 57.6, 61.3, 63.6, 71.8, 83.0, 89.1, 102, 114, 155, 187]
+  line "C++, 8-bit" [79.0, 60.1, 59.3, 58.5, 55.9, 63.2, 61.0, 64.7, 62.2, 64.8, 70.0, 71.4, 76.9, 119, 119, 121, 141, 187]
+  line "median-filter, 16-bit" [81.1, 65.7, 64.0, 59.1, 60.6, 66.2, 61.8, 59.5, 61.2, 62.5, 64.7, 71.8, 76.9, 83.1, 86.8, 110, 113, 160, 215]
+  line "C++, 16-bit" [98.5, 79.5, 77.7, 72.5, 76.2, 80.5, 72.3, 83.9, 77.5, 74.6, 76.7, 79.1, 88.0, 125, 128, 138, 153, 260]
 ```
 
 ## How it works
