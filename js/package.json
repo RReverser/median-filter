@@ -1,6 +1,6 @@
 {
   "name": "median-filter",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "A fast circular-window median and percentile filter for images, in WebAssembly on all cores",
   "keywords": [
     "median",
