@@ -252,23 +252,37 @@ const drawnSize = (image) => {
   if (globalThis.VideoFrame && image instanceof VideoFrame) return { width: image.displayWidth, height: image.displayHeight };
 };
 
-// Draws `image`, of `width` by `height`, into a canvas, and reads that a strip
-// of rows at a time. Reading it through WebGL instead is slower even where
+// A canvas, made once, that each strip of every image is drawn into and read
+// back from in turn. It grows to the widest image and the tallest strip, and
+// never shrinks. Each read draws and reads within one call, so filters running
+// at once never see each other's strips.
+const strip = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+
+// Draws `image`, of `width` by `height`, a strip of rows at a time into
+// `strip`, and reads each strip back: the filter starts on the first strip
+// without waiting for the whole image to be drawn, and no canvas of the
+// whole image is made. Reading through WebGL instead is slower even where
 // WebGL renders in hardware: in Chrome, `readPixels` blocks the thread longer
 // than `getImageData` does, and the filter waits for each strip.
-const filterDrawn = (image, { width, height }, radius, percentile, output, signal) => {
-  const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-  context.drawImage(image, 0, 0);
-  return filterStrips(
+const filterDrawn = (image, { width, height }, radius, percentile, output, signal) =>
+  filterStrips(
     width,
     height,
     radius,
     percentile,
-    (y, rows, view) => view.set(context.getImageData(0, y, width, rows).data),
+    (y, rows, view) => {
+      const { canvas } = strip;
+      if (canvas.width < width) canvas.width = width;
+      if (canvas.height < rows) canvas.height = rows;
+      // Replaces what the canvas held, rather than blending over it, as
+      // translucent pixels would. Resizing the canvas resets the setting.
+      strip.globalCompositeOperation = 'copy';
+      strip.drawImage(image, 0, y, width, rows, 0, 0, width, rows);
+      view.set(strip.getImageData(0, 0, width, rows).data);
+    },
     output,
     signal,
   );
-};
 
 // Draws an image into a canvas straight, or through a bitmap of it where it
 // can't be drawn as it is, and reads the canvas.
