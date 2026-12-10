@@ -75,27 +75,21 @@ jobs:
       # reads `[unstable]` in `.cargo/config.toml` and rebuilds the standard
       # library from its source.
       - run: rustup component add rust-src
-      - id: release-pr
-        uses: release-plz/action@v0.5
+      # Gives the npm package the crate's next version, left uncommitted for
+      # release-plz to put in its own commit; see `release-plz.toml`. The
+      # version comes from `release-plz update`, with the same versions of
+      # release-plz and cargo-semver-checks as the action's, whose changes
+      # are then dropped for the action to make again.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: release-plz@0.5.0,cargo-semver-checks@0.52
+      - run: |
+          release-plz update
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "median-filter") | .version')
+          git checkout -- .
+          (cd js && npm version "$version" --no-git-tag-version --allow-same-version)
+      - uses: release-plz/action@v0.5
         with:
           command: release-pr
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Gives the npm package the crate's new version in the same pull
-      # request, which release-plz rewrites on each push to `main`.
-      - if: steps.release-pr.outputs.prs_created == 'true'
-        run: |
-          BRANCH=$(jq -r .head_branch <<< "$PR")
-          git fetch origin "$BRANCH"
-          git switch "$BRANCH"
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "median-filter") | .version')
-          (cd js && npm version "$version" --no-git-tag-version --allow-same-version)
-          if ! git diff --quiet; then
-            git commit -am "Release median-filter $version on npm"
-            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
-          fi
-        env:
-          # As JSON, which only a step that runs reads: a failed release-plz
-          # leaves it empty, which `fromJSON` would refuse.
-          PR: ${{ steps.release-pr.outputs.pr }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

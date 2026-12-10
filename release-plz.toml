@@ -1,0 +1,5 @@
+[workspace]
+# The release PR job sets the npm package's version before release-plz
+# runs, and leaves it uncommitted for release-plz to commit with its own
+# changes; see `.github/workflows/release-plz.yml`.
+allow_dirty = true
