@@ -43,6 +43,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # cargo-semver-checks runs Cargo with `RUSTC_BOOTSTRAP=1`, so Cargo
+      # reads `[unstable]` in `.cargo/config.toml` and rebuilds the standard
+      # library from its source.
+      - run: rustup component add rust-src
       - uses: release-plz/action@v0.5
         with:
           command: release-pr
