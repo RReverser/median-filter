@@ -85,6 +85,7 @@ jobs:
       # request, which release-plz rewrites on each push to `main`.
       - if: steps.release-pr.outputs.prs_created == 'true'
         run: |
+          BRANCH=$(jq -r .head_branch <<< "$PR")
           git fetch origin "$BRANCH"
           git switch "$BRANCH"
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "median-filter") | .version')
@@ -94,5 +95,7 @@ jobs:
             git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
           fi
         env:
-          BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
+          # As JSON, which only a step that runs reads: a failed release-plz
+          # leaves it empty, which `fromJSON` would refuse.
+          PR: ${{ steps.release-pr.outputs.pr }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
