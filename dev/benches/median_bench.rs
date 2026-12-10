@@ -21,7 +21,12 @@ fn bench_median(c: &mut Criterion) {
     // their own: each routine gets a copy of the image to filter, made
     // before it is timed, as a caller that keeps the original makes one.
 
-    let radii = [3u32, 5, 10, 25, 50, 100];
+    // The whole range this crate takes, spaced evenly on a log scale, three
+    // to an octave, down to where whole radii can't be: every radius below.
+    // 100 is the largest the C++ code takes.
+    let radii = [
+        1u32, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 50, 63, 79, 100, 126,
+    ];
 
     let mut group = c.benchmark_group("median_filter");
     group.sample_size(20);
@@ -41,12 +46,15 @@ fn bench_median(c: &mut Criterion) {
                 b.iter_batched_ref(setup, |f| f(), BatchSize::LargeInput);
             });
         };
-        bench("cpp", None, &|| {
-            Box::new(move || drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5))))
-        });
-        bench("cpp_u16", None, &|| {
-            Box::new(move || drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5))))
-        });
+        // The C++ code takes radii up to its `kMaximumFilterRadius`.
+        if r <= 100 {
+            bench("cpp", None, &|| {
+                Box::new(move || drop(black_box(ffi::percentile_filter_u8(img_u8, r, 0.5))))
+            });
+            bench("cpp_u16", None, &|| {
+                Box::new(move || drop(black_box(ffi::percentile_filter_u16(img_u16, r, 0.5))))
+            });
+        }
         bench("rust", None, &|| {
             let mut image = img_u8.clone();
             Box::new(move || median_filter(black_box(&mut image), r).unwrap())
