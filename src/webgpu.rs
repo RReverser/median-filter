@@ -66,8 +66,9 @@
 //!
 //! The crate's other changes serve a CPU that filters tiles in order, or a
 //! CPU's vectors, and don't carry over: tiles forwarding their last row's
-//! solutions to the next, the 8-bit sort's bands, and kernel rows transposed
-//! to update counts in vectors.
+//! solutions to the next, with the narrower tiles and the tiles taken off a
+//! column that keep threads busy despite it, the 8-bit sort's bands, and
+//! kernel rows transposed to update counts in vectors.
 //!
 //! Tiles are filtered in batches whose scratch memory fits the device's
 //! limits. The output matches [`crate::percentile_filter`]'s.

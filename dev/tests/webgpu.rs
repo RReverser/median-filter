@@ -13,7 +13,7 @@
 
 use image::{ImageBuffer, Luma, Pixel, Primitive, Rgba};
 use median_filter::webgpu::{GpuFilter, wgpu};
-use median_filter::{Edges, MedianFilter, percentile_filter};
+use median_filter::{Edges, MAX_RADIUS, MedianFilter, percentile_filter};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
@@ -110,7 +110,7 @@ macro_rules! check_clip {
 
 /// Radii across the tile sizes and seed rows the filter picks, from the
 /// smallest tiles up, and the extremes.
-const RADII: [u32; 10] = [1, 2, 7, 15, 16, 30, 48, 49, 90, 124];
+const RADII: [u32; 10] = [1, 2, 7, 15, 16, 30, 48, 49, 90, MAX_RADIUS];
 
 #[test]
 fn random_8_bit() {
@@ -253,7 +253,7 @@ fn texture() {
     for (pixel, alpha) in image.pixels_mut().zip(samples::<u8>(300 * 260, 7)) {
         pixel.channels_mut()[3] = alpha;
     }
-    for (radius, edges) in [0, 1, 7, 30, 124]
+    for (radius, edges) in [0, 1, 7, 30, MAX_RADIUS]
         .into_iter()
         .flat_map(|radius| [(radius, Edges::Zero), (radius, Edges::Clip)])
     {
