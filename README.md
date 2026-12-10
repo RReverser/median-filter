@@ -107,10 +107,10 @@ AVX-512, it takes:
 
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
-The filter is on npm as
-[`median-filter`](https://www.npmjs.com/package/median-filter), for the
-browser, running on all cores. [js/README.md](js/README.md) describes its
-API, how it reads and draws images, and its performance.
+The npm package
+[`median-filter`](https://www.npmjs.com/package/median-filter) runs the
+filter in the browser, on all cores. [js/README.md](js/README.md) describes
+its API, how it reads and draws images, and its performance.
 
 ## How it works
 

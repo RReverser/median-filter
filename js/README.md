@@ -1,16 +1,15 @@
 # median-filter
 
 A fast median filter with a circular window, for images in the browser. It
-runs as WebAssembly with SIMD on all cores, and never blocks the thread that
+runs as WebAssembly with SIMD on all cores. It never blocks the thread that
 calls it, so it can run on the page's main thread.
 
-It's the JavaScript build of the Rust crate
+This is the JavaScript build of the Rust crate
 [`median-filter`](https://crates.io/crates/median-filter), which implements
 Ben Weiss's
 [Fast Isotropic Median Filtering](https://doi.org/10.1145/3721238.3730763)
-(SIGGRAPH 2025). See the
-[repository](https://github.com/RReverser/median-filter) for what the filter
-does and how it works.
+(SIGGRAPH 2025). The [repository](https://github.com/RReverser/median-filter)
+explains what the filter does and how it works.
 
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
@@ -28,41 +27,44 @@ await percentileFilter(image, canvas, 25);
 
 The default export is
 `percentileFilter(image, canvas, radius, { percentile = 0.5, signal } = {})`.
-It filters the red, green and blue of `image`, each channel on its own: each
-pixel's value becomes the value at `percentile` among that channel's values
-in the circle of `radius` around it, within the image. 0 picks the smallest,
-0.5 the median and 1 the largest. Alpha is kept, and `image` itself is left
-unchanged. The radius can be up to `maxRadius` (126).
+It filters the red, green and blue channels of `image` separately. Each
+pixel's value becomes the value at `percentile` among the values of the same
+channel within `radius` of it, inside the image: 0 picks the smallest, 0.5
+the median and 1 the largest. Alpha stays as it is, and `image` itself
+doesn't change. The radius can be up to `maxRadius` (126).
 
 `image` can be an `ImageData`, an `ImageBitmap`, a canvas, an `<img>`, a
 `Blob`, or anything else `createImageBitmap` takes.
 
-The output is drawn into `canvas`, an `HTMLCanvasElement` or
-`OffscreenCanvas`, which is resized to the image. Each run of rows is drawn,
-top to bottom, as soon as it's final, so a canvas on the page shows the
-output as it's filtered. The promise resolves once all of it is drawn.
+The filter draws the output into `canvas`, an `HTMLCanvasElement` or
+`OffscreenCanvas`, and resizes the canvas to the image. It draws the rows
+from top to bottom as soon as they're final, so a canvas on the page shows
+the output while the filter runs. The promise resolves once the whole output
+is drawn.
 
-To stop the filter, such as when the settings change, pass an
-`AbortSignal`: the promise then rejects with its reason as soon as the
-filter has stopped.
+To stop the filter, for example when the user changes the settings, pass an
+`AbortSignal`. When the signal aborts, the promise rejects with its reason as
+soon as the filter stops.
 
 ### Requirements
 
-The filter's threads share memory, so the page has to be
-[cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
-with
+The filter's threads share memory, so the page must be
+[cross-origin isolated](https://web.dev/articles/coop-coep), which means it's
+served with these headers:
 
 ```http
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-The module starts its thread pool with top-level `await` when it's imported,
-with a thread for each of `navigator.hardwareConcurrency`.
+Importing the module starts a thread pool with top-level `await`. The pool
+has one thread per logical processor, as `navigator.hardwareConcurrency`
+counts them.
 
-It imports [`wasm-feature-detect`](https://www.npmjs.com/package/wasm-feature-detect)
-by its bare name, which bundlers resolve. A page that loads the module
-without a bundler maps the name with an import map:
+The module imports
+[`wasm-feature-detect`](https://www.npmjs.com/package/wasm-feature-detect) by
+its bare name, which bundlers resolve. Without a bundler, the page maps the
+name with an import map:
 
 ```html
 <script type="importmap">
@@ -72,54 +74,66 @@ without a bundler maps the name with an import map:
 
 ## Backends
 
-The package holds two builds of the filter: one with
-[relaxed SIMD](https://github.com/WebAssembly/relaxed-simd), and one with
-fixed-width SIMD alone, for engines without relaxed SIMD, which reject a
-module that uses it. It loads whichever the engine supports.
-`relaxedSimd` says which one it loaded.
+The package has two builds of the filter. One uses
+[relaxed SIMD](https://github.com/WebAssembly/relaxed-simd). The other uses
+only fixed-width SIMD, because engines without relaxed SIMD refuse to load a
+module that uses it. The package loads the first build if the engine supports
+relaxed SIMD, and the second otherwise. `relaxedSimd` tells which one it
+loaded.
 
-The filter reads the image a strip of rows at a time, straight into its own
-memory, the fastest way this browser has:
+### Reading the image
 
-- An `ImageData` is copied a strip at a time.
-- A `Blob` is decoded with `ImageDecoder`, where the browser has it and
-  supports the image's type, and converted to RGBA a strip at a time.
-- Any other image, and a `Blob` that `ImageDecoder` can't decode, becomes an
-  `ImageBitmap`. That is uploaded to a WebGL 2 texture and read back a strip
-  at a time, where WebGL 2 renders in hardware. In software, as on a machine
-  without a GPU, a canvas is faster: the bitmap is drawn into one, which is
-  read a strip at a time.
+The filter reads the image in strips of rows, each copied straight into its
+own memory, in the fastest way the browser supports:
 
-It draws the rows into a canvas without a context yet the way it reads
-bitmaps. Through WebGL 2, it uploads each run of rows straight from its
-memory into a texture, and draws that. Through a 2D context, it puts each run
-in as `ImageData`, which can't view shared memory, so the run is copied out
-first. A canvas that already has one of those contexts is drawn into through
-it, and one with any other context is rejected. A WebGL 2 context the canvas
-already has is used as it is, so it should keep its drawing buffer
-(`preserveDrawingBuffer: true`), or it may show only the last rows. A canvas
-already of the image's size keeps what it shows until the new rows are drawn
-over it.
+- **`ImageData`:** the filter copies each strip from the image's data.
+- **`Blob`:** the filter decodes it with `ImageDecoder` and converts each
+  strip to RGBA, if the browser has `ImageDecoder` and supports the image's
+  type.
+- **Any other image, or a `Blob` that `ImageDecoder` can't decode:** the
+  filter makes an `ImageBitmap` of it. If the browser renders WebGL 2 in
+  hardware, the filter uploads the bitmap to a WebGL 2 texture and reads each
+  strip back from it. Otherwise, as on a machine without a GPU, it draws the
+  bitmap into a canvas and reads each strip from that canvas, which is faster
+  than WebGL in software.
 
-Each way of reading is also exported on its own, with the same signature as
-the default export:
+### Drawing the output
 
-- `percentileFilterImageData`: an `ImageData`, copied a strip at a time.
-- `percentileFilterCanvas`: any image, drawn into a canvas that's read a
-  strip at a time.
-- `percentileFilterWebGl`: any image, read through WebGL, or `undefined`
-  where WebGL 2 is unavailable or renders in software.
-- `percentileFilterDecoder`: a `Blob`, decoded with `ImageDecoder`, or
-  `undefined` where the browser doesn't have it.
+If the canvas has no context yet, the filter creates one: WebGL 2 if the
+browser renders it in hardware, and 2D otherwise.
+
+- **WebGL 2:** the filter uploads each run of finished rows from its memory
+  straight into a texture, and draws the texture.
+- **2D:** the filter copies each run of rows out of its memory and puts it in
+  as `ImageData`, because `ImageData` can't use shared memory.
+
+If the canvas already has a WebGL 2 or 2D context, the filter draws through
+it. With any other context, the promise rejects. A WebGL 2 context needs
+`preserveDrawingBuffer: true`, or the canvas may show only the last rows.
+
+The filter doesn't resize a canvas that already has the image's size, so the
+canvas keeps showing its old content until the new rows replace it.
+
+### Choosing a backend
+
+The package also exports each way of reading the image as a function of its
+own, with the same signature as the default export:
+
+- `percentileFilterImageData` takes an `ImageData` and copies its strips.
+- `percentileFilterCanvas` takes any image and reads it through a canvas.
+- `percentileFilterWebGl` takes any image and reads it through WebGL. It's
+  `undefined` if the browser has no WebGL 2 or renders it in software.
+- `percentileFilterDecoder` takes a `Blob` and decodes it with
+  `ImageDecoder`. It's `undefined` if the browser has no `ImageDecoder`.
 
 ## Performance
 
-The Rust crate's benchmarks, built for WebAssembly with relaxed SIMD and
-threads, and run in headless Chrome 158 on a 4-core 2.10 GHz Intel Xeon with
-AVX-512, on `rincon.png` (2240×2240). The paper's
-[C++ code](https://github.com/google/fast-isotropic-median-filter), which
-takes radii up to 100, is built with [Emscripten](https://emscripten.org),
-which translates its AVX2 intrinsics to WebAssembly SIMD:
+These times come from the Rust crate's benchmarks, built for WebAssembly with
+relaxed SIMD and threads. They ran in headless Chrome 158 on a 4-core
+2.10 GHz Intel Xeon with AVX-512, on `rincon.png` (2240×2240). The paper's
+[C++ code](https://github.com/google/fast-isotropic-median-filter) takes
+radii up to 100. It's built with [Emscripten](https://emscripten.org), which
+translates its AVX2 intrinsics to WebAssembly SIMD.
 
 ```mermaid
 ---

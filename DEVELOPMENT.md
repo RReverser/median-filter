@@ -152,9 +152,9 @@ laid out:
 Whatever a processor does better with its own instructions is in `src/arch/`.
 The `Arch` trait's default methods are the portable code, and each file
 overrides them for a set of target features: SSSE3, BMI2, AVX2, AVX-512,
-AVX-512 VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `js/` is the npm
-package of JavaScript bindings, and its crate, `median-filter-js`, which
-isn't published to crates.io.
+AVX-512 VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `js/` holds the
+JavaScript bindings: the npm package, and the Rust crate it builds,
+`median-filter-js`, which isn't published to crates.io.
 
 ## Testing
 
