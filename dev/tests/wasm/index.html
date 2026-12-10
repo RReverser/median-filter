@@ -24,7 +24,8 @@
   // - an `ImageBitmap`, read through a canvas, which must be left
   //   open;
   // - the PNG file itself, as a `Blob`, decoded with `ImageDecoder` where
-  //   the browser can.
+  //   the browser can;
+  // - an `<img>` of the file, drawn into a canvas as it is.
   //
   // Each time, it checks that the canvas was resized to the image. Then it
   // checks that an `AbortSignal` stops the filter with its reason: one
@@ -69,6 +70,10 @@
     const bitmapOpen = source.width === input.width;
     const decoded = await filtered(await file('rincon.png'));
     const differingBlob = decoded.filter((value, i) => value !== output[i]).length;
+    const img = new Image();
+    img.src = '/dev/examples/rincon.png';
+    await img.decode();
+    const differingImg = (await filtered(img)).filter((value, i) => value !== output[i]).length;
     // How a filter with `signal` ended: whether it rejected with `reason`.
     const reason = new Error('aborted');
     const endOf = (signal) =>
@@ -101,6 +106,7 @@
       differingBitmap,
       bitmapOpen,
       differingBlob,
+      differingImg,
       sizeFits,
       abortedBefore,
       abortedWhile,

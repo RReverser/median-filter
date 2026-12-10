@@ -2,7 +2,7 @@
 //
 // Usage, from the repository root, after `pnpm build`:
 //
-//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...> | --contexts <context,...>] [--format png|jpeg] [--context 2d] [--rounds <n>] [--runs <n>] [--radii <r,...>]
+//   node dev/benches/wasm/run.js [--baseline <dir> | --sources <source,...> | --contexts <context,...>] [--source <source>] [--format png|jpeg] [--context 2d] [--rounds <n>] [--runs <n>] [--radii <r,...>]
 //
 // Times `percentileFilter` from `js/index.js` on `dev/examples/rincon.png`,
 // as RGBA `ImageData` read from a canvas, drawn into another, and prints the
@@ -14,7 +14,9 @@
 // alone, and times `--runs` runs at each radius, after one to warm up. With
 // `--baseline`, a checkout of another revision, after its own `pnpm build`,
 // is timed the same way in ABBA order, `--rounds` times, and the ratio of the
-// two printed, with whether their outputs match. With `--sources`, the same
+// two printed, with whether their outputs match. `--source` names the input
+// that this build, and the baseline, are given, one of those `index.html`
+// lists, `imagedata` by default. With `--sources`, the same
 // build is timed giving `percentileFilter` each of the sources `index.html`
 // lists in turn, the same way, and each compared with the first. With
 // `--format jpeg`, the image is encoded as a JPEG first, and all of them
@@ -37,6 +39,7 @@ const { values: options } = parseArgs({
   options: {
     baseline: { type: 'string' },
     sources: { type: 'string' },
+    source: { type: 'string', default: 'imagedata' },
     rounds: { type: 'string', default: '1' },
     runs: { type: 'string', default: '5' },
     radii: { type: 'string', default: '3,5,10,25,50,100' },
@@ -55,10 +58,10 @@ const builds = options.sources
     ? options.contexts
         .split(',')
         .map((context) => ({ name: context, root: '/', source: 'imagedata', context }))
-    : [{ name: 'current', root: '/', source: 'imagedata', context: options.context }];
+    : [{ name: 'current', root: '/', source: options.source, context: options.context }];
 const mounts = { '/': root };
 if (options.baseline) {
-  builds.unshift({ name: 'baseline', root: '/baseline/', source: 'imagedata', context: options.context });
+  builds.unshift({ name: 'baseline', root: '/baseline/', source: options.source, context: options.context });
   mounts['/baseline/'] = path.resolve(options.baseline);
 }
 const server = await serve(mounts);

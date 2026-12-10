@@ -236,14 +236,29 @@ const filterImageData = ({ width, height, data }, radius, percentile, output, si
   );
 };
 
-// Draws a bitmap into a canvas, and reads that a strip of rows at a time.
-// Reading it through WebGL instead is slower even where WebGL renders in
-// hardware: in Chrome, `readPixels` blocks the thread longer than
-// `getImageData` does, and the filter waits for each strip.
-const filterCanvas = withBitmap((bitmap, radius, percentile, output, signal) => {
-  const { width, height } = bitmap;
+// The size `drawImage` draws `image` at, for an image it can draw now, or
+// `undefined` for anything else: a `Blob`, which has to be decoded, an SVG
+// `<image>`, whose size depends on its own, or an `<img>` or `<video>` that
+// has no picture yet, for `createImageBitmap` to reject as it does.
+const drawnSize = (image) => {
+  if (image instanceof ImageBitmap || image instanceof OffscreenCanvas) return image;
+  if (globalThis.HTMLCanvasElement && image instanceof HTMLCanvasElement) return image;
+  if (globalThis.HTMLImageElement && image instanceof HTMLImageElement)
+    return image.complete && image.naturalWidth ? { width: image.naturalWidth, height: image.naturalHeight } : undefined;
+  if (globalThis.HTMLVideoElement && image instanceof HTMLVideoElement)
+    return image.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+      ? { width: image.videoWidth, height: image.videoHeight }
+      : undefined;
+  if (globalThis.VideoFrame && image instanceof VideoFrame) return { width: image.displayWidth, height: image.displayHeight };
+};
+
+// Draws `image`, of `width` by `height`, into a canvas, and reads that a strip
+// of rows at a time. Reading it through WebGL instead is slower even where
+// WebGL renders in hardware: in Chrome, `readPixels` blocks the thread longer
+// than `getImageData` does, and the filter waits for each strip.
+const filterDrawn = (image, { width, height }, radius, percentile, output, signal) => {
   const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-  context.drawImage(bitmap, 0, 0);
+  context.drawImage(image, 0, 0);
   return filterStrips(
     width,
     height,
@@ -253,7 +268,15 @@ const filterCanvas = withBitmap((bitmap, radius, percentile, output, signal) => 
     output,
     signal,
   );
-});
+};
+
+// Draws an image into a canvas straight, or through a bitmap of it where it
+// can't be drawn as it is, and reads the canvas.
+const filterCanvas = (image, radius, percentile, output, signal) => {
+  const size = drawnSize(image);
+  if (size) return filterDrawn(image, size, radius, percentile, output, signal);
+  return withBitmap((bitmap, ...args) => filterDrawn(bitmap, bitmap, ...args))(image, radius, percentile, output, signal);
+};
 
 // Whether WebGL 2 renders in hardware here, which makes it the faster way to
 // draw the output, checked once with a context of its own. In software, a 2D

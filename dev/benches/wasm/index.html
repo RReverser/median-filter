@@ -16,6 +16,7 @@
   // - `imagedata`: the whole image, read from a canvas with `getImageData`,
   //   given to the default export.
   // - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`.
+  // - `img`: an `<img>` of the file given to `percentileFilterCanvas`.
   // - `blob`: the encoded file given to `percentileFilterCanvas`, which
   //   decodes it too.
   // - `decoder`: the file given to `percentileFilterDecoder`.
@@ -38,6 +39,9 @@
       blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
     }
     const bitmap = await createImageBitmap(blob);
+    const img = new Image();
+    img.src = URL.createObjectURL(blob);
+    await img.decode();
     const { width, height } = bitmap;
     const input = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     input.drawImage(bitmap, 0, 0);
@@ -66,6 +70,7 @@
     const filter = {
       imagedata: () => draw(filters.default, () => input.getImageData(0, 0, width, height)),
       bitmap: () => draw(filters.percentileFilterCanvas, bitmap),
+      img: () => draw(filters.percentileFilterCanvas, img),
       blob: () => draw(filters.percentileFilterCanvas, blob),
       decoder: () => draw(filters.percentileFilterDecoder, blob),
     }[source]();

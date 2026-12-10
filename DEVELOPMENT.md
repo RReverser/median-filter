@@ -316,12 +316,20 @@ git worktree add ../median-filter-main main
 pnpm bench --baseline ../median-filter-main
 ```
 
+Both are given `ImageData` unless `--source` names another of the inputs
+listed below:
+
+```bash
+pnpm bench --baseline ../median-filter-main --source img
+```
+
 `--sources` instead times this build given the image in each way listed,
 against the first:
 
 - `imagedata`: the default export given `ImageData`.
 - `bitmap`: an `ImageBitmap` given to `percentileFilterCanvas`, which reads
   it a strip at a time from a canvas.
+- `img`: an `<img>` of the file given to `percentileFilterCanvas`.
 - `blob`: the encoded file given to `percentileFilterCanvas`, so the time
   includes decoding it.
 - `decoder`: the file given to `percentileFilterDecoder`, which decodes it
