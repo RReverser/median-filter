@@ -32,7 +32,7 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
@@ -46,7 +46,7 @@ jobs:
           RUSTFLAGS: -C target-cpu=native ${{ inputs.rustflags }}
           # Keeps `RUSTFLAGS` off build scripts, as in CI's `test`.
           CARGO_BUILD_TARGET: ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: criterion-${{ matrix.os }}
           path: target/criterion
@@ -58,7 +58,7 @@ jobs:
     name: Benchmark (Wasm)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-emscripten
@@ -67,7 +67,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@0.2.130
-      - uses: emscripten-core/setup-emsdk@v15
+      - uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.3
           actions-cache-folder: emsdk-cache
