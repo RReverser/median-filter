@@ -27,7 +27,7 @@ await percentileFilter(image, canvas, 25);
 ```
 
 The default export is
-`percentileFilter(image, canvas, radius, percentile = 0.5, { signal } = {})`.
+`percentileFilter(image, canvas, radius, { percentile = 0.5, signal } = {})`.
 It filters the red, green and blue of `image`, each channel on its own: each
 pixel's value becomes the value at `percentile` among that channel's values
 in the circle of `radius` around it, within the image. 0 picks the smallest,

@@ -72,7 +72,7 @@
     // How a filter with `signal` ended: whether it rejected with `reason`.
     const reason = new Error('aborted');
     const endOf = (signal) =>
-      percentileFilter(input, new OffscreenCanvas(1, 1), 50, 0.5, { signal }).then(
+      percentileFilter(input, new OffscreenCanvas(1, 1), 50, { signal }).then(
         () => 'resolved',
         (error) => (error === reason ? 'rejected' : String(error)),
       );

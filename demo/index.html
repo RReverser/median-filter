@@ -154,7 +154,7 @@
     const { signal } = controller;
     try {
       const start = performance.now();
-      await percentileFilter(image, output, radius.valueAsNumber, percentile.valueAsNumber / 100, { signal });
+      await percentileFilter(image, output, radius.valueAsNumber, { percentile: percentile.valueAsNumber / 100, signal });
       caption.textContent = `Filtered in ${(performance.now() - start).toFixed(0)} ms`;
     } catch (error) {
       if (!signal.aborted) caption.textContent = `Failed: ${error}`;

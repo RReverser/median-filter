@@ -208,7 +208,7 @@ const filterStrips = async (width, height, radius, percentile, read, output, sig
 // Turns `way(image, radius, percentile, output, signal)` into the function
 // `percentileFilter` describes.
 const into = (way) =>
-  async (image, canvas, radius, percentile = 0.5, { signal } = {}) => {
+  async (image, canvas, radius, { percentile = 0.5, signal } = {}) => {
     signal?.throwIfAborted();
     return way(image, radius, percentile, outputOf(canvas), signal);
   };
@@ -376,7 +376,7 @@ const filterBlob = globalThis.ImageDecoder
  * Once `signal` aborts, it rejects with its reason, as soon as the filter
  * has stopped: at once, or after reading the strip it's reading.
  *
- * @type {(image: ImageData | ImageBitmapSource, canvas: HTMLCanvasElement | OffscreenCanvas, radius: number, percentile?: number, options?: { signal?: AbortSignal }) => Promise<void>}
+ * @type {(image: ImageData | ImageBitmapSource, canvas: HTMLCanvasElement | OffscreenCanvas, radius: number, options?: { percentile?: number, signal?: AbortSignal }) => Promise<void>}
  */
 export default into((image, ...args) =>
   (image instanceof ImageData ? filterImageData : image instanceof Blob ? filterBlob : filterBitmap)(image, ...args),
