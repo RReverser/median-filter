@@ -107,73 +107,10 @@ AVX-512, it takes:
 
 Try it in the [demo](https://median.rreverser.com), on your own images too.
 
-`js/index.js` exports
-`percentileFilter(image, canvas, radius, percentile = 0.5, { signal } = {})`
-as its default. It filters the red, green and blue of an image on a thread
-pool, keeps alpha, and draws the output into `canvas`, an `HTMLCanvasElement`
-or `OffscreenCanvas`, resized to the image. It never blocks the thread that
-calls it, so it can run on the page's main thread.
-
-`image` can be an `ImageData`, an `ImageBitmap`, a canvas, an `<img>`, a
-`Blob`, or anything else `createImageBitmap` takes. The filter reads it a
-strip of rows at a time: it decodes a `Blob` with `ImageDecoder` where it
-can, reads other bitmaps through WebGL where that renders in hardware, and
-otherwise reads them from a canvas.
-
-It draws each run of rows, top to bottom, as soon as it's final, so a canvas
-on the page shows the output as it's filtered, and resolves once all of it is
-drawn:
-
-```js
-await percentileFilter(image, canvas, 25);
-```
-
-A canvas without a context yet is drawn into the way the filter reads
-bitmaps: through WebGL 2 where that renders in hardware, uploading the rows
-straight from the filter's memory, and otherwise through a 2D context, by
-putting them in as `ImageData`. A canvas that already has one of those
-contexts is drawn into through it, and one with any other context is
-rejected. A WebGL 2 context the canvas already has is used as it is, so it
-should keep its drawing buffer (`preserveDrawingBuffer: true`), or it may
-show only the last rows. A canvas already of the image's size keeps what it
-shows until the new rows are drawn over it.
-
-To stop the filter, such as when the settings change, pass an
-`AbortSignal`: the promise then rejects with its reason as soon as the
-filter has stopped.
-
-The threads share memory, so the page has to be
-[cross-origin isolated](https://web.dev/articles/coop-coep), meaning served
-with
-
-```http
-Cross-Origin-Opener-Policy: same-origin
-Cross-Origin-Embedder-Policy: require-corp
-```
-
-### Performance
-
-The same benchmarks, built for WebAssembly with relaxed SIMD and threads and
-run in headless Chrome 158 on the same machine. The C++ code is built with
-[Emscripten](https://emscripten.org), which translates its AVX2 intrinsics
-to WebAssembly SIMD:
-
-```mermaid
----
-config:
-  themeCSS: '.line-plot-2 path, .line-plot-3 path, .legend .markers path:nth-child(n+3) { stroke-dasharray: 4 3 }'
-  themeVariables:
-    xyChart:
-      plotColorPalette: '#257de0, #f47230, #257de0, #f47230'
----
-xychart
-  x-axis "Radius" ["1", "2", "3", "4", "5", "6", "8", "10", "13", "16", "20", "25", "32", "40", "50", "63", "79", "100", "126"]
-  y-axis "Time (ms)" 0 --> 300
-  line "median-filter, 8-bit" [63.0, 50.9, 49.3, 48.1, 52.4, 50.2, 52.6, 52.3, 55.5, 57.6, 61.3, 63.6, 71.8, 83.0, 89.1, 102, 114, 155, 187]
-  line "C++, 8-bit" [79.0, 60.1, 59.3, 58.5, 55.9, 63.2, 61.0, 64.7, 62.2, 64.8, 70.0, 71.4, 76.9, 119, 119, 121, 141, 187]
-  line "median-filter, 16-bit" [81.1, 65.7, 64.0, 59.1, 60.6, 66.2, 61.8, 59.5, 61.2, 62.5, 64.7, 71.8, 76.9, 83.1, 86.8, 110, 113, 160, 215]
-  line "C++, 16-bit" [98.5, 79.5, 77.7, 72.5, 76.2, 80.5, 72.3, 83.9, 77.5, 74.6, 76.7, 79.1, 88.0, 125, 128, 138, 153, 260]
-```
+The filter is on npm as
+[`median-filter`](https://www.npmjs.com/package/median-filter), for the
+browser, running on all cores. [js/README.md](js/README.md) describes its
+API, how it reads and draws images, and its performance.
 
 ## How it works
 

@@ -1,20 +1,20 @@
-//! JavaScript bindings, for `wasm32` builds.
+//! JavaScript bindings of `median-filter`, for `wasm32-unknown-unknown`.
 //!
-//! `js/index.js` wraps these for a page to call on its main thread, which
-//! they never block: they await the thread pool's work instead. The wrapper
-//! does everything it can in JavaScript: it reads each image into the
-//! module's memory, and makes `ImageData`s of the rows that come back.
+//! `index.js` wraps these for a page to call on its main thread, which they
+//! never block: they await the thread pool's work instead. The wrapper does
+//! everything it can in JavaScript: it reads each image into the module's
+//! memory, and draws the rows that come back.
 //!
 //! The threads need atomics, so the module is built with nightly Rust, which
 //! rebuilds the standard library with the target features
 //! `.cargo/config.toml` sets, and pages that use it must be cross-origin
 //! isolated. `pnpm build` builds it with and without relaxed SIMD, and the
 //! wrapper loads whichever the engine supports.
+#![cfg(target_arch = "wasm32")]
 
-use crate::{Edges, MAX_RADIUS, MedianFilter};
 use image::Rgba;
+use median_filter::{Edges, MAX_RADIUS, MedianFilter};
 use std::future::{Future, poll_fn};
-use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::ptr;
 use std::task::Poll;
@@ -22,7 +22,6 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::AbortSignal;
 
-#[cfg(target_os = "unknown")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
 /// The largest radius the filter accepts.
@@ -161,42 +160,36 @@ pub async fn percentile_filter_strips(
         .map_err(JsError::from)?
         .edges(Edges::Clip);
     let mut abort = Abort::new(signal)?;
-    // Emscripten's exports unwind a panic into a rejected promise, and need
-    // their futures to be unwind-safe: this one is, as the panic drops it,
-    // and with it the filter, which nothing then sees.
-    AssertUnwindSafe(async move {
-        // Nothing to read or write, and `ImageData` can't be empty.
-        if width == 0 || height == 0 {
-            return Ok(());
+    // Nothing to read or write, and `ImageData` can't be empty.
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let mut strips = filter.strips::<Rgba<u8>>(width, height);
+    let write: js_sys::Function = output
+        .call1(&JsValue::UNDEFINED, &strips.max_rows().into())?
+        .dyn_into()?;
+    // The next row to read.
+    let mut given = 0;
+    loop {
+        abort.check()?;
+        let strip = strips.next_strip();
+        let rows = strip.height();
+        if rows == 0 {
+            break;
         }
-        let mut strips = filter.strips::<Rgba<u8>>(width, height);
-        let write: js_sys::Function = output
-            .call1(&JsValue::UNDEFINED, &strips.max_rows().into())?
-            .dyn_into()?;
-        // The next row to read.
-        let mut given = 0;
-        loop {
-            abort.check()?;
-            let strip = strips.next_strip();
-            let rows = strip.height();
-            if rows == 0 {
-                break;
-            }
-            let reading = read.call3(
-                &JsValue::UNDEFINED,
-                &given.into(),
-                &rows.into(),
-                &view(ptr::from_mut(strip.into_raw())),
-            )?;
-            if let Some(reading) = reading.dyn_ref::<js_sys::Promise>() {
-                JsFuture::from(reading.clone()).await?;
-            }
-            given += rows;
-            for rows in abort.or_abort(strips.commit()).await? {
-                write.call1(&JsValue::UNDEFINED, &view(rows.into_raw()))?;
-            }
+        let reading = read.call3(
+            &JsValue::UNDEFINED,
+            &given.into(),
+            &rows.into(),
+            &view(ptr::from_mut(strip.into_raw())),
+        )?;
+        if let Some(reading) = reading.dyn_ref::<js_sys::Promise>() {
+            JsFuture::from(reading.clone()).await?;
         }
-        Ok(())
-    })
-    .await
+        given += rows;
+        for rows in abort.or_abort(strips.commit()).await? {
+            write.call1(&JsValue::UNDEFINED, &view(rows.into_raw()))?;
+        }
+    }
+    Ok(())
 }

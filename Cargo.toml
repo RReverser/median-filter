@@ -1,6 +1,7 @@
 [workspace]
-# The tests, benchmarks and examples, which aren't published.
-members = ["dev"]
+# The tests, benchmarks and examples, and the JavaScript bindings, which
+# aren't published to crates.io.
+members = ["dev", "js"]
 default-members = [".", "dev"]
 
 [package]
@@ -16,10 +17,6 @@ categories = ["multimedia::images", "computer-vision", "wasm"]
 # The library alone: the rest is the web demo and its bindings.
 include = ["/src", "/README.md", "/LICENSE"]
 
-[lib]
-# A `cdylib` too, for `wasm-bindgen` to turn into a JavaScript module.
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_std", "latest_stable_rust"] }
 image = { version = "0.25.10", default-features = false }
@@ -32,20 +29,14 @@ atomic-waker = "1.1.2"
 [dev-dependencies]
 rand = { version = "0.10.4", default-features = false }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = "0.3.107"
-wasm-bindgen = "0.2.130"
-wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["AbortSignal", "EventTarget"] }
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# Runs rayon on Web Workers. The bindings in `js/` load the module without a
-# bundler; see `src/wasm.rs` for how to build it. Emscripten has pthreads.
-wasm-bindgen-rayon = { version = "1.3.0", features = ["no-bundler"] }
-
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # For `Commit::wait`, which blocks: the browser's main thread can't.
 pollster = { version = "1.0.3", default-features = false }
+
+# The JavaScript module's build with relaxed SIMD, kept apart from the one
+# without it, which has the same profile otherwise; see `package.json`.
+[profile.release-relaxed]
+inherits = "release"
 
 [profile.bench]
 debug = "line-tables-only"

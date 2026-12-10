@@ -98,10 +98,6 @@
     unused_qualifications
 )]
 
-/// JavaScript bindings
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;
-
 use image::{ImageBuffer, Pixel};
 use std::cmp::min;
 use std::error::Error;

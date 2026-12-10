@@ -931,15 +931,10 @@ dependencies = [
  "bytemuck",
  "image",
  "itertools 0.15.0",
- "js-sys",
  "pollster",
  "rand 0.10.4",
  "rayon",
  "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-rayon",
- "web-sys",
  "wide",
 ]
 
@@ -965,6 +960,19 @@ dependencies = [
  "tracing-subscriber",
  "zune-core 0.5.4 (git+https://github.com/etemesi254/zune-image?rev=5a5162eca0bc7b38727640a6626bace02666d083)",
  "zune-jpeg 0.5.16-rc4",
+]
+
+[[package]]
+name = "median-filter-js"
+version = "0.0.0"
+dependencies = [
+ "image",
+ "js-sys",
+ "median-filter",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-rayon",
+ "web-sys",
 ]
 
 [[package]]

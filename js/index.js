@@ -13,8 +13,8 @@ import * as detect from 'wasm-feature-detect';
 
 const relaxed = await detect.relaxedSimd();
 const filter = relaxed
-  ? await import('../pkg-relaxed/median_filter.js')
-  : await import('../pkg/median_filter.js');
+  ? await import('./pkg-relaxed/median_filter_js.js')
+  : await import('./pkg/median_filter_js.js');
 await filter.default();
 await filter.initThreadPool(navigator.hardwareConcurrency);
 

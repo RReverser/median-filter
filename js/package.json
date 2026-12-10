@@ -1,0 +1,28 @@
+{
+  "name": "median-filter",
+  "version": "1.1.0",
+  "description": "A fast circular-window median and percentile filter for images, in WebAssembly on all cores",
+  "keywords": ["median", "percentile", "filter", "image", "image-processing", "wasm", "webassembly", "simd", "canvas"],
+  "license": "Apache-2.0",
+  "author": "Ingvar Stepanyan",
+  "homepage": "https://median.rreverser.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RReverser/median-filter.git",
+    "directory": "js"
+  },
+  "bugs": "https://github.com/RReverser/median-filter/issues",
+  "type": "module",
+  "exports": "./index.js",
+  "files": ["index.js", "pkg", "pkg-relaxed"],
+  "sideEffects": true,
+  "scripts": {
+    "build": "pnpm build:simd128 && pnpm build:relaxed-simd",
+    "build:simd128": "cargo +nightly build --release -p median-filter-js --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir pkg ../target/wasm32-unknown-unknown/release/median_filter_js.wasm",
+    "build:relaxed-simd": "cargo +nightly build --profile release-relaxed -p median-filter-js --target wasm32-unknown-unknown --config \"target.wasm32-unknown-unknown.rustflags=['-C', 'target-feature=+relaxed-simd']\" && wasm-bindgen --target web --out-dir pkg-relaxed ../target/wasm32-unknown-unknown/release-relaxed/median_filter_js.wasm",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "wasm-feature-detect": "^1.10.1"
+  }
+}

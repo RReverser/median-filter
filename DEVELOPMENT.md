@@ -152,8 +152,9 @@ laid out:
 Whatever a processor does better with its own instructions is in `src/arch/`.
 The `Arch` trait's default methods are the portable code, and each file
 overrides them for a set of target features: SSSE3, BMI2, AVX2, AVX-512,
-AVX-512 VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `src/wasm.rs` and
-`js/` are the JavaScript bindings.
+AVX-512 VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `js/` is the npm
+package of JavaScript bindings, and its crate, `median-filter-js`, which
+isn't published to crates.io.
 
 ## Testing
 
@@ -185,7 +186,8 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release
 ```
 
 `pnpm build` builds the WebAssembly module twice, with and without
-relaxed SIMD, and `js/index.js` loads whichever the browser supports. It
+relaxed SIMD, into `js/pkg/` and `js/pkg-relaxed/`, and `js/index.js` loads
+whichever the browser supports. Packing the npm package builds both first. It
 needs nightly Rust with `rust-src` and the `wasm32-unknown-unknown` target,
 plus the `wasm-bindgen` CLI at the version in `Cargo.lock`. `pnpm test`
 filters `dev/examples/rincon.png` through `js/index.js` in Chromium, with
@@ -205,8 +207,7 @@ reference built with [Emscripten](https://emscripten.org), which translates
 its AVX2 code to Wasm SIMD. Both use relaxed SIMD, as the build of the
 JavaScript bindings that Chrome loads does. That needs nightly Rust with `rust-src` and the
 `wasm32-unknown-emscripten` target, Emscripten 6.0.10 or newer, with its
-tools on `PATH`, the `wasm-bindgen` CLI as above, which Emscripten runs on
-the output, and Chrome. Emscripten's `emrun` opens each test binary in
+tools on `PATH`, and Chrome. Emscripten's `emrun` opens each test binary in
 Chrome through `dev/emrun.html`, prints its output and exits with its exit
 code; see `.cargo/config.toml`. It serves the whole filesystem to this
 machine, on port 6931, while it runs, and Chrome keeps a profile in

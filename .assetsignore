@@ -6,9 +6,8 @@
 !/js/
 /js/*
 !/js/index.js
-!/js/worker.js
-!/pkg/
-!/pkg-relaxed/
+!/js/pkg/
+!/js/pkg-relaxed/
 !/dev/
 /dev/*
 !/dev/examples/

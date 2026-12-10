@@ -3,14 +3,15 @@
 // Usage: node dev/tests/wasm/run.js [--no-relaxed-simd], from the
 // repository root, after `pnpm build`. Chromium has relaxed SIMD, so
 // `--no-relaxed-simd` makes the feature detection say it hasn't, to test the
-// build without it. Needs the packages in `package.json`, and Google Chrome.
+// build without it. Needs the packages in `package.json` and
+// `js/package.json`, and Google Chrome.
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from './serve.js';
 
 const root = path.resolve(import.meta.dirname, '../../..');
 const relaxed = !process.argv.includes('--no-relaxed-simd');
-const detect = '/node_modules/wasm-feature-detect/dist/esm/index.js';
+const detect = '/js/node_modules/wasm-feature-detect/dist/esm/index.js';
 
 const server = await serve({ '/': root });
 const browser = await chromium.launch({ channel: 'chrome' });
@@ -27,7 +28,7 @@ if (!relaxed) {
 // Which build the page loads, to check the detection's choice.
 const builds = new Set();
 page.context().on('request', (request) => {
-  const build = new URL(request.url()).pathname.match(/^\/(pkg|pkg-relaxed)\/median_filter\.js$/);
+  const build = new URL(request.url()).pathname.match(/^\/js\/(pkg|pkg-relaxed)\/median_filter_js\.js$/);
   if (build) builds.add(build[1]);
 });
 await page.goto(`${server.origin}/dev/tests/wasm/index.html`);

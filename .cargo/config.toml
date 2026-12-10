@@ -1,7 +1,7 @@
 # Threads, which the JavaScript bindings run the filter on, need atomics and
 # a memory the module imports and shares with its workers, up to the most a
 # 32-bit module can address, with each thread's own storage exported for
-# wasm-bindgen to set up; see `src/wasm.rs`. `pnpm build` also makes a
+# wasm-bindgen to set up; see `js/src/lib.rs`. `pnpm build` also makes a
 # build that adds `+relaxed-simd`, which squares coordinate differences in
 # one instruction per eight items, for engines that support relaxed SIMD.
 [target.wasm32-unknown-unknown]
@@ -22,8 +22,8 @@ build-std = ["panic_abort", "std"]
 
 # The tests and benchmarks of `median-filter-dev`, which links the C++
 # reference too, run in Chrome with `--target wasm32-unknown-emscripten`.
-# Emscripten runs `wasm-bindgen` on the output to bind the JS imports, and
-# runs `main` on a thread of its own so that it can start more on demand.
+# Emscripten runs `main` on a thread of its own so that it can start more on
+# demand.
 #
 # Emscripten's `emrun` opens each binary in Chrome, without a window, through
 # `dev/emrun.html`: cargo runs the tests and benchmarks of
@@ -57,8 +57,6 @@ runner = [
 # C++ reference; see `dev/build.rs`.
 rustflags = [
     "-C", "target-feature=+atomics,+bulk-memory,+simd128,+relaxed-simd",
-    "-C", "link-arg=-sWASM_BINDGEN",
-    "-C", "link-arg=-Wno-experimental",
     "-C", "link-arg=-pthread",
     "-C", "link-arg=-sPROXY_TO_PTHREAD",
     "-C", "link-arg=-sEXIT_RUNTIME",

@@ -7,10 +7,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      wasm-feature-detect:
-        specifier: ^1.10.1
-        version: 1.10.1
     devDependencies:
       playwright:
         specifier: 1.63.0
@@ -21,6 +17,12 @@ importers:
       wrangler:
         specifier: ^4
         version: 4.171.0(@types/node@18.19.130)
+
+  js:
+    dependencies:
+      wasm-feature-detect:
+        specifier: ^1.10.1
+        version: 1.10.1
 
 packages:
 
