@@ -1,7 +1,8 @@
 name: Release-plz
 
 # Each push to `main` opens or updates a pull request that bumps the version
-# and the changelog, and once that's merged, publishes the new version.
+# and the changelog, and once that's merged, publishes the new version to
+# crates.io and npm.
 on:
   push:
     branches: [main]
@@ -17,16 +18,43 @@ jobs:
       contents: write
       pull-requests: read
       id-token: write
+    outputs:
+      released: ${{ steps.release.outputs.releases_created }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: release-plz/action@v0.5
+      - id: release
+        uses: release-plz/action@v0.5
         with:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  npm:
+    # Publishes the JavaScript package in `js/` to npm through trusted
+    # publishing, once the crate's version it carries is released.
+    name: Publish to npm
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal -c rust-src -t wasm32-unknown-unknown
+      # Must match the `wasm-bindgen` version in `Cargo.lock`.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - run: npm i -g pnpm
+      - run: pnpm install --frozen-lockfile
+      # Packing builds both modules first; see `js/package.json`.
+      - run: pnpm -C js publish --no-git-checks
 
   pr:
     # One at a time, without cancelling, so that no push's changes are lost.
@@ -47,8 +75,24 @@ jobs:
       # reads `[unstable]` in `.cargo/config.toml` and rebuilds the standard
       # library from its source.
       - run: rustup component add rust-src
-      - uses: release-plz/action@v0.5
+      - id: release-pr
+        uses: release-plz/action@v0.5
         with:
           command: release-pr
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Gives the npm package the crate's new version in the same pull
+      # request, which release-plz rewrites on each push to `main`.
+      - if: steps.release-pr.outputs.prs_created == 'true'
+        run: |
+          git fetch origin "$BRANCH"
+          git switch "$BRANCH"
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "median-filter") | .version')
+          (cd js && npm version "$version" --no-git-tag-version --allow-same-version)
+          if ! git diff --quiet; then
+            git commit -am "Release median-filter $version on npm"
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
+          fi
+        env:
+          BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
