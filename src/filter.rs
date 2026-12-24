@@ -276,7 +276,9 @@ impl MedianFilter {
         (width, height): (usize, usize),
     ) {
         let layout = self.layout::<P, O, A>(width, height);
-        let mut buffers = Buffers::<P, O>::new(&layout);
+        // Without scratch up front: callers may filter many small images at
+        // once, each on few of the threads.
+        let mut buffers = Buffers::<P, O>::new(&layout, 0, 0);
         let (tiles_waiting, write_backs_waiting) = layout.counters(false);
         let states = layout.states();
         let state = InPlace::<P, O, A> {
@@ -284,7 +286,7 @@ impl MedianFilter {
             arch,
             layout,
             image: Shared::new(image),
-            ring: Shared::new(&mut buffers.ring),
+            ring: Shared::new(&mut buffers.image_and_ring),
             forwarded: Shared::new(&mut buffers.forwarded),
             pool: &buffers.pool,
             tiles_waiting: &tiles_waiting,
@@ -590,6 +592,17 @@ struct WorkerScratch<O: Ordinal, C: OrdinalType> {
     planes: Option<(Box<ChannelScratch<O, C>>, Held)>,
 }
 
+impl<O: Ordinal, C: OrdinalType> WorkerScratch<O, C> {
+    /// Buffers for tiles of an image of pixels `P`.
+    fn new<P: Pixel<Subpixel = C>>() -> Self {
+        Self {
+            block: bytemuck::zeroed_box(),
+            planes: const { P::CHANNEL_COUNT > 1 }
+                .then(|| (bytemuck::zeroed_box(), Held::default())),
+        }
+    }
+}
+
 /// A worker's scratch, borrowed to solve one group of channels.
 type GroupScratch<'a, O, C> = (
     &'a mut BlockScratch<O, C>,
@@ -746,19 +759,28 @@ impl Layout {
 /// type `O` needs besides the image: its ring, forwarded rows and workers'
 /// scratch.
 struct Buffers<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> {
-    ring: Vec<P::Subpixel>,
+    /// The rows a `Streaming` filter holds of its image, if it is one, and
+    /// then the ring. In one allocation, since allocators such as mimalloc
+    /// give a large one its own size but take a page of several megabytes
+    /// for each smaller size.
+    image_and_ring: Vec<P::Subpixel>,
     forwarded: Vec<[PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS]>,
+    /// The scratch no worker is using. A worker that finds none allocates
+    /// its own.
     pool: Mutex<Vec<WorkerScratch<O, P::Subpixel>>>,
 }
 
 impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> Buffers<P, O> {
-    fn new(layout: &Layout) -> Self {
+    /// The buffers, with room for `image_len` subpixels of the image and the
+    /// scratch of `workers` workers.
+    fn new(layout: &Layout, image_len: usize, workers: usize) -> Self {
+        let ring_len = layout.filtered * layout.ring_rows() * layout.width;
         Self {
-            ring: bytemuck::zeroed_vec(layout.filtered * layout.ring_rows() * layout.width),
+            image_and_ring: bytemuck::zeroed_vec(image_len + ring_len),
             forwarded: bytemuck::zeroed_vec(
                 layout.ring_bands() * layout.columns() * layout.filtered,
             ),
-            pool: Mutex::new(Vec::new()),
+            pool: Mutex::new((0..workers).map(|_| WorkerScratch::new::<P>()).collect()),
         }
     }
 }
@@ -946,11 +968,7 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> InPlace<'_, P, O, A> 
         });
         match held {
             Some(i) => pool.swap_remove(i),
-            None => pool.pop().unwrap_or_else(|| WorkerScratch {
-                block: bytemuck::zeroed_box(),
-                planes: const { P::CHANNEL_COUNT > 1 }
-                    .then(|| (bytemuck::zeroed_box(), Held::default())),
-            }),
+            None => pool.pop().unwrap_or_else(WorkerScratch::new::<P>),
         }
     }
 
@@ -1110,7 +1128,6 @@ pub trait StripDriver<C>: Send {
 /// them all.
 struct Owned<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> {
     filter: MedianFilter,
-    image: Vec<P::Subpixel>,
     buffers: Buffers<P, O>,
     tiles_waiting: Vec<AtomicUsize>,
     write_backs_waiting: Vec<AtomicUsize>,
@@ -1183,10 +1200,18 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> S
         } else {
             0
         };
+        // The scratch of every thread that can solve tiles, allocated here
+        // rather than by each: allocators such as mimalloc serve blocks of a
+        // few hundred kilobytes from pages of several megabytes that belong
+        // to one thread, so every thread would take a page for one scratch.
+        let workers = min(
+            rayon::current_num_threads(),
+            layout.bands() * layout.columns(),
+        );
+        let image_len = (layout.image_rows + mirrored) * width * layout.channels;
         let owned = Box::into_raw(Box::new(Owned::<P, O> {
             filter,
-            image: bytemuck::zeroed_vec((layout.image_rows + mirrored) * width * layout.channels),
-            buffers: Buffers::new(&layout),
+            buffers: Buffers::new(&layout, image_len, workers),
             tiles_waiting,
             write_backs_waiting,
             states: layout.states(),
@@ -1204,10 +1229,9 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> S
         // SAFETY: just leaked, and freed only by `Leaked::free`.
         let Owned {
             filter,
-            image,
             buffers:
                 Buffers {
-                    ring,
+                    image_and_ring,
                     forwarded,
                     pool,
                 },
@@ -1216,6 +1240,7 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> S
             states,
             detached,
         } = unsafe { &mut *owned };
+        let (image, ring) = image_and_ring.split_at_mut(image_len);
         let state = Box::into_raw(Box::new(InPlace {
             filter,
             arch,
