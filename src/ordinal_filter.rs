@@ -11,8 +11,8 @@ use crate::kernel::CircularKernel;
 use crate::omnigram::{BlockAxis, Omnigram};
 use crate::ordinal::{Ordinal, OrdinalType};
 use crate::pivot::{
-    FilterScratch, FirstRowScratch, MAX_TRANSPOSED_PIXELS, Pivots, SolvedColumn, SolvedPixel,
-    TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT,
+    FilterScratch, FirstRowScratch, Pivots, SolvedColumn, SolvedPixel, TRANSPOSE_BLOCK,
+    TRANSPOSED_ROW_ALIGNMENT,
 };
 use crate::tile::MAX_WIDE_TILE_SIDE;
 use crate::view::{View, ViewMut};
@@ -69,8 +69,8 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
     fn transpose_first_rows<'s, O: Ordinal<Axis = K>>(
         &self,
         ordinal_input: View<O::Stored>,
-        leaving: &'s mut [O::Stored; MAX_TRANSPOSED_PIXELS],
-        entering: &'s mut [O::Stored; MAX_TRANSPOSED_PIXELS],
+        leaving: &'s mut O::Transposed,
+        entering: &'s mut O::Transposed,
     ) -> impl Iterator<Item = (&'s [O::Stored], &'s [O::Stored])> {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder. The padding
@@ -82,8 +82,8 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
 
         // One step per output column after the first.
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
-        let leaving = &mut leaving[..steps * kernel_width_ceil];
-        let entering = &mut entering[..steps * kernel_width_ceil];
+        let leaving = &mut leaving.as_mut()[..steps * kernel_width_ceil];
+        let entering = &mut entering.as_mut()[..steps * kernel_width_ceil];
         debug_assert!(
             zip(
                 leaving.chunks_exact(kernel_width_ceil),
@@ -184,7 +184,7 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
             self.rank_at(first_region),
             self.omnigram,
             first_region,
-            first_window,
+            first_window.as_mut(),
             self.arch,
         );
 

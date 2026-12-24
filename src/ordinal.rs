@@ -10,7 +10,9 @@ use crate::bits::count_ones;
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{BlockAxis, CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock, WideBlock};
-use crate::pivot::{Pivot, SolvedColumn, TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT};
+use crate::pivot::{
+    Pivot, SolvedColumn, TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT, transposed_len,
+};
 use crate::sort::{SeenValues, sort_in_bands, sort_in_one};
 use crate::tile::{MAX_WIDE_TILE_SIDE, SortPosition, tile_buffer_len};
 use crate::view::{PaddedView, View};
@@ -104,6 +106,14 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
         + AsMut<[<Self::Axis as BlockAxis>::Block]>
         + AsRef<[<Self::Axis as BlockAxis>::Block]>;
 
+    /// An array of the pixels that leave the windows of the largest input
+    /// tile's first row, or that enter them; see `transposed_len`.
+    type Transposed: Zeroable + Send + AsMut<[Self::Stored]>;
+
+    /// An array of the pixels of the largest window, if `solve_first_pixel`
+    /// gathers them, or else an empty one.
+    type Window: Zeroable + Send + AsMut<[Self]>;
+
     /// This ordinal as the ordinal image holds it.
     fn store(self) -> Self::Stored;
 
@@ -162,13 +172,14 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
     /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
-    /// quantized pivot and count values in `pivot` and `count`.
+    /// quantized pivot and count values in `pivot` and `count`. `window` is
+    /// the `Window` scratch.
     fn solve_first_pixel(
         ordinal_input: View<Self::Stored>,
         rank: u16,
         omnigram: &Omnigram<'_, Self::Axis>,
         region: CircularRegion<'_, Self::Axis>,
-        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        window: &mut [Self],
         arch: impl Arch,
     ) -> SolvedColumn<Self>;
 
@@ -207,6 +218,11 @@ impl Ordinal for u8 {
     type TileBuffer<T: Pod + Send + Sync> = [T; tile_buffer_len(Self::MAX_INPUT_SIDE)];
 
     type CoordBlocks = [CoordBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
+
+    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
+
+    // The first pixel is solved from a histogram.
+    type Window = [Self; 0];
 
     // Pivots are block-aligned, so a byte that names a pixel's block can
     // number tiles of up to 256 blocks.
@@ -294,7 +310,7 @@ impl Ordinal for u8 {
         rank: u16,
         omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
-        _window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        _window: &mut [Self],
         arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // Makes a histogram of the top left circular ROI.
@@ -413,6 +429,10 @@ impl Ordinal for u16 {
 
     type CoordBlocks = [CoordBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
 
+    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
+
+    type Window = [Self; CircularKernel::MAXIMUM_SUPPORT];
+
     // As many pixels as it can name.
     const MAX_INPUT_SIDE: usize = 1 << u8::BITS;
 
@@ -479,7 +499,7 @@ impl Ordinal for u16 {
         rank: u16,
         _omnigram: &Omnigram<'_>,
         region: CircularRegion<'_>,
-        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        window: &mut [Self],
         _arch: impl Arch,
     ) -> SolvedColumn<Self> {
         // Gathers pixels from the top left circular ROI.
@@ -617,6 +637,10 @@ impl Ordinal for Blocks {
 
     type CoordBlocks = [WideBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
 
+    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
+
+    type Window = [Self; CircularKernel::MAXIMUM_SUPPORT];
+
     const MAX_INPUT_SIDE: usize = {
         assert!(MAX_WIDE_TILE_SIDE.pow(2) >> Self::ORDINAL_SHIFT <= 1 << u16::BITS);
         MAX_WIDE_TILE_SIDE
@@ -671,7 +695,7 @@ impl Ordinal for Blocks {
         rank: u16,
         omnigram: &Omnigram<'_, u16>,
         region: CircularRegion<'_, u16>,
-        window: &mut [Self; CircularKernel::MAXIMUM_SUPPORT],
+        window: &mut [Self],
         arch: impl Arch,
     ) -> SolvedColumn<Self> {
         let pixels = region.rows(ordinal_input).flatten();

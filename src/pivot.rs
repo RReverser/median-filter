@@ -14,7 +14,6 @@ use crate::geometry::{CircularRegion, PixelOffset, TileCoord};
 use crate::kernel::{CircularKernel, KernelSpan};
 use crate::omnigram::{BlockAxis, CoordBlock, Omnigram};
 use crate::ordinal::Ordinal;
-use crate::tile::MAX_WIDE_TILE_SIDE;
 use crate::view::View;
 
 /// Tracks an ordinal threshold and the number of window values below it.
@@ -81,11 +80,11 @@ pub struct FirstRowScratch<O: Ordinal> {
     /// For each step right along the first output row, the pixels that
     /// leave the window on its left edge, one kernel row after another, as
     /// the ordinal image holds them.
-    pub leaving: [O::Stored; MAX_TRANSPOSED_PIXELS],
+    pub leaving: O::Transposed,
     /// The pixels that enter the window on its right edge, laid out alike.
-    pub entering: [O::Stored; MAX_TRANSPOSED_PIXELS],
+    pub entering: O::Transposed,
     /// Pixels of the first window, for selecting its ranked value.
-    pub first_window: [O; CircularKernel::MAXIMUM_SUPPORT],
+    pub first_window: O::Window,
 }
 
 /// Rows of transposed pixels are padded to this many pixels.
@@ -97,12 +96,15 @@ pub const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
 pub const TRANSPOSE_BLOCK: usize = 16;
 const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 
-/// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side.
+/// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side,
+/// for input tiles of up to `side` pixels a side.
 //
 // Each output column takes a padded row of at most `diameter + 16` pixels,
-// and there are at most `MAX_WIDE_TILE_SIDE - diameter` output columns; the
-// product peaks where the two are equal.
-pub const MAX_TRANSPOSED_PIXELS: usize = (MAX_WIDE_TILE_SIDE + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4;
+// and there are at most `side - diameter` output columns; the product peaks
+// where the two are equal.
+pub const fn transposed_len(side: usize) -> usize {
+    (side + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4
+}
 
 /// Most columns that pad a tile's output columns for count updates.
 pub const MAX_COLUMN_PADDING: usize = 64;
