@@ -12,7 +12,7 @@ use crate::omnigram::{BlockAxis, Omnigram};
 use crate::ordinal::{Ordinal, OrdinalType};
 use crate::pivot::{
     FilterScratch, FirstRowScratch, Pivots, SolvedColumn, SolvedPixel, TRANSPOSE_BLOCK,
-    TRANSPOSED_ROW_ALIGNMENT,
+    transposed_row_len,
 };
 use crate::tile::MAX_WIDE_TILE_SIDE;
 use crate::view::{View, ViewMut};
@@ -69,21 +69,20 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
     fn transpose_first_rows<'s, O: Ordinal<Axis = K>>(
         &self,
         ordinal_input: View<O::Stored>,
-        leaving: &'s mut O::Transposed,
-        entering: &'s mut O::Transposed,
+        leaving: &'s mut [O::Stored],
+        entering: &'s mut [O::Stored],
     ) -> impl Iterator<Item = (&'s [O::Stored], &'s [O::Stored])> {
         // Padded with zeros, which count equally on both sides, so that
         // sums over the transposed rows need no scalar remainder. The padding
         // only ever holds zeros: the scratch starts out zeroed, every block
         // of one filter lays the rows out alike, and the loop below writes
         // the kernel's rows, all of them at every step, and zeros past them.
-        let kernel_width_ceil =
-            (self.kernel.diameter() + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT);
+        let kernel_width_ceil = transposed_row_len(self.kernel.diameter());
 
         // One step per output column after the first.
         let steps = ordinal_input.cols - self.kernel.diameter() - 1;
-        let leaving = &mut leaving.as_mut()[..steps * kernel_width_ceil];
-        let entering = &mut entering.as_mut()[..steps * kernel_width_ceil];
+        let leaving = &mut leaving[..steps * kernel_width_ceil];
+        let entering = &mut entering[..steps * kernel_width_ceil];
         debug_assert!(
             zip(
                 leaving.chunks_exact(kernel_width_ceil),
@@ -162,13 +161,12 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
         ordinal_input: View<O::Stored>,
         cardinal_output: &mut [C],
         pivots: &mut Pivots<'_, O>,
-        scratch: &mut FirstRowScratch<O>,
+        scratch: FirstRowScratch<'_, O>,
     ) {
         let FirstRowScratch {
             leaving,
             entering,
             first_window,
-            ..
         } = scratch;
 
         let (first_output, rest_output) = cardinal_output
@@ -184,7 +182,7 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
             self.rank_at(first_region),
             self.omnigram,
             first_region,
-            first_window.as_mut(),
+            first_window,
             self.arch,
         );
 
@@ -376,6 +374,7 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
         has_previous_tile: bool,
         has_next_tile: bool,
         cardinal_output: ViewMut<C>,
+        first_row: FirstRowScratch<'_, O>,
         scratch: &mut FilterScratch<O>,
     ) {
         let output_width = ordinal_input.cols - self.kernel.diameter();
@@ -404,8 +403,7 @@ impl<'a, K: BlockAxis, A: Arch> OrdinalFilter<'a, K, A> {
         if has_previous_tile {
             self.resume_first_row(ordinal_input, offsets, first_output_row, &mut pivot);
         } else {
-            let scratch = &mut scratch.first_row;
-            self.solve_first_row(ordinal_input, first_output_row, &mut pivot, scratch);
+            self.solve_first_row(ordinal_input, first_output_row, &mut pivot, first_row);
         }
 
         // Every row after the first slides the windows down by one pixel, so

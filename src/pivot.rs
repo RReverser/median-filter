@@ -65,26 +65,19 @@ pub struct FilterScratch<O: Ordinal> {
     /// Source pixel of each column's solution for the row a tile forwards
     /// to the next one, which starts its first row from them.
     pub forwarded: [PixelOffset; MedianFilter::MAX_OUTPUT_TILE_COLS],
-    /// Buffers for solving a first row from scratch.
-    pub first_row: FirstRowScratch<O>,
 }
 
 /// Buffers for `OrdinalFilter::solve_first_row`.
-// Laid out in order from the alignment of the widest vectors, so that the
-// transposes' blocks are aligned too.
-#[derive(Zeroable)]
-#[zeroable(bound = "")]
-#[repr(C)]
-pub struct FirstRowScratch<O: Ordinal> {
-    _vector_alignment: [u16x32; 0],
+pub struct FirstRowScratch<'s, O: Ordinal> {
     /// For each step right along the first output row, the pixels that
     /// leave the window on its left edge, one kernel row after another, as
     /// the ordinal image holds them.
-    pub leaving: O::Transposed,
+    pub leaving: &'s mut [O::Stored],
     /// The pixels that enter the window on its right edge, laid out alike.
-    pub entering: O::Transposed,
-    /// Pixels of the first window, for selecting its ranked value.
-    pub first_window: O::Window,
+    pub entering: &'s mut [O::Stored],
+    /// Pixels of the first window, for selecting its ranked value, if
+    /// `O::GATHERS_WINDOW`.
+    pub first_window: &'s mut [O],
 }
 
 /// Rows of transposed pixels are padded to this many pixels.
@@ -96,14 +89,10 @@ pub const TRANSPOSED_ROW_ALIGNMENT: usize = 16;
 pub const TRANSPOSE_BLOCK: usize = 16;
 const _: () = assert!(TRANSPOSED_ROW_ALIGNMENT.is_multiple_of(TRANSPOSE_BLOCK));
 
-/// Most pixels `OrdinalFilter::transpose_first_rows` can move to one side,
-/// for input tiles of up to `side` pixels a side.
-//
-// Each output column takes a padded row of at most `diameter + 16` pixels,
-// and there are at most `side - diameter` output columns; the product peaks
-// where the two are equal.
-pub const fn transposed_len(side: usize) -> usize {
-    (side + TRANSPOSED_ROW_ALIGNMENT).pow(2) / 4
+/// Length of the padded row that `OrdinalFilter::transpose_first_rows` makes
+/// of a pixel from each row of a window of `diameter`.
+pub const fn transposed_row_len(diameter: usize) -> usize {
+    (diameter + 1).next_multiple_of(TRANSPOSED_ROW_ALIGNMENT)
 }
 
 /// Most columns that pad a tile's output columns for count updates.

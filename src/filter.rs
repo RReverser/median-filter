@@ -18,8 +18,8 @@ use crate::kernel::CircularKernel;
 use crate::omnigram::{BlockAxis, Omnigram};
 use crate::ordinal::{Blocks, Ordinal, OrdinalType};
 use crate::ordinal_filter::{Clip, OrdinalFilter};
-use crate::pivot::COUNT_LANES;
-use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_WIDE_TILE_SIDE};
+use crate::pivot::{COUNT_LANES, transposed_row_len};
+use crate::tile::{BlockScratch, CHANNEL_GROUP, ChannelScratch, MAX_WIDE_TILE_SIDE, TileSize};
 use crate::view::{PaddedView, Shared, View, ViewMut};
 use crate::{Edges, MAX_RADIUS};
 
@@ -278,7 +278,7 @@ impl MedianFilter {
         let layout = self.layout::<P, O, A>(width, height);
         // Without scratch up front: callers may filter many small images at
         // once, each on few of the threads.
-        let mut buffers = Buffers::<P, O>::new(&layout, 0, 0);
+        let mut buffers = Buffers::<P, O>::new(&layout, &self.kernel, 0, 0);
         let (tiles_waiting, write_backs_waiting) = layout.counters(false);
         let states = layout.states();
         let state = InPlace::<P, O, A> {
@@ -370,7 +370,7 @@ impl MedianFilter {
         let filtered = tile.layout.filtered;
         for first in (0..filtered).step_by(CHANNEL_GROUP) {
             let size = (image, &mut tile, first);
-            let buffers = (&mut *scratch.block, &mut **buffers, &mut *held);
+            let buffers = (&mut scratch.block, &mut *buffers, &mut *held);
             // The group's size as a constant, for the copies' loops.
             match min(filtered - first, CHANNEL_GROUP) {
                 1 => self.process_group::<P, O, 1>(arch, size, buffers),
@@ -419,14 +419,16 @@ impl MedianFilter {
         if let Some(from_above) = from_above {
             scratch.filter.forwarded = *from_above;
         }
-        let ordinal = Omnigram::transform(input_tile, &mut scratch.tile, arch);
+        let split = scratch.split();
+        let ordinal = Omnigram::transform(input_tile, split.tile, arch);
         OrdinalFilter::new(&self.kernel, self.percentile, clip, &ordinal.omnigram, arch)
             .apply::<O, P::Subpixel>(
                 ordinal.image,
                 from_above.is_some(),
                 has_next_tile,
                 output,
-                &mut scratch.filter,
+                split.first_row,
+                split.filter,
             );
         if let Some(to_below) = to_below {
             *to_below = scratch.filter.forwarded;
@@ -477,11 +479,7 @@ impl MedianFilter {
         } else {
             0..0
         };
-        let planes: &mut [_; N] = buffers
-            .input
-            .first_chunk_mut()
-            .expect("a plane per channel");
-        let mut planes: [&mut [P::Subpixel]; N] = planes.each_mut().map(AsMut::as_mut);
+        let mut planes = buffers.planes::<N>();
         let kept_end = if kept.is_empty() {
             image_rows.start
         } else {
@@ -528,14 +526,16 @@ impl MedianFilter {
             if let Some(from_above) = from_above {
                 scratch.filter.forwarded = *from_above;
             }
-            let ordinal = Omnigram::transform(input_tile, &mut scratch.tile, arch);
+            let split = scratch.split();
+            let ordinal = Omnigram::transform(input_tile, split.tile, arch);
             OrdinalFilter::new(&self.kernel, self.percentile, clip, &ordinal.omnigram, arch)
                 .apply::<O, P::Subpixel>(
                 ordinal.image,
                 from_above.is_some(),
                 has_next_tile,
                 output,
-                &mut scratch.filter,
+                split.first_row,
+                split.filter,
             );
             if let Some(to_below) = to_below {
                 *to_below = scratch.filter.forwarded;
@@ -588,17 +588,21 @@ impl MedianFilter {
 /// channels, the planes it copies a tile's channels into, with the part of
 /// the image they hold.
 struct WorkerScratch<O: Ordinal, C: OrdinalType> {
-    block: Box<BlockScratch<O, C>>,
-    planes: Option<(Box<ChannelScratch<O, C>>, Held)>,
+    block: BlockScratch<O, C>,
+    planes: Option<(ChannelScratch<C>, Held)>,
 }
 
 impl<O: Ordinal, C: OrdinalType> WorkerScratch<O, C> {
-    /// Buffers for tiles of an image of pixels `P`.
-    fn new<P: Pixel<Subpixel = C>>() -> Self {
+    /// Buffers for the tiles that `layout` splits an image of pixels `P`
+    /// into, for windows of `kernel`.
+    fn new<P: Pixel<Subpixel = C>>(layout: &Layout, kernel: &CircularKernel) -> Self {
+        let size = layout.tile_size(kernel);
         Self {
-            block: bytemuck::zeroed_box(),
-            planes: const { P::CHANNEL_COUNT > 1 }
-                .then(|| (bytemuck::zeroed_box(), Held::default())),
+            block: BlockScratch::new(size),
+            planes: const { P::CHANNEL_COUNT > 1 }.then(|| {
+                let channels = min(layout.filtered, CHANNEL_GROUP);
+                (ChannelScratch::new(size, channels), Held::default())
+            }),
         }
     }
 }
@@ -606,7 +610,7 @@ impl<O: Ordinal, C: OrdinalType> WorkerScratch<O, C> {
 /// A worker's scratch, borrowed to solve one group of channels.
 type GroupScratch<'a, O, C> = (
     &'a mut BlockScratch<O, C>,
-    &'a mut ChannelScratch<O, C>,
+    &'a mut ChannelScratch<C>,
     &'a mut Held,
 );
 
@@ -650,6 +654,23 @@ impl Layout {
 
     const fn columns(&self) -> usize {
         self.width.div_ceil(self.tile_side)
+    }
+
+    /// The most that a tile holds for windows of `kernel`. Its output, with
+    /// the row it forwards to the next, is at most `tile_side` rows and
+    /// columns, and its input reaches a radius past that on every side.
+    fn tile_size(&self, kernel: &CircularKernel) -> TileSize {
+        let (rows, cols) = (
+            min(self.tile_side, self.height),
+            min(self.tile_side, self.width),
+        );
+        let diameter = kernel.diameter();
+        TileSize {
+            pixels: (rows + diameter) * (cols + diameter),
+            // One padded row per output column after the first.
+            transposed: (cols - 1) * transposed_row_len(diameter),
+            window: kernel.support,
+        }
     }
 
     /// How many columns of tiles to either side, and rows of tiles below,
@@ -771,16 +792,20 @@ struct Buffers<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> {
 }
 
 impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal> Buffers<P, O> {
-    /// The buffers, with room for `image_len` subpixels of the image and the
-    /// scratch of `workers` workers.
-    fn new(layout: &Layout, image_len: usize, workers: usize) -> Self {
+    /// The buffers for windows of `kernel`, with room for `image_len`
+    /// subpixels of the image and the scratch of `workers` workers.
+    fn new(layout: &Layout, kernel: &CircularKernel, image_len: usize, workers: usize) -> Self {
         let ring_len = layout.filtered * layout.ring_rows() * layout.width;
         Self {
             image_and_ring: bytemuck::zeroed_vec(image_len + ring_len),
             forwarded: bytemuck::zeroed_vec(
                 layout.ring_bands() * layout.columns() * layout.filtered,
             ),
-            pool: Mutex::new((0..workers).map(|_| WorkerScratch::new::<P>()).collect()),
+            pool: Mutex::new(
+                (0..workers)
+                    .map(|_| WorkerScratch::new::<P>(layout, kernel))
+                    .collect(),
+            ),
         }
     }
 }
@@ -968,7 +993,9 @@ impl<P: Pixel<Subpixel: OrdinalType>, O: Ordinal, A: Arch> InPlace<'_, P, O, A> 
         });
         match held {
             Some(i) => pool.swap_remove(i),
-            None => pool.pop().unwrap_or_else(WorkerScratch::new::<P>),
+            None => pool
+                .pop()
+                .unwrap_or_else(|| WorkerScratch::new::<P>(&self.layout, &self.filter.kernel)),
         }
     }
 
@@ -1209,9 +1236,10 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static, O: Ordinal, A: Arch + 'static> S
             layout.bands() * layout.columns(),
         );
         let image_len = (layout.image_rows + mirrored) * width * layout.channels;
+        let buffers = Buffers::new(&layout, &filter.kernel, image_len, workers);
         let owned = Box::into_raw(Box::new(Owned::<P, O> {
             filter,
-            buffers: Buffers::new(&layout, image_len, workers),
+            buffers,
             tiles_waiting,
             write_backs_waiting,
             states: layout.states(),

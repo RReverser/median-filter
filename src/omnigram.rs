@@ -30,7 +30,7 @@ unsafe impl<K: Axis> Pod for OmnigramItem<K> {}
 /// How the blocks of an axis's coordinates are stored and tested.
 pub trait BlockAxis: Axis {
     /// The coordinates of `CoordBlock::LEN` consecutive ordinals.
-    type Block: Copy + Zeroable + Send + Sync;
+    type Block: Pod + Send + Sync;
 
     /// The block of `items`' coordinates.
     fn block(items: &[OmnigramItem<Self>; CoordBlock::LEN], arch: impl Arch) -> Self::Block;
@@ -69,7 +69,7 @@ impl BlockAxis for u8 {
 // in 16-bit lanes in item order, which `Arch::bitmask` takes as they are.
 // A distance clamped to `i8::MAX` is outside every window (see
 // `MAX_RADIUS`), and squares that small add up within 16 bits.
-#[derive(Clone, Copy, Zeroable)]
+#[derive(Clone, Copy, Zeroable, Pod)]
 #[repr(C, align(128))]
 pub struct WideBlock {
     x: [u16; CoordBlock::LEN],
@@ -334,12 +334,12 @@ impl<K: BlockAxis> Omnigram<'_, K> {
     #[tracing::instrument(level = "debug", skip_all, fields(C = type_name::<C>(), O = type_name::<O>()))]
     pub fn transform<'s, C: OrdinalType, O: Ordinal<Axis = K>>(
         padded_input: PaddedView<C>,
-        scratch: &'s mut TileScratch<O, C>,
+        scratch: TileScratch<'s, O, C>,
         arch: impl Arch,
     ) -> OrdinalTile<'s, O> {
         let cols = padded_input.cols;
         let len = padded_input.rows * cols;
-        debug_assert!(len <= scratch.items.as_ref().len());
+        debug_assert!(len <= scratch.items.len());
 
         let TileScratch {
             ordinal_image,
@@ -347,8 +347,6 @@ impl<K: BlockAxis> Omnigram<'_, K> {
             coords,
             sort_tables: tables,
         } = scratch;
-        let (ordinal_image, items, coords) =
-            (ordinal_image.as_mut(), items.as_mut(), coords.as_mut());
 
         // Every pixel gets an ordinal below, so stale contents don't matter,
         // nor do those of the spare ordinals after them.

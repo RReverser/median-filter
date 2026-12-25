@@ -8,13 +8,10 @@ use bytemuck::{Pod, Zeroable};
 use crate::arch::Arch;
 use crate::bits::count_ones;
 use crate::geometry::{CircularRegion, TileCoord};
-use crate::kernel::CircularKernel;
-use crate::omnigram::{BlockAxis, CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock, WideBlock};
-use crate::pivot::{
-    Pivot, SolvedColumn, TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT, transposed_len,
-};
+use crate::omnigram::{BlockAxis, CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock};
+use crate::pivot::{Pivot, SolvedColumn, TRANSPOSE_BLOCK, TRANSPOSED_ROW_ALIGNMENT};
 use crate::sort::{SeenValues, sort_in_bands, sort_in_one};
-use crate::tile::{MAX_WIDE_TILE_SIDE, SortPosition, tile_buffer_len};
+use crate::tile::{MAX_WIDE_TILE_SIDE, SortPosition};
 use crate::view::{PaddedView, View};
 
 /// A pixel type the filter takes: how its values index tables, and how its
@@ -52,7 +49,7 @@ pub trait OrdinalType:
 
     /// The tables `sort_tile` counts pixel values in, zero between sorts,
     /// of positions `P`.
-    type SortTables<P: SortPosition>: Zeroable + Send;
+    type SortTables<P: SortPosition>: Pod;
 
     /// Sorts a tile's pixels by counting, placing each with its coordinate
     /// in `items` and writing its position to `ordinal_image`.
@@ -95,24 +92,9 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
     /// the largest tile.
     type Position: SortPosition;
 
-    /// An array of a `T` for each pixel of the largest input tile and the
-    /// spare ones after them; see `tile_buffer_len`.
-    type TileBuffer<T: Pod + Send + Sync>: Zeroable + Send + Sync + AsRef<[T]> + AsMut<[T]>;
-
-    /// An array of the blocks of the largest input tile's coordinates.
-    type CoordBlocks: Zeroable
-        + Send
-        + Sync
-        + AsMut<[<Self::Axis as BlockAxis>::Block]>
-        + AsRef<[<Self::Axis as BlockAxis>::Block]>;
-
-    /// An array of the pixels that leave the windows of the largest input
-    /// tile's first row, or that enter them; see `transposed_len`.
-    type Transposed: Zeroable + Send + AsMut<[Self::Stored]>;
-
-    /// An array of the pixels of the largest window, if `solve_first_pixel`
-    /// gathers them, or else an empty one.
-    type Window: Zeroable + Send + AsMut<[Self]>;
+    /// Whether `solve_first_pixel` gathers the window's pixels, and so needs
+    /// room for them.
+    const GATHERS_WINDOW: bool;
 
     /// This ordinal as the ordinal image holds it.
     fn store(self) -> Self::Stored;
@@ -172,8 +154,8 @@ pub trait Ordinal: 'static + Pod + Default + Ord + Debug + Sync + Send {
     /// Finds the first window's ranked value and initializes its pivot state.
     ///
     /// Places the exact cardinal solution in `cardinal_output(0, 0)` and the
-    /// quantized pivot and count values in `pivot` and `count`. `window` is
-    /// the `Window` scratch.
+    /// quantized pivot and count values in `pivot` and `count`. `window` has
+    /// room for the window's pixels if `GATHERS_WINDOW`.
     fn solve_first_pixel(
         ordinal_input: View<Self::Stored>,
         rank: u16,
@@ -215,14 +197,8 @@ impl Ordinal for u8 {
 
     type Position = u16;
 
-    type TileBuffer<T: Pod + Send + Sync> = [T; tile_buffer_len(Self::MAX_INPUT_SIDE)];
-
-    type CoordBlocks = [CoordBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
-
-    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
-
     // The first pixel is solved from a histogram.
-    type Window = [Self; 0];
+    const GATHERS_WINDOW: bool = false;
 
     // Pivots are block-aligned, so a byte that names a pixel's block can
     // number tiles of up to 256 blocks.
@@ -425,13 +401,7 @@ impl Ordinal for u16 {
 
     type Position = Self;
 
-    type TileBuffer<T: Pod + Send + Sync> = [T; tile_buffer_len(Self::MAX_INPUT_SIDE)];
-
-    type CoordBlocks = [CoordBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
-
-    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
-
-    type Window = [Self; CircularKernel::MAXIMUM_SUPPORT];
+    const GATHERS_WINDOW: bool = true;
 
     // As many pixels as it can name.
     const MAX_INPUT_SIDE: usize = 1 << u8::BITS;
@@ -633,13 +603,7 @@ impl Ordinal for Blocks {
 
     type Position = u32;
 
-    type TileBuffer<T: Pod + Send + Sync> = [T; tile_buffer_len(Self::MAX_INPUT_SIDE)];
-
-    type CoordBlocks = [WideBlock; Self::MAX_INPUT_SIDE.pow(2) / CoordBlock::LEN];
-
-    type Transposed = [Self::Stored; transposed_len(Self::MAX_INPUT_SIDE)];
-
-    type Window = [Self; CircularKernel::MAXIMUM_SUPPORT];
+    const GATHERS_WINDOW: bool = true;
 
     const MAX_INPUT_SIDE: usize = {
         assert!(MAX_WIDE_TILE_SIDE.pow(2) >> Self::ORDINAL_SHIFT <= 1 << u16::BITS);
