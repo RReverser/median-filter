@@ -367,9 +367,18 @@ impl<P: Pixel<Subpixel: OrdinalType> + 'static> StripFilter<P> {
     /// are committed: the filter lends out at most one of its strips at a
     /// time, in two parts where its buffer wraps around.
     pub fn next_strip(&mut self) -> ImageBuffer<P, &mut [P::Subpixel]> {
+        self.next_rows(u32::MAX)
+    }
+
+    /// The next strip, as [`Self::next_strip`], of at most `most` rows.
+    ///
+    /// For an image whose rows arrive a few at a time: committed as they
+    /// arrive, they need no buffer to wait in for the rest of a strip, and
+    /// each row of the output is final as early as it can be.
+    pub fn next_rows(&mut self, most: u32) -> ImageBuffer<P, &mut [P::Subpixel]> {
         let width = self.width();
         let first = self.driver.arrived() + self.lent;
-        let rows = self.strip_len(first);
+        let rows = min(self.strip_len(first), most as usize);
         if rows == 0 {
             return image(width, 0, &mut []);
         }

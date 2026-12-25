@@ -24,8 +24,9 @@ macro_rules! check {
             filter.apply(&mut expected);
 
             // Each strip whole, or in every part the filter lends out before
-            // a commit.
-            for parts in [false, true] {
+            // a commit, or a few rows at a time.
+            let whole = u32::MAX..=u32::MAX;
+            for (parts, most) in [(false, whole.clone()), (true, whole), (false, 1..=40)] {
                 let mut filter = filter.strips::<P>(width, height);
                 let mut pixels = &pixels[..];
                 let mut actual = Vec::with_capacity(len);
@@ -33,10 +34,12 @@ macro_rules! check {
                 // must come in the order of.
                 let (mut given, mut returned) = (0, 0);
                 loop {
-                    let mut strip = filter.next_strip();
+                    let asked = random.random_range(most.clone());
+                    let mut strip = filter.next_rows(asked);
                     if strip.height() == 0 {
                         break;
                     }
+                    assert!(strip.height() <= asked);
                     while strip.height() > 0 {
                         assert_eq!(strip.width(), width);
                         let (rows, rest) = pixels.split_at(strip.len());
@@ -58,7 +61,7 @@ macro_rules! check {
                 }
                 assert!(
                     actual == *expected.as_raw() && (given, returned) == (height, height),
-                    "{width}×{height}, r={radius}, {edges:?}, parts: {parts}: gave {given} rows, got {returned}"
+                    "{width}×{height}, r={radius}, {edges:?}, parts: {parts}, at most {most:?}: gave {given} rows, got {returned}"
                 );
             }
         }
