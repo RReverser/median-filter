@@ -116,12 +116,12 @@ impl<A: Arch> Arch for FastPdep<A> {
     }
 
     #[inline]
-    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
+    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
         self.0.transpose_bytes(rows)
     }
 
     #[inline]
-    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
+    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
         self.0.transpose_words(rows)
     }
 

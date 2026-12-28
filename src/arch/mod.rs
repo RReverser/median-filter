@@ -292,8 +292,8 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// Two 16-bit transposes of pairs of rows' bytes, interleaved into one
     /// 16-bit lane each.
     #[inline]
-    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
-        let rows: [wide::u8x16; 16] = bytemuck::must_cast(rows);
+    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
+        let rows: [wide::u8x16; 16] = rows.map(|row| bytemuck::must_cast(*row));
         let pairs = |unpack: fn(wide::u8x16, wide::u8x16) -> wide::u8x16| {
             let pairs: [wide::u8x16; 8] =
                 std::array::from_fn(|pair| unpack(rows[2 * pair], rows[2 * pair + 1]));
@@ -308,8 +308,8 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// Transposes a block of 16 rows by 8 steps of 16-bit pixels, each half
     /// of the rows on its own.
     #[inline]
-    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        let [upper, lower]: [[wide::u16x8; 8]; 2] = bytemuck::must_cast(rows);
+    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
+        let [upper, lower]: [[wide::u16x8; 8]; 2] = bytemuck::must_cast(rows.map(|row| *row));
         // Two calls rather than `array::map`, as in `inside`.
         let [upper, lower]: [[i16x8; 8]; 2] =
             bytemuck::must_cast([wide::u16x8::transpose(upper), wide::u16x8::transpose(lower)]);
@@ -540,8 +540,7 @@ mod tests {
             let bytes: [[i8; 16]; 16] = std::array::from_fn(|row| {
                 std::array::from_fn(|step| u8::try_from(row * 16 + step).unwrap().cast_signed())
             });
-            let steps: [[i8; 16]; 16] =
-                bytemuck::must_cast(arch.transpose_bytes(bytemuck::must_cast(bytes)));
+            let steps: [[i8; 16]; 16] = bytemuck::must_cast(arch.transpose_bytes(bytes.each_ref()));
             assert_eq!(
                 steps,
                 std::array::from_fn(|step| std::array::from_fn(|row| bytes[row][step]))
@@ -550,8 +549,7 @@ mod tests {
             let words: [[i16; 8]; 16] = std::array::from_fn(|row| {
                 std::array::from_fn(|step| i16::try_from(row * 8 + step).unwrap())
             });
-            let steps: [[i16; 16]; 8] =
-                bytemuck::must_cast(arch.transpose_words(bytemuck::must_cast(words)));
+            let steps: [[i16; 16]; 8] = bytemuck::must_cast(arch.transpose_words(words.each_ref()));
             assert_eq!(
                 steps,
                 std::array::from_fn(|step| std::array::from_fn(|row| words[row][step]))

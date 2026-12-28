@@ -99,14 +99,15 @@ impl Arch for Neon {
     }
 
     #[inline]
-    fn transpose_bytes(self, rows: [i8x16; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
-        bytemuck::must_cast(transpose_trn::<16>(bytemuck::must_cast(rows)))
+    fn transpose_bytes(self, rows: [&[i8; 16]; TRANSPOSE_BLOCK]) -> [i8x16; 16] {
+        let rows = rows.map(|row| bytemuck::must_cast(*row));
+        bytemuck::must_cast(transpose_trn::<16>(rows))
     }
 
     /// Each half of the rows on its own.
     #[inline]
-    fn transpose_words(self, rows: [i16x8; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
-        let [upper, lower]: [[uint8x16_t; 8]; 2] = bytemuck::must_cast(rows);
+    fn transpose_words(self, rows: [&[i16; 8]; TRANSPOSE_BLOCK]) -> [i16x16; 8] {
+        let [upper, lower]: [[uint8x16_t; 8]; 2] = bytemuck::must_cast(rows.map(|row| *row));
         // Two calls rather than `array::map`, as in the default `inside`.
         let [upper, lower]: [[i16x8; 8]; 2] =
             bytemuck::must_cast([transpose_trn::<8>(upper), transpose_trn::<8>(lower)]);
