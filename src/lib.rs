@@ -88,7 +88,7 @@
 //!
 //! SIMD code is chosen at compile time, so build with `-C target-cpu=native` or
 //! another target CPU to use its instructions. The only check at run time is for
-//! processors with slow `pdep`.
+//! a fast `pdep` instruction.
 
 #![warn(
     trivial_casts,

@@ -8,7 +8,7 @@ use itertools::izip;
 use wide::{i8x32, i16x32, u16x32};
 
 use crate::arch::{Arch, Native};
-use crate::bits::count_ones;
+use crate::bits::{count_ones, nth_set_bit};
 use crate::filter::MedianFilter;
 use crate::geometry::{CircularRegion, PixelOffset, TileCoord};
 use crate::kernel::{CircularKernel, KernelSpan};
@@ -567,7 +567,7 @@ impl<O: Ordinal> PivotMut<'_, O> {
                     // The `count_val - rank + 1`th item from the block's top,
                     // counted from its bottom instead: no bits to reverse.
                     return pivot_val - CoordBlock::LEN_U32
-                        + u32::from(arch.nth_set_bit(cmp, cmp_count - (count_val - rank)));
+                        + nth_set_bit(cmp, cmp_count - (count_val - rank));
                 }
 
                 pivot_val -= CoordBlock::LEN_U32;
@@ -585,7 +585,7 @@ impl<O: Ordinal> PivotMut<'_, O> {
                     *self.value = O::from_exact(pivot_val);
                     *self.count = count_val;
 
-                    return pivot_val + u32::from(arch.nth_set_bit(cmp, rank - count_val));
+                    return pivot_val + nth_set_bit(cmp, rank - count_val);
                 }
 
                 pivot_val += CoordBlock::LEN_U32;

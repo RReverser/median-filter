@@ -931,6 +931,7 @@ dependencies = [
  "bytemuck",
  "image",
  "itertools 0.15.0",
+ "pdep",
  "pollster",
  "rand 0.10.4",
  "rayon",
@@ -1225,6 +1226,12 @@ name = "pastey"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
+
+[[package]]
+name = "pdep"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a1386d6541340b3fd234d05f84fb1528279eca095f942f084cabb40a5558160"
 
 [[package]]
 name = "peak_alloc"

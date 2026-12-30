@@ -8,9 +8,7 @@
 //! the rest. [`Native`] is the one for the target's features.
 //!
 //! An implementation is a zero-sized token passed by value down to where its
-//! methods are called, so that the filter is compiled once for each
-//! implementation it may run with: the target's, and on x86-64 with BMI2,
-//! that one with a fast `pdep` too, which takes asking the processor.
+//! methods are called.
 
 use wide::{i8x16, i8x64, i16x8, i16x16, i16x32, u8x64, u16x32};
 
@@ -24,8 +22,6 @@ mod avx2;
 mod avx512;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 mod avx512vbmi;
-#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-mod bmi2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
@@ -77,36 +73,6 @@ pub type Native = simd128::Simd128;
 )))]
 pub type Native = Portable;
 
-/// `Native` with a fast `pdep`, where the target has BMI2; elsewhere
-/// `Native` itself, which `fast_pdep` never returns.
-#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-pub type NativeWithPdep = bmi2::FastPdep<Native>;
-#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-pub type NativeWithPdep = Native;
-
-/// `Native` with a fast `pdep`, if this processor has one.
-//
-// Zen 1 and 2 report BMI2, but run `pdep` in microcode for up to hundreds
-// of cycles, so the processor is asked once per filter.
-#[inline]
-#[cfg_attr(
-    not(all(target_arch = "x86_64", target_feature = "bmi2")),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "there is nothing to ask without BMI2"
-    )
-)]
-pub fn fast_pdep() -> Option<NativeWithPdep> {
-    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-    {
-        bmi2::FastPdep::detect(Native::default())
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-    {
-        None
-    }
-}
-
 /// The plain code alone, which LLVM vectorizes as it can.
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(
@@ -127,35 +93,6 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     /// The largest difference between coordinates that `inside` handles, if
     /// it doesn't handle them all.
     const MAX_COORD_DIFF: Option<usize> = None;
-
-    /// The set bits of each byte of `mask`, in that byte.
-    //
-    // LLVM's vectorizers count the bits of bytes loaded from memory, but
-    // the bytes of a word in a register reach them as shifts and
-    // truncations, which they vectorize as such before counting. `wide`
-    // has no byte popcount.
-    #[inline]
-    fn byte_popcounts(self, mask: u64) -> u64 {
-        // The first steps of the parallel popcount ("Counting bits set, in
-        // parallel", https://graphics.stanford.edu/~seander/bithacks.html#CountBitsSetParallel,
-        // and Hacker's Delight, section 5-1), which adds up neighbouring
-        // fields of bits, each step twice as wide, in place. A pair of bits
-        // `ab` holds `2a + b`, so taking `a` away leaves `a + b`, the pair's
-        // count. Masked sums of neighbouring pairs then give each nibble's
-        // count, and of nibbles each byte's, which fits its low nibble, so
-        // that one is added without masking first. The full popcount goes on
-        // to sum the bytes, which these counts are wanted for apart.
-        let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
-        let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
-        (nibbles + (nibbles >> 4)) & 0x0F0F_0F0F_0F0F_0F0F
-    }
-
-    /// Returns the bit position of the one-based `n`th set bit in `mask`.
-    #[inline]
-    fn nth_set_bit(self, mask: u64, n: u16) -> u16 {
-        debug_assert!((1..=mask.count_ones()).contains(&u32::from(n)));
-        broadword_select(mask, self.byte_popcounts(mask), n)
-    }
 
     /// Per-item lane masks of the items of `block` inside the window.
     #[inline]
@@ -327,99 +264,16 @@ pub trait Arch: Copy + Default + Send + Sync + 'static {
     }
 }
 
-/// Returns the bit position of the one-based `n`th set bit in `mask`, given
-/// the set bits of each of its bytes, without branches.
-///
-/// Vigna's broadword select ("Broadword implementation of rank/select
-/// queries", 2008): adds up the set bits of each byte, and of each byte
-/// with those below it, in one register; finds the byte holding the bit by
-/// comparing all eight sums at once; then looks the bit up within it.
-#[inline]
-#[expect(clippy::cast_possible_truncation, reason = "positions are below 64")]
-fn broadword_select(mask: u64, bytes: u64, n: u16) -> u16 {
-    /// One in every byte.
-    const BYTE_ONES: u64 = u64::from_ne_bytes([1; 8]);
-    /// For each byte value and each rank below 8, the position of the set
-    /// bit with that rank, counting from zero.
-    const IN_BYTE: [[u8; 8]; 256] = {
-        let mut table = [[0; 8]; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            let mut rank = 0;
-            let mut bit: u8 = 0;
-            while bit < 8 {
-                if byte >> bit & 1 == 1 {
-                    table[byte][rank] = bit;
-                    rank += 1;
-                }
-                bit += 1;
-            }
-            byte += 1;
-        }
-        table
-    };
-
-    let rank = u64::from(n) - 1;
-    // Byte `i` of this holds the set bits of bytes `0..=i`.
-    let sums = bytes.wrapping_mul(BYTE_ONES);
-    // The top bit of byte `i` is set where those number at most `rank`: the
-    // bytes wholly below the one sought.
-    let below = (((rank * BYTE_ONES) | (BYTE_ONES << 7)) - sums) & (BYTE_ONES << 7);
-    // Eight times how many there are: the sought byte's first bit.
-    let shift = ((below >> 7).wrapping_mul(BYTE_ONES) >> 53) & !7;
-    // The rank within that byte, below 8 since the byte holds the bit.
-    let in_byte = rank - ((sums << 8) >> shift & 0xFF);
-    shift as u16 + u16::from(IN_BYTE[(mask >> shift & 0xFF) as usize][in_byte as usize & 7])
-}
-
 #[cfg(test)]
 mod tests {
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
     use std::iter::zip;
 
-    use super::{Arch, Native, Portable, fast_pdep};
+    use super::{Arch, Native, Portable};
     use crate::geometry::{CircularRegion, TileCoord, Vec2};
     use crate::kernel::CircularKernel;
     use crate::omnigram::CoordBlock;
-
-    /// Every way to select a bit agrees with counting bits one at a time,
-    /// for every set bit of masks from a fixed pseudo-random sequence and of
-    /// masks with a single run of set bits.
-    #[test]
-    fn nth_set_bit() {
-        fn check(arch: impl Arch) {
-            let reference = |mask: u64, n: u16| {
-                (0..64)
-                    .filter(|&bit| mask >> bit & 1 == 1)
-                    .nth(usize::from(n) - 1)
-                    .unwrap()
-            };
-            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-            let random = std::iter::from_fn(|| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                Some(state)
-            });
-            let runs = (0..64)
-                .flat_map(|start| (1..=64 - start).map(move |len| u64::MAX >> (64 - len) << start));
-            for mask in random.take(10_000).chain(runs).chain([u64::MAX]) {
-                for n in 1..=u16::try_from(mask.count_ones()).unwrap() {
-                    assert_eq!(
-                        arch.nth_set_bit(mask, n),
-                        reference(mask, n),
-                        "mask {mask:#x}, n {n}"
-                    );
-                }
-            }
-        }
-        check(Portable);
-        check(Native::default());
-        if let Some(arch) = fast_pdep() {
-            check(arch);
-        }
-    }
 
     /// Every architecture's window test agrees with exact squared distances,
     /// for items at every coordinate, around centers at both ends of the
@@ -527,9 +381,6 @@ mod tests {
         }
         check(Portable);
         check(Native::default());
-        if let Some(arch) = fast_pdep() {
-            check(arch);
-        }
     }
 
     /// Every way to transpose a block agrees with moving its pixels one at
@@ -557,8 +408,5 @@ mod tests {
         }
         check(Portable);
         check(Native::default());
-        if let Some(arch) = fast_pdep() {
-            check(arch);
-        }
     }
 }

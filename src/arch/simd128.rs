@@ -1,7 +1,5 @@
-//! WebAssembly with fixed-width SIMD, for byte popcounts, block bitmasks,
-//! coordinate copies and lane sums.
-
-use std::arch::wasm32::{i8x16_popcnt, u64x2_extract_lane, u64x2_splat};
+//! WebAssembly with fixed-width SIMD, for block bitmasks, coordinate copies
+//! and lane sums.
 
 use wide::{ShuffleExt, i8x16, i16x8, i16x16, u8x16, u16x32};
 
@@ -14,14 +12,6 @@ use crate::omnigram::{CoordBlock, OmnigramItem};
 pub struct Simd128;
 
 impl Arch for Simd128 {
-    /// One `i8x16.popcnt`.
-    // LLVM doesn't form it from the shifts and masks of the plain code, and
-    // `wide` has no method for it.
-    #[inline]
-    fn byte_popcounts(self, mask: u64) -> u64 {
-        u64x2_extract_lane::<0>(i8x16_popcnt(u64x2_splat(mask)))
-    }
-
     // Wasm's `i16x8.bitmask`, which `to_bitmask` uses, takes engines a
     // narrowing and a byte mask each; narrowing two vectors at once first
     // gives one byte mask per 16 items instead of two. Truncating as the

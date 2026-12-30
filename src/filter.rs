@@ -12,7 +12,7 @@ use std::task::{Poll, Waker};
 use atomic_waker::AtomicWaker;
 use image::{ImageBuffer, Pixel};
 
-use crate::arch::{self, Arch, Native};
+use crate::arch::{Arch, Native};
 use crate::geometry::{PixelOffset, TileCoord, Vec2};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{BlockAxis, Omnigram};
@@ -327,11 +327,8 @@ impl MedianFilter {
         width: usize,
         height: usize,
     ) -> Box<dyn StripDriver<P::Subpixel>> {
-        let filter = self.clone();
-        match arch::fast_pdep() {
-            Some(arch) => filter.strips_with::<P, _>(arch, width, height),
-            None => filter.strips_with::<P, _>(Native::default(), width, height),
-        }
+        self.clone()
+            .strips_with::<P, _>(Native::default(), width, height)
     }
 
     fn strips_with<P: Pixel<Subpixel: OrdinalType> + 'static, A: Arch + 'static>(
@@ -574,11 +571,8 @@ impl MedianFilter {
             return;
         }
         let image = &mut (**img)[..width * height * usize::from(P::CHANNEL_COUNT)];
-        // Filters with the best implementation of `Arch` for this processor.
-        match arch::fast_pdep() {
-            Some(arch) => self.apply_with::<P, _>(arch, image, (width, height)),
-            None => self.apply_with::<P, _>(Native::default(), image, (width, height)),
-        }
+        // Filters with the best implementation of `Arch` for the target.
+        self.apply_with::<P, _>(Native::default(), image, (width, height))
     }
 }
 

@@ -1,10 +1,9 @@
-//! 64-bit Arm with NEON, for byte popcounts, the window test in separate `x`
-//! and `y` lanes, block bitmasks and `trn` transposes.
+//! 64-bit Arm with NEON, for the window test in separate `x` and `y` lanes,
+//! block bitmasks and `trn` transposes.
 
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vcnt_u8, vcreate_u8, vget_lane_u64, vgetq_lane_u64, vpaddq_u8,
-    vreinterpret_u64_u8, vreinterpretq_u64_u8, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64,
-    vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64, vuzp1q_u8,
+    uint8x16_t, vandq_u8, vgetq_lane_u64, vpaddq_u8, vreinterpretq_u64_u8, vtrn1q_u8, vtrn1q_u16,
+    vtrn1q_u32, vtrn1q_u64, vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64, vuzp1q_u8,
 };
 
 use bytemuck::Pod;
@@ -22,15 +21,6 @@ pub struct Neon;
 impl Arch for Neon {
     /// The largest coordinate difference whose square, twice, fits 16 bits.
     const MAX_COORD_DIFF: Option<usize> = Some((u16::MAX as usize / 2).isqrt());
-
-    /// One `cnt`.
-    // LLVM doesn't form it from the shifts and masks of the plain code, and
-    // `wide` has no method for it.
-    #[inline]
-    fn byte_popcounts(self, mask: u64) -> u64 {
-        // SAFETY: this module is only compiled where the target enables NEON.
-        unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(mask)))) }
-    }
 
     /// NEON loads the coordinates apart, as `x`s and `y`s, so each item's
     /// squared distance is a widening multiply and a multiply-accumulate into

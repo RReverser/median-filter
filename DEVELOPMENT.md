@@ -99,9 +99,9 @@ laid out:
   above, and an 8-bit tile's first pixel, are found with one test of a
   block's items and a popcount or select. The reference walks the omnigram
   an item at a time or runs a full search.
-- **Cheaper bit selects.** The nth set bit of a mask is found with `pdep`
-  where it's fast, and otherwise with Vigna's branch-free broadword select,
-  using NEON's or WebAssembly's byte popcount for each byte's count. The
+- **Cheaper bit selects.** The nth set bit of a mask is found with
+  [`pdep`](https://crates.io/crates/pdep), which uses the instruction of that
+  name where it's fast, and otherwise Vigna's branch-free broadword select. The
   reference halves the mask with popcounts and then uses a table lookup.
 - **One portable code base.** Most hot loops are written for the
   autovectorizer or with [`wide`](https://crates.io/crates/wide). Whatever a
@@ -109,8 +109,8 @@ laid out:
   default methods are the plain code, and each set of target features
   overrides them. Intrinsics are used only where `wide` has no equivalent or
   LLVM compiles it poorly: `pmaddubsw` and relaxed SIMD's dot product for
-  squaring coordinates, NEON's block bitmasks, NEON's and WebAssembly's byte
-  popcounts, `pdep`, and the AVX2 and NEON transposes of the first rows.
+  squaring coordinates, NEON's block bitmasks, and the AVX2 and NEON transposes
+  of the first rows.
 - **Threads over tiles, without barriers.** Each column of tiles goes down
   the image one tile at a time, and columns run in parallel on Rayon. A tile
   waits only for its slot in the ring. A copy back waits only for the nearby
@@ -151,8 +151,8 @@ laid out:
 
 Whatever a processor does better with its own instructions is in `src/arch/`.
 The `Arch` trait's default methods are the portable code, and each file
-overrides them for a set of target features: SSSE3, BMI2, AVX2, AVX-512,
-AVX-512 VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `js/` holds the
+overrides them for a set of target features: SSSE3, AVX2, AVX-512, AVX-512
+VBMI, NEON, WebAssembly SIMD and relaxed SIMD. `js/` holds the
 JavaScript bindings: the npm package, and the Rust crate it builds,
 `median-filter-js`, which isn't published to crates.io.
 

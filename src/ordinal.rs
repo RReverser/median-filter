@@ -6,7 +6,7 @@ use std::ops::{Add, IndexMut, RangeFull, RangeInclusive, Sub};
 use bytemuck::{Pod, Zeroable};
 
 use crate::arch::Arch;
-use crate::bits::count_ones;
+use crate::bits::{count_ones, nth_set_bit};
 use crate::geometry::{CircularRegion, TileCoord};
 use crate::kernel::CircularKernel;
 use crate::omnigram::{BlockAxis, CoordBlock, Omnigram, OmnigramItem, OrdinalInBlock, WideBlock};
@@ -317,8 +317,7 @@ impl Ordinal for u8 {
         let OrdinalInBlock {
             block, block_start, ..
         } = omnigram.block_of(pivot.value.to_exact());
-        let ordinal =
-            block_start + u32::from(arch.nth_set_bit(block.cmp(region, arch), rank - pivot.count));
+        let ordinal = block_start + nth_set_bit(block.cmp(region, arch), rank - pivot.count);
 
         SolvedColumn { ordinal, pivot }
     }
@@ -682,7 +681,7 @@ impl Ordinal for Blocks {
             block, block_start, ..
         } = omnigram.block_of(value.to_exact());
         let in_block = u16::inside(block, region, arch);
-        let ordinal = block_start + u32::from(arch.nth_set_bit(in_block, rank - count));
+        let ordinal = block_start + nth_set_bit(in_block, rank - count);
 
         SolvedColumn {
             ordinal,

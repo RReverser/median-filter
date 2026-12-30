@@ -14,11 +14,6 @@ use crate::omnigram::{CoordBlock, OmnigramItem};
 pub struct RelaxedSimd;
 
 impl Arch for RelaxedSimd {
-    #[inline]
-    fn byte_popcounts(self, mask: u64) -> u64 {
-        Simd128.byte_popcounts(mask)
-    }
-
     /// The dot product of signed and 7-bit bytes is `pmaddubsw` for bytes up
     /// to 127, which these are.
     // `wide`'s dot products are of 16-bit lanes.

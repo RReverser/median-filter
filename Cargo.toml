@@ -25,6 +25,7 @@ itertools = "0.15.0"
 tracing = "0.1.44"
 wide = { version = "1.7.1", default-features = false }
 atomic-waker = "1.1.2"
+pdep = "1.1.1"
 
 [dev-dependencies]
 rand = { version = "0.10.4", default-features = false }
